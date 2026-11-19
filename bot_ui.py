@@ -880,7 +880,7 @@ def main() -> None:
                     if not m:
                         UPD_OFFSET = u["update_id"] + 1
                         continue
-                    if now - (m.get("date") or 0) < 5:
+                    if now - (m.get("date") or 0) < 3:
                         break  # too fresh: give MTProto the first chance
                     cid = (m.get("chat") or {}).get("id")
                     mid = m.get("message_id") or 0
@@ -907,7 +907,7 @@ def main() -> None:
                 save_seen()
             except Exception as e:
                 print(f"[inbox] {type(e).__name__}: {e}", flush=True)
-            await asyncio.sleep(15)
+            await asyncio.sleep(4)
 
     @client.on(events.CallbackQuery)
     async def on_button(event):

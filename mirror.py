@@ -601,6 +601,12 @@ async def resolve(client, parsed: dict, join: bool):
         try:
             return await client.get_entity(chat)
         except ValueError:
+            # a fresh session has no entity cache: load the dialog list once
+            try:
+                await client.get_dialogs(limit=500)
+                return await client.get_entity(chat)
+            except ValueError:
+                pass
             raise SystemExit(
                 f"Cannot access private chat {chat} (t.me/c/ link).\n"
                 "A private channel has no username, so the bot can only reach it\n"
