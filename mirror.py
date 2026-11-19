@@ -392,6 +392,19 @@ async def download_resume(client, entity, m, dest: Path, expected: int, label: s
     return dest
 
 
+async def send_text_safe(client, target, text, ents=None, **kw):
+    """Send text; if Telegram rejects the entity offsets, resend unformatted."""
+    try:
+        return await retry_flood(lambda: client.send_message(
+            target, text, formatting_entities=ents, **kw))
+    except Exception as e:
+        if type(e).__name__ != "EntityBoundsInvalidError":
+            raise
+        print("  invalid entity bounds -> resending without formatting",
+              flush=True)
+        return await retry_flood(lambda: client.send_message(target, text, **kw))
+
+
 def clean_entities(text: str, ents, is_bot: bool = False):
     """Keep entities that actually fit `text`; drop custom emoji for bots."""
     n = len(text or "")
@@ -516,24 +529,29 @@ def split_caption(text, ents, mode, limit=CAPTION_LIMIT_BOT):
     cut = text.rfind("\n", 0, limit)
     if cut < limit // 2:
         cut = limit
-    first, rest = text[:cut].rstrip(), text[cut:].lstrip("\n")
 
-    def part(src):
+    first = text[:cut].rstrip()
+    rest_raw = text[cut:]
+    rest = rest_raw.lstrip("\n")
+    # the left-stripped remainder starts this many chars into the message:
+    # entity offsets must be rebased to it, otherwise they fall out of bounds
+    rest_base = cut + (len(rest_raw) - len(rest))
+
+    def part(base: int, length: int):
         out = []
         for e in ents or []:
-            start, end = max(e.offset, 0), e.offset + e.length
-            lo, hi = (0, len(first)) if src is first else (cut, len(text))
-            if end <= lo or start >= hi:
+            start, end = e.offset, e.offset + e.length
+            lo, hi = base, base + length
+            if e.length <= 0 or end <= lo or start >= hi:
                 continue
-            o = max(start, lo) - lo
-            n = min(end, hi) - max(start, lo)
-            if n > 0:
+            ns, ne = max(start, lo), min(end, hi)
+            if ne - ns > 0:
                 e2 = copy.copy(e)
-                e2.offset, e2.length = o, n
+                e2.offset, e2.length = ns - lo, ne - ns
                 out.append(e2)
-        return out
+        return out or None
 
-    return first, part(first) or None, rest, part(rest) or None
+    return first, part(0, len(first)), rest, part(rest_base, len(rest))
 
 
 async def copy_unit(client, target, unit, args):
@@ -549,15 +567,26 @@ async def copy_unit(client, target, unit, args):
         cap, cap_ents, rest, rest_ents = split_caption(
             m.raw_text or "", clean_entities(m.raw_text or "", m.entities, args.is_bot),
             args.long_caption)
-        res = await retry_flood(lambda: client(tl_functions.messages.SendMediaRequest(
-            peer=target, media=medias[0], message=cap,
-            entities=cap_ents, reply_to=reply_to,
-            random_id=random.getrandbits(63))))
+        try:
+            res = await retry_flood(lambda: client(
+                tl_functions.messages.SendMediaRequest(
+                    peer=target, media=medias[0], message=cap,
+                    entities=cap_ents, reply_to=reply_to,
+                    random_id=random.getrandbits(63))))
+        except Exception as e:
+            if type(e).__name__ != "EntityBoundsInvalidError":
+                raise
+            print("  invalid entity bounds -> copying without formatting",
+                  flush=True)
+            res = await retry_flood(lambda: client(
+                tl_functions.messages.SendMediaRequest(
+                    peer=target, media=medias[0], message=cap,
+                    entities=None, reply_to=reply_to,
+                    random_id=random.getrandbits(63))))
         sent = await fetch_sent(client, target, sent_ids(res))
         if rest and sent:
-            await retry_flood(lambda: client.send_message(
-                target, rest, formatting_entities=rest_ents,
-                reply_to=sent[0].id))
+            await send_text_safe(client, target, rest, rest_ents,
+                                 reply_to=sent[0].id)
             print(f"  long caption: {len(rest)} extra chars posted as a reply")
         return sent
 
@@ -573,8 +602,20 @@ async def copy_unit(client, target, unit, args):
                 message=m.raw_text or "",
                 entities=clean_entities(m.raw_text or "", m.entities, args.is_bot))
              for m, md in zip(unit, medias)]
-    res = await retry_flood(lambda: client(tl_functions.messages.SendMultiMediaRequest(
-        peer=target, multi_media=multi, reply_to=reply_to)))
+    try:
+        res = await retry_flood(lambda: client(
+            tl_functions.messages.SendMultiMediaRequest(
+                peer=target, multi_media=multi, reply_to=reply_to)))
+    except Exception as e:
+        if type(e).__name__ != "EntityBoundsInvalidError":
+            raise
+        print("  invalid entity bounds -> copying album without formatting",
+              flush=True)
+        for x in multi:
+            x.entities = None
+        res = await retry_flood(lambda: client(
+            tl_functions.messages.SendMultiMediaRequest(
+                peer=target, multi_media=multi, reply_to=reply_to)))
     return await fetch_sent(client, target, sent_ids(res))
 
 
@@ -1058,10 +1099,10 @@ async def send_unit(client, target, p: Prepared, args):
     if not path:
         if not caption:
             return None
-        sent = await retry_flood(lambda: client.send_message(
-            target, caption, formatting_entities=ents,
+        sent = await send_text_safe(
+            client, target, caption, ents,
             link_preview=bool(getattr(m, "web_preview", None)),
-            reply_to=reply_to))
+            reply_to=reply_to)
     elif isinstance(m.media, MessageMediaPhoto):
         sent = await retry_flood(lambda: client.send_file(
             target, file_arg, caption=caption, formatting_entities=ents,
@@ -1082,12 +1123,12 @@ async def send_unit(client, target, p: Prepared, args):
                 attributes=attrs, force_document=(k == "document"),
                 reply_to=reply_to))
     else:
-        sent = await retry_flood(lambda: client.send_message(
-            target, caption, formatting_entities=ents, reply_to=reply_to))
+        sent = await send_text_safe(client, target, caption, ents,
+                                    reply_to=reply_to)
 
     if tail and sent is not None:
-        await retry_flood(lambda: client.send_message(
-            target, tail, formatting_entities=tail_ents, reply_to=sent.id))
+        await send_text_safe(client, target, tail, tail_ents,
+                             reply_to=sent.id)
         print(f"  long caption: {len(tail)} extra chars posted as a reply")
     return sent
 

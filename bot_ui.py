@@ -634,69 +634,70 @@ async def run_job(client, st, status):
         got = [cached.get(m.id) for m in unit]
         return got if all(got) else None
 
-    try:
-      for n, unit in enumerate(units, 1):
+    failures: list[str] = []
+    for n, unit in enumerate(units, 1):
         first, last = unit[0], unit[-1]
         head = f"{n}/{len(units)} · `{first.id}..{last.id}` {kind_of(first)} {human(media_size(first))}"
-        await status(f"⏳ {head}\nposted so far: {len(posted)}")
-        rep = progress_reporter(status, head)
-        args.on_progress = rep
-        bot_args.on_progress = rep
+        try:
+            await status(f"⏳ {head}\nposted so far: {len(posted)}")
+            rep = progress_reporter(status, head)
+            args.on_progress = rep
+            bot_args.on_progress = rep
 
-        out, sender, starget = None, None, None
-        # 1) the bot: server-side copy (instant) and the only account Telegram
-        #    lets re-use media that lives in a protected chat
-        if bot_source is not None and bot_target is not None:
-            try:
-                bunit = await unit_for_bot(unit)
-                if bunit:
-                    out = await copy_unit(botc, bot_target, bunit, bot_args)
-                    sender, starget = botc, bot_target
-            except Exception as be:
-                print(f"[bot-copy] {first.id}..{last.id} -> "
-                      f"{type(be).__name__}: {be}", flush=True)
-                out = None
+            out, sender, starget = None, None, None
+            # 1) the bot: server-side copy (instant) and the only account
+            #    Telegram lets re-use media that lives in a protected chat
+            if bot_source is not None and bot_target is not None:
+                try:
+                    bunit = await unit_for_bot(unit)
+                    if bunit:
+                        out = await copy_unit(botc, bot_target, bunit, bot_args)
+                        sender, starget = botc, bot_target
+                except Exception as be:
+                    print(f"[bot-copy] {first.id}..{last.id} -> "
+                          f"{type(be).__name__}: {be}", flush=True)
+                    out = None
 
-        # 2) the user account (works in every chat it is a member of)
-        if not out:
-            try:
-                out = await copy_unit(client, target, unit, args)
-                sender, starget = client, target
-            except Exception as e:
-                why = type(e).__name__
-                print(f"[copy] {first.id}..{last.id} fell back: {why}: {e}",
-                      flush=True)
-                if why == "ChatForwardsRestrictedError":
-                    await status(f"🔒 {head}\n"
-                                 "this chat is protected (saving content restricted)\n"
-                                 "downloading + re-uploading")
-                p = await prepare_unit(client, source, unit, args,
-                                       Path("/tmp/tgm-cache"))
-                if bot_target is not None:
-                    out = await send_unit(botc, bot_target, p, bot_args)
-                    sender, starget = botc, bot_target
-                else:
-                    out = await send_unit(client, target, p, args)
+            # 2) the user account (works in every chat it is a member of)
+            if not out:
+                try:
+                    out = await copy_unit(client, target, unit, args)
                     sender, starget = client, target
+                except Exception as e:
+                    why = type(e).__name__
+                    print(f"[copy] {first.id}..{last.id} fell back: {why}: {e}",
+                          flush=True)
+                    if why == "ChatForwardsRestrictedError":
+                        await status(f"🔒 {head}\n"
+                                     "this chat is protected (saving content restricted)\n"
+                                     "downloading + re-uploading")
+                    p = await prepare_unit(client, source, unit, args,
+                                           Path("/tmp/tgm-cache"))
+                    if bot_target is not None:
+                        out = await send_unit(botc, bot_target, p, bot_args)
+                        sender, starget = botc, bot_target
+                    else:
+                        out = await send_unit(client, target, p, args)
+                        sender, starget = client, target
 
-        out = out if isinstance(out, list) else [out]
-        got = [m.id for m in out if m is not None]
-        if not got:
-            raise RuntimeError(f"{first.id}..{last.id}: nothing was posted")
-        groups.append(got)
-        senders.append((sender, starget))
-        posted.extend(got)
-    except Exception as e:
-      if posted:
-          for (sc, stg), gids in zip(senders, groups):
-              if not gids:
-                  continue
-              try:
-                  await sc.delete_messages(stg, gids)
-              except Exception:
-                  pass
-          await status(f"⚠️ failed, rolled back {len(posted)} post(s)")
-      raise RuntimeError(f"{type(e).__name__}: {e} (rolled back {len(posted)})") from e
+            out = out if isinstance(out, list) else [out]
+            got = [m.id for m in out if m is not None]
+            if not got:
+                raise RuntimeError("nothing was posted")
+            groups.append(got)
+            senders.append((sender, starget))
+            posted.extend(got)
+        except Exception as e:
+            # keep everything that already went through; just note this unit
+            why = type(e).__name__
+            failures.append(f"{first.id}..{last.id}: {why}: {e}"[:200])
+            print(f"[fail] {first.id}..{last.id}: {why}: {e}", flush=True)
+            groups.append([])
+            senders.append((botc, bot_target))
+            try:
+                await status(f"⚠️ skipped `{first.id}..{last.id}` ({why})")
+            except Exception:
+                pass
 
     # verify order + captions with the same client that did the posting:
     # the bot and the user see different message ids in the same chat
@@ -722,7 +723,7 @@ async def run_job(client, st, status):
         if got_cap != want and not want.startswith(got_cap):
             bad += 1
         links.append(link_for(target, tid, st["topic"]))
-    ok = bad == 0 and len(groups) == len(units)
+    ok = not failures and bad == 0 and len(groups) == len(units)
 
     async with HISTORY_LOCK:
         with open(HISTORY, "a", encoding="utf-8") as f:
@@ -733,7 +734,7 @@ async def run_job(client, st, status):
                 "posted": posted, "seconds": round(time.time() - t0, 1), "ok": ok,
             }, ensure_ascii=False) + "\n")
 
-    return ok, links, posted, round(time.time() - t0, 1)
+    return ok, links, posted, round(time.time() - t0, 1), failures
 
 
 # ------------------------------------------------------------------ handlers --
@@ -1023,12 +1024,21 @@ def main() -> None:
 
             msg = await event.edit("⏳ Starting…")
             try:
-                ok, links, posted, secs = await run_job(event.client, st, status)
+                ok, links, posted, secs, failures = await run_job(
+                    event.client, st, status)
                 if ok:
                     body = "\n".join(x for x in links[:60] if x)
                     more = "" if len(links) <= 60 else f"\n… and {len(links)-60} more"
                     where = f"\n\n{body}{more}" if body else "\ndelivered in this chat."
                     await msg.edit(f"✅ **Done** in {secs}s · {len(posted)} post(s){where}")
+                elif failures:
+                    rows = "\n".join(f"• {x}" for x in failures[:6])
+                    more = "" if len(failures) <= 6 else f"\n… and {len(failures)-6} more"
+                    await msg.edit(
+                        f"⚠️ **Done with issues** in {secs}s\n"
+                        f"posted: {len(posted)} · failed: {len(failures)}\n\n"
+                        f"{rows}{more}\n\n"
+                        "Successful posts were kept (nothing rolled back).")
                 else:
                     await msg.edit("⚠️ Finished with mismatches — check the chat.")
             except Exception as e:
