@@ -535,7 +535,14 @@ async def run_job(client, st, status):
             out = await copy_unit(client, target, unit, args)
             if not out:  # nothing copyable (text-only) -> use the normal path
                 raise RuntimeError("empty copy result")
-        except Exception:
+        except Exception as e:
+            why = type(e).__name__
+            if why == "ChatForwardsRestrictedError":
+                await status(f"🔒 {head}\n"
+                             "this chat is protected (saving content restricted)\n"
+                             "Telegram blocks copying — downloading + re-uploading")
+            print(f"[copy] {first.id}..{last.id} fell back to download: "
+                  f"{why}: {e}", flush=True)
             p = await prepare_unit(client, source, unit, args, Path("/tmp/tgm-cache"))
             out = await send_unit(client, target, p, args)
         out = out if isinstance(out, list) else [out]
