@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# SyncMirror control — works from any directory.
+set -u
+APP="${SYNCMIRROR_DIR:-/home/hayredin/Music/tg-syncmirror}"
+SERVICE="syncmirror-bot.service"
+PY="$APP/.venv/bin/python"
+URL="http://127.0.0.1:8765/"
+
+die() { echo "syncmirror: $*" >&2; exit 1; }
+[ -d "$APP" ] || die "app directory not found: $APP"
+has_systemd() { command -v systemctl >/dev/null 2>&1 && \
+                systemctl --user list-unit-files "$SERVICE" >/dev/null 2>&1; }
+
+case "${1:-help}" in
+  start)
+    if has_systemd; then systemctl --user start "$SERVICE"
+    else "$APP/start.sh"; fi
+    echo "SyncMirror started." ;;
+  stop)
+    if has_systemd; then systemctl --user stop "$SERVICE"
+    else "$APP/stop.sh"; fi
+    echo "SyncMirror stopped." ;;
+  restart)
+    if has_systemd; then systemctl --user restart "$SERVICE"
+    else "$APP/stop.sh" >/dev/null 2>&1; sleep 2; "$APP/start.sh"; fi
+    echo "SyncMirror restarted." ;;
+  status)
+    if has_systemd; then
+      echo "service : $(systemctl --user is-active "$SERVICE")"
+      echo "restarts: $(systemctl --user show "$SERVICE" -p NRestarts --value)"
+      echo "pid     : $(systemctl --user show "$SERVICE" -p MainPID --value)"
+    else
+      pgrep -f "bot_ui[.]py" >/dev/null && echo "service : running (no systemd)" \
+                                        || echo "service : stopped"
+    fi
+    echo "engine  : $(grep -o 'Worker: .*' "$APP/bot_ui.log" 2>/dev/null | tail -1 | cut -c1-70)"
+    echo "log     : $APP/bot_ui.log"
+    tail -1 "$APP/bot_ui.log" 2>/dev/null | tr '\r' '\n' | tail -1 ;;
+  log|logs)
+    exec tail -n "${2:-80}" -f "$APP/bot_ui.log" ;;
+  qr)
+    exec "$PY" -u "$APP/qr_web.py" ;;
+  link|url)
+    echo "$URL" ;;
+  login)
+    shift; exec "$PY" -u "$APP/login_user.py" "$@" ;;
+  update)
+    git -C "$APP" pull --ff-only && \
+    { has_systemd && systemctl --user restart "$SERVICE" || true; }
+    echo "updated + restarted" ;;
+  dir)
+    echo "$APP" ;;
+  help|-h|--help)
+    cat <<TXT
+usage: syncmirror <command>
+
+  start      start the bot (auto-restarts on crash)
+  stop       stop the bot
+  restart    restart it
+  status     is it alive + which engine + last log line
+  log        follow the log (Ctrl+C to quit)
+  qr         open the QR login page  ->  $URL
+  link       just print the QR page URL
+  login      phone login: login --phone +251... | --code 123 | --status
+  update     git pull + restart
+  dir        print the app directory
+TXT
+    ;;
+  *) die "unknown command '$1' — try: syncmirror help" ;;
+esac

@@ -1,0 +1,130 @@
+# SyncMirror — commands
+
+Everything here works **from any directory** (the `syncmirror` command is in
+`~/.local/bin`, which is on your PATH).
+
+## The `syncmirror` command
+
+```bash
+syncmirror start      # start the bot (auto-restarts after crashes)
+syncmirror stop       # stop it
+syncmirror restart    # restart it
+syncmirror status     # alive? + engine + last log line
+syncmirror log        # follow the log, Ctrl+C to quit
+syncmirror qr         # start the QR login page
+syncmirror link       # print the QR page URL only
+syncmirror login ...  # phone/code/2FA login (see below)
+syncmirror update     # git pull + restart
+syncmirror dir        # print the app directory
+syncmirror help
+```
+
+The script itself lives in the repo (`bin/syncmirror`). If the command is
+missing on a new machine:
+
+```bash
+install -Dm755 ~/Music/tg-syncmirror/bin/syncmirror ~/.local/bin/syncmirror
+# or, before the repo is cloned:
+SYNCMIRROR_DIR=/path/to/tg-syncmirror ~/.local/bin/syncmirror status
+```
+
+## Login (once)
+
+QR — easiest:
+
+```bash
+syncmirror qr
+```
+
+Open **http://127.0.0.1:8765/** → phone: **Telegram → Settings → Devices →
+Link Desktop Device** → scan. With 2FA the page switches to a password form by
+itself. When it says *Account linked*, verify with `/status` in the bot.
+`Ctrl+C` closes the page; the session stays.
+
+Phone + code (no browser):
+
+```bash
+syncmirror login --phone +251XXXXXXXXX
+syncmirror login --code 12345
+syncmirror login --password 'your-2fa'   # only if asked
+syncmirror login --status
+```
+
+## Bot commands (`@SyncMirrorBot`)
+
+```
+/start      new mirror job
+/mirror     same as /start
+/status     engine, default destination, current step
+/help       how it works
+/cancel     cancel the current step
+```
+
+Fastest use — paste **two links in one message**, then tap **Start**:
+
+```
+https://t.me/Mosh4Learning/560 https://t.me/Mosh4Learning/570
+https://t.me/c/3900018111/39 https://t.me/c/3900018111/57
+```
+
+Interactive alternative: send one link, then the last link (or `same`), then the
+destination (`skip` = this chat), then the topic (`none` for normal chats).
+
+Preview buttons: **Start / Change destination / Cancel**.
+Progress looks like:
+
+```
+11/20 · 45..45 video 106.7 MiB
+⬆️ ul 45: 47% · 50.0 MiB / 106.7 MiB
+✅ Done in 300.8s · 23 post(s)
+```
+
+## BotFather (one time, command menu)
+
+`@BotFather → /setcommands → @SyncMirrorBot` → paste:
+
+```
+start - Start a new mirror
+mirror - Start a new mirror
+status - Show status
+help - How it works
+cancel - Cancel the current step
+```
+
+## Speed
+
+- **Public channels:** the bot copies server-side — a 1 GiB range takes seconds.
+- **Private channel with “Restrict saving content”:** instant only if the bot
+  is inside the source. Add `@SyncMirrorBot` to that channel/group (member is
+  enough). Otherwise it downloads and re-uploads at your ~300 KB/s.
+
+## Service details (this PC)
+
+```bash
+systemctl --user status syncmirror-bot
+systemctl --user restart syncmirror-bot
+journalctl --user -u syncmirror-bot -n 100
+tail -f /home/hayredin/Music/tg-syncmirror/bot_ui.log
+```
+
+Survive logout / reboot (one time, asks your password):
+
+```bash
+sudo loginctl enable-linger hayredin
+```
+
+## Moving to a server later
+
+The bot needs a **long-running process + persistent disk** for `.env`,
+`*.session`, `bot_ui_seen.json` — not Vercel/GitHub Actions. Use a small VPS
+(Oracle Always Free ARM, or Fly.io ~$2–3/mo, Railway $5/mo):
+
+```bash
+rsync -a ~/Music/tg-syncmirror/ user@host:~/tg-syncmirror/
+ssh user@host 'cd ~/tg-syncmirror && python3 -m venv .venv && \
+  ./.venv/bin/pip install -r requirements.txt'
+# then install the same systemd unit, or:
+docker run -d --restart=always --env-file .env \
+  -v "$PWD:/app" -w /app python:3.12 \
+  bash -lc './.venv/bin/python -u bot_ui.py'
+```
