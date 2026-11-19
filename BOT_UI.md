@@ -118,3 +118,44 @@ A private chat has no username, so the bot can only read it if it is a member.
    joins; or include the messages: `https://t.me/+HASH/39 https://t.me/+HASH/57`.
 3. If the bot is refused (`ChatInviteRequestAdminApproval` etc.), an admin must
    approve it or add it directly.
+
+## Private channels / groups — account engine (recommended)
+
+A bot cannot read a chat it was never added to. Your own account already can,
+so the bot can use **your account** as the engine: it reads/copies server-side
+(no downloads, no re-upload) and still talks to you in the bot chat.
+
+Link the account once — either way writes `SESSION=…` to `.env`:
+
+**QR (no phone number needed)**
+```bash
+./.venv/bin/python -u qr_web.py
+# open http://127.0.0.1:8765/qr.html on this computer
+# phone: Settings → Devices → Link Desktop Device → scan
+```
+
+**Phone + code**
+```bash
+./.venv/bin/python login_user.py --phone +15551234567
+./.venv/bin/python login_user.py --code 12345      # code Telegram sends you
+./.venv/bin/python login_user.py --password '…'    # only if 2FA is on
+```
+
+The running bot watches `.env` and switches to the account engine within
+~10 s — no restart. `/status` shows `🔑 engine: your account` when active.
+
+Then private links work like any other:
+
+```
+https://t.me/c/3900018111/39 https://t.me/c/3900018111/57
+```
+
+Notes
+
+* with the account engine, `DEFAULT_TARGET=self` posts into the bot chat via
+  your account (server-side copy, instant); use `DEFAULT_TARGET=me` for Saved
+  Messages, or `@group` / `-100…` for anywhere you can post
+* remove the session with `./.venv/bin/python login_user.py --status` to check,
+  or `sed -i 's/^SESSION=.*/SESSION=/' .env` + restart to go back to bot-only
+* only one process may use a session file at a time; the daemon owns
+  `bot_ui_syncmirror.session`, login helpers use their own files
