@@ -198,7 +198,9 @@ def extract_links(text: str) -> list[dict]:
         if not LINK_RE.match(tok):
             continue
         parsed = parse_any_link(tok)
-        if parsed and parsed.get("msg"):
+        if not parsed:
+            continue
+        if parsed.get("msg") or parsed.get("kind") == "invite":
             out.append(parsed)
     return out
 
@@ -271,7 +273,7 @@ def ref_of(entity, msg_id: int) -> dict:
 
 async def join_invite(event, parsed):
     try:
-        entity = await resolve(event.client, parsed, True)
+        entity = await resolve(engine(event), parsed, True)
     except SystemExit as e:
         await event.respond(f"⚠️ {e}")
         return None

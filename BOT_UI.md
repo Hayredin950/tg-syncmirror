@@ -159,3 +159,28 @@ Notes
   or `sed -i 's/^SESSION=.*/SESSION=/' .env` + restart to go back to bot-only
 * only one process may use a session file at a time; the daemon owns
   `bot_ui_syncmirror.session`, login helpers use their own files
+
+## Running / stopping
+
+```bash
+./start.sh     # starts a supervisor that restarts the bot after crashes
+./stop.sh      # stops supervisor + bot
+tail -f bot_ui.log
+```
+
+The supervisor matters: when this machine loses connectivity for a while,
+Telethon gives up after its retries; the supervisor relaunches it in 5 s.
+
+## Linking the account (QR + 2FA)
+
+```bash
+./.venv/bin/python -u qr_web.py
+```
+
+Open `http://127.0.0.1:8765/` **on this computer**, scan with the phone. If the
+account has two-step verification, the same page shows a password field — the
+password is used locally and is never logged or sent to the bot. On success
+`SESSION` goes into `.env` and the running bot switches within ~10 s.
+
+Bare invite links now work too: send `https://t.me/+HASH` and the bot (or the
+linked account) joins the chat; then normal `t.me/c/...` links resolve.
