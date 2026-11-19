@@ -22,6 +22,8 @@ import os
 import re
 import sys
 import time
+import urllib.parse
+import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -77,6 +79,9 @@ WORKER: TelegramClient | None = None   # optional user session (member of privat
 BOT_USERNAME = ""
 PREMIUM = False
 HISTORY_LOCK = asyncio.Lock()
+SEEN_FILE = HERE / "bot_ui_seen.json"
+HANDLED: dict[int, list[int]] = {}   # chat -> recent handled message ids
+UPD_OFFSET: int | None = None  # Bot API getUpdates offset
 
 
 # --------------------------------------------------------------------- config --
@@ -170,6 +175,41 @@ async def watch_session():
         seen = cur
         if await start_worker(cur):
             return
+
+
+def load_seen() -> None:
+    global HANDLED, UPD_OFFSET
+    try:
+        d = json.loads(SEEN_FILE.read_text(encoding="utf-8"))
+        HANDLED = {int(k): list(v) for k, v in (d.get("handled") or {}).items()}
+        UPD_OFFSET = d.get("offset")
+    except Exception:
+        pass
+
+
+def save_seen() -> None:
+    try:
+        SEEN_FILE.write_text(json.dumps(
+            {"offset": UPD_OFFSET,
+             "handled": {str(k): v for k, v in HANDLED.items()}}), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def mark_handled(chat_id: int, msg_id: int) -> None:
+    ids = HANDLED.setdefault(chat_id, [])
+    if msg_id not in ids:
+        ids.append(msg_id)
+        if len(ids) > 300:
+            del ids[:-300]
+    save_seen()
+
+
+def bot_api(method: str, params: dict) -> dict:
+    url = (f"https://api.telegram.org/bot{CFG['token']}/{method}?"
+           + urllib.parse.urlencode(params))
+    with urllib.request.urlopen(url, timeout=30) as r:
+        return json.loads(r.read().decode())
 
 
 def is_allowed(uid: int, allowed: set[int]) -> bool:
@@ -605,6 +645,7 @@ def main() -> None:
     if not CFG["token"]:
         raise SystemExit("No BOT_TOKEN (or BOT_UI_TOKEN) in .env")
 
+    load_seen()
     client = TelegramClient(CFG["session"], CFG["api_id"], CFG["api_hash"],
                             connection_retries=15, retry_delay=3,
                             request_retries=15, timeout=30)
@@ -613,10 +654,16 @@ def main() -> None:
     async def on_message(event):
         global BUSY
         uid = event.sender_id or 0
+        mid = getattr(event.message, "id", 0)
+        if uid and mid:
+            if mid in HANDLED.get(uid, ()):
+                return  # already handled by the Bot API inbox
+            mark_handled(uid, mid)
         if event.message.media:
             return  # mirrored content arriving in this chat, not a command
         text = (event.raw_text or "").strip()
-        print(f"[{dt.datetime.now():%H:%M:%S}] in {uid}: {text[:110]!r} "
+        print(f"[{dt.datetime.now():%H:%M:%S}] in {uid} chat={event.chat_id} "
+              f"msg={mid}: {text[:110]!r} "
               f"step={SESSIONS.get(uid, {}).get('step', '-')}", flush=True)
         if not is_allowed(uid, CFG["allowed"]):
             await event.respond(f"⛔ Not authorized.\nYour id: `{uid}`\n"
@@ -694,6 +741,91 @@ def main() -> None:
             await event.respond("Tap **Start** or **Cancel** above, or send /cancel.")
         else:
             await ask_start(event)
+
+    class SyntheticEvent:
+        """Event stand-in for a message recovered through the Bot API."""
+
+        def __init__(self, chat_id: int, msg_id: int, text: str):
+            self.sender_id = chat_id
+            self.chat_id = chat_id
+            self.raw_text = text
+            self.client = client
+            self.message = SimpleNamespace(id=msg_id, media=None)
+
+        async def respond(self, text, buttons=None):
+            return await client.send_message(self.chat_id, text, buttons=buttons)
+
+        async def get_chat(self):
+            return await client.get_entity(self.chat_id)
+
+        async def edit(self, *a, **k):
+            return None
+
+        async def answer(self, *a, **k):
+            return None
+
+    async def inbox_recovery():
+        """Drain the Bot API queue: replay messages MTProto never delivered."""
+        global UPD_OFFSET
+        print("Inbox: Bot API safety net on", flush=True)
+        while True:
+            try:
+                if UPD_OFFSET is None:
+                    # first run: skip history, but keep anything from the last 5 min
+                    d = await asyncio.to_thread(bot_api, "getUpdates",
+                                                {"offset": -1, "limit": 1})
+                    for u in d.get("result", []):
+                        m = u.get("message") or {}
+                        cid = (m.get("chat") or {}).get("id")
+                        mid = m.get("message_id") or 0
+                        recent = time.time() - (m.get("date") or 0) < 300
+                        UPD_OFFSET = u["update_id"] + (0 if recent else 1)
+                        if not recent and cid and mid:
+                            mark_handled(cid, mid)
+                        print(f"Inbox: starting at update {UPD_OFFSET} "
+                              f"(recent={recent})", flush=True)
+                    save_seen()
+
+                params = {"timeout": 0, "limit": 50,
+                          "allowed_updates": '["message"]'}
+                if UPD_OFFSET is not None:
+                    params["offset"] = UPD_OFFSET
+                d = await asyncio.to_thread(bot_api, "getUpdates", params)
+                if not d.get("ok"):
+                    await asyncio.sleep(15)
+                    continue
+
+                now = time.time()
+                for u in d.get("result", []):
+                    m = u.get("message") or {}
+                    if not m:
+                        UPD_OFFSET = u["update_id"] + 1
+                        continue
+                    if now - (m.get("date") or 0) < 5:
+                        break  # too fresh: give MTProto the first chance
+                    cid = (m.get("chat") or {}).get("id")
+                    mid = m.get("message_id") or 0
+                    UPD_OFFSET = u["update_id"] + 1
+                    if not cid or not mid or not is_allowed(cid, CFG["allowed"]):
+                        continue
+                    if mid in HANDLED.get(cid, ()):
+                        continue
+                    if m.get("media"):
+                        mark_handled(cid, mid)
+                        continue
+                    text = m.get("text") or ""
+                    mark_handled(cid, mid)
+                    print(f"[inbox] recovered {cid} #{mid}: {text[:90]!r}",
+                          flush=True)
+                    try:
+                        await on_message(SyntheticEvent(cid, mid, text))
+                    except Exception as e:
+                        print(f"[inbox] handler failed: {type(e).__name__}: {e}",
+                              flush=True)
+                save_seen()
+            except Exception as e:
+                print(f"[inbox] {type(e).__name__}: {e}", flush=True)
+            await asyncio.sleep(15)
 
     @client.on(events.CallbackQuery)
     async def on_button(event):
@@ -821,6 +953,7 @@ def main() -> None:
         print(f"Allowed users: {sorted(CFG['allowed']) or 'EMPTY (everyone; ids are shown to you)'}")
         print(f"Default target: {CFG['target'] or '(none)'} topic={CFG['topic']}", flush=True)
         asyncio.create_task(watchdog())
+        asyncio.create_task(inbox_recovery())
         print("Watchdog: on (45 s ping)", flush=True)
         await client.run_until_disconnected()
 

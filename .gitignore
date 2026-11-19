@@ -26,3 +26,4 @@ venv/
 # editors / OS
 .DS_Store
 *.swp
+bot_ui_seen.json
