@@ -1,0 +1,800 @@
+#!/usr/bin/env python3
+"""bot_ui.py — interactive front-end for mirror.py.
+
+Chat flow:
+    /start -> first link -> last link -> destination -> topic -> confirm -> posts
+
+It reuses the engine from mirror.py (parse_link, copy_unit, send_unit, ...), so
+content is still mirrored in strict order, as-is, with server-side copy.
+
+Run:      ./.venv/bin/python bot_ui.py
+Config:   .env  (API_ID, API_HASH, BOT_TOKEN or BOT_UI_TOKEN)
+Optional: ALLOWED_USERS=123456789,987654321   DEFAULT_TARGET=@syncourse
+          DEFAULT_TOPIC=2                     BOT_UI_SESSION=bot_ui
+"""
+
+from __future__ import annotations
+
+import asyncio
+import datetime as dt
+import json
+import os
+import re
+import sys
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+from telethon import Button, TelegramClient, events
+from telethon.sessions import StringSession
+
+import mirror
+from mirror import (
+    CAPTION_LIMIT_BOT,
+    build_units,
+    chat_key,
+    copy_unit,
+    expand_albums,
+    fetch_ids,
+    human,
+    kind_of,
+    media_size,
+    parse_link,
+    prepare_unit,
+    resolve,
+    send_unit,
+)
+
+HERE = Path(__file__).resolve().parent
+HISTORY = HERE / "bot_ui_history.jsonl"
+
+WELCOME = (
+    "👋 **Sync Mirror**\n\n"
+    "I copy a range of Telegram posts into a chat or forum topic, in order, "
+    "exactly as they are.\n\n"
+    "**Fastest:** paste the start and end links together, e.g.\n"
+    "`https://t.me/channel/100 https://t.me/channel/120`\n"
+    "and I post them to the default destination.\n\n"
+    "Or send the **first message link** alone and I ask step by step.\n"
+    "Commands: /start · /cancel · /help"
+)
+HELP = (
+    "**How it works**\n"
+    "Paste `start-link end-link` in one message for the fast path, or:\n"
+    "1. first message link\n"
+    "2. last message link (or `same`)\n"
+    "3. destination (@name, t.me link or -100… id)\n"
+    "4. topic id for forums (or `none`)\n"
+    "5. confirm → I post in order and reply with the links\n\n"
+    "`/cancel` stops at any step. Files are copied on Telegram's side, so big "
+    "ranges take seconds. Captions over 1024 chars are sent as a reply (Telegram "
+    "limit for bots)."
+)
+
+SESSIONS: dict[int, dict] = {}
+BUSY = False
+WORKER: TelegramClient | None = None   # optional user session (member of private chats)
+BOT_USERNAME = ""
+PREMIUM = False
+HISTORY_LOCK = asyncio.Lock()
+
+
+# --------------------------------------------------------------------- config --
+
+def cfg() -> dict:
+    mirror.load_env()
+    allowed = set()
+    for part in os.environ.get("ALLOWED_USERS", "").replace(";", ",").split(","):
+        part = part.strip()
+        if part.lstrip("-").isdigit():
+            allowed.add(int(part))
+    return {
+        "api_id": int(os.environ["API_ID"]),
+        "api_hash": os.environ["API_HASH"],
+        "token": os.environ.get("BOT_UI_TOKEN") or os.environ.get("BOT_TOKEN", ""),
+        "session": os.environ.get("BOT_UI_SESSION", "bot_ui"),
+        "allowed": allowed,
+        "target": os.environ.get("DEFAULT_TARGET", "").strip(),
+        "topic": int(os.environ["DEFAULT_TOPIC"]) if os.environ.get("DEFAULT_TOPIC", "").strip().isdigit() else None,
+    }
+
+
+SELF_VALUES = {"", "self", "here", "chat", "this", "@self", "@here", "@chat"}
+
+
+async def resolve_default(client, event):
+    """Default destination: a configured chat, or this chat / the bot chat."""
+    val = (CFG.get("target") or "").strip()
+    eng = WORKER or client
+    if val.lower() in SELF_VALUES:
+        if WORKER and BOT_USERNAME:
+            return await WORKER.get_entity("@" + BOT_USERNAME), None
+        return await event.get_chat(), None
+    return await eng.get_entity(val), CFG.get("topic")
+
+
+def engine(event):
+    """Client that reads/copies/sends: the user session when configured."""
+    return WORKER or event.client
+
+
+def env_value(key: str) -> str:
+    """Read one key straight from .env (so a new login is picked up live)."""
+    try:
+        for line in (HERE / ".env").read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line.startswith(key + "="):
+                return line.split("=", 1)[1].strip().strip("'\"")
+    except Exception:
+        pass
+    return ""
+
+
+async def start_worker(sess: str) -> bool:
+    """Connect the user session used as the engine for private chats."""
+    global WORKER, PREMIUM
+    w = None
+    try:
+        w = TelegramClient(StringSession(sess), CFG["api_id"], CFG["api_hash"],
+                           connection_retries=15, retry_delay=3,
+                           request_retries=15, timeout=30)
+        await w.connect()
+        if not await w.is_user_authorized():
+            raise RuntimeError("SESSION is not authorized (run login_user.py)")
+        wme = await w.get_me()
+        WORKER = w
+        PREMIUM = bool(getattr(wme, "premium", False))
+        print(f"Worker: user session as {wme.first_name} (id {wme.id}) "
+              f"premium={PREMIUM}", flush=True)
+        return True
+    except Exception as e:
+        print(f"Worker disabled: {type(e).__name__}: {e}", flush=True)
+        if w is not None:
+            try:
+                await w.disconnect()
+            except Exception:
+                pass
+        return False
+
+
+async def watch_session():
+    """Pick up a freshly linked account without restarting the bot."""
+    seen = env_value("SESSION")
+    while True:
+        await asyncio.sleep(10)
+        if WORKER is not None:
+            return
+        cur = env_value("SESSION")
+        if not cur or cur == seen:
+            continue
+        seen = cur
+        if await start_worker(cur):
+            return
+
+
+def is_allowed(uid: int, allowed: set[int]) -> bool:
+    return not allowed or uid in allowed
+
+
+def link_for(entity, msg_id: int, topic: int | None) -> str:
+    if type(entity).__name__ == "User":
+        return ""  # delivered straight into this chat
+    username = getattr(entity, "username", None)
+    if username:
+        if topic:
+            return f"https://t.me/{username}/{topic}/{msg_id}"
+        return f"https://t.me/{username}/{msg_id}"
+    cid = getattr(entity, "id", 0)
+    return f"https://t.me/c/{cid}/{msg_id}"
+
+
+LINK_RE = re.compile(r"^(https?://)?(www\.)?(t\.me|telegram\.me|telegram\.dog|tx\.me)/", re.I)
+
+
+def extract_links(text: str) -> list[dict]:
+    """All t.me message links in a message, in the order they appear."""
+    out = []
+    for tok in re.split(r"\s+", text or ""):
+        if not LINK_RE.match(tok):
+            continue
+        parsed = parse_any_link(tok)
+        if parsed and parsed.get("msg"):
+            out.append(parsed)
+    return out
+
+
+TARGET_TOKEN_RE = re.compile(r"^(@[A-Za-z0-9_]{3,}|-100\d+|(https?://)?(t\.me|telegram\.me)/[A-Za-z0-9_]{3,}/?)$", re.I)
+
+
+def extract_target(text: str) -> str | None:
+    for tok in re.split(r"\s+", text or ""):
+        if TARGET_TOKEN_RE.match(tok) and not extract_links(tok):
+            return tok
+    return None
+
+
+def parse_any_link(text: str) -> dict | None:
+    text = (text or "").strip()
+    if not text:
+        return None
+    if re.fullmatch(r"-?\d+", text):
+        return None
+    if not re.match(r"^(https?://)?(www\.)?(t\.me|telegram\.me|telegram\.dog|tx\.me)/", text, re.I):
+        text = "t.me/" + text.lstrip("@/")
+    try:
+        return parse_link(text)
+    except Exception:
+        return None
+
+
+# ------------------------------------------------------------------ the flow --
+
+async def ask_start(event):
+    SESSIONS[event.sender_id] = {"step": "start"}
+    await event.respond(WELCOME)
+
+
+async def handle_start_link(event, text):
+    parsed = parse_any_link(text)
+    if not parsed or not parsed.get("msg"):
+        await event.respond("That is not a message link. Send something like "
+                            "`https://t.me/channel/100`.")
+        return
+    try:
+        client = engine(event)
+        entity = await resolve(client, parsed, join=(parsed.get("kind") == "invite"))
+        msg = await client.get_messages(entity, ids=parsed["msg"])
+    except SystemExit as e:
+        await event.respond(f"⚠️ {e}")
+        return
+    except Exception as e:
+        await event.respond(f"⚠️ Cannot read that message: {type(e).__name__}: {e}")
+        return
+    if not msg:
+        await event.respond("That message id does not exist (or was deleted). Send another link.")
+        return
+    SESSIONS[event.sender_id] = {
+        "step": "end", "start": parsed, "start_chat": chat_key(parsed),
+        "preview": f"{msg.id} · {kind_of(msg)} · {human(media_size(msg))}",
+    }
+    await event.respond(
+        f"✅ First: `{chat_key(parsed)}/{parsed['msg']}` ({SESSIONS[event.sender_id]['preview']})\n\n"
+        f"Now send the **last message link** (same channel), or `same` for only this one.")
+
+
+def ref_of(entity, msg_id: int) -> dict:
+    """A stable {kind, chat, msg} reference for a resolved entity."""
+    if type(entity).__name__ == "User":
+        return {"kind": "private", "chat": entity.id, "msg": msg_id}
+    return {"kind": "private", "chat": int(f"-100{entity.id}"), "msg": msg_id}
+
+
+async def join_invite(event, parsed):
+    try:
+        entity = await resolve(event.client, parsed, True)
+    except SystemExit as e:
+        await event.respond(f"⚠️ {e}")
+        return None
+    except Exception as e:
+        await event.respond(f"⚠️ Cannot join that invite: {type(e).__name__}: {e}\n"
+                            "Ask a channel admin to add @SyncMirrorBot instead.")
+        return None
+    return entity
+
+
+async def quick_start(event, links, target_text=None):
+    """Pasted link(s) -> range -> default destination (or the one given)."""
+    first, last = links[0], links[-1]
+    if last["msg"] < first["msg"]:
+        await event.respond("The second link is before the first one.")
+        return
+
+    try:
+        client = engine(event)
+        entity = await resolve(client, first, join=(first.get("kind") == "invite"))
+        m = await client.get_messages(entity, ids=first["msg"])
+        info = f" ({kind_of(m)} · {human(media_size(m))})" if m else ""
+    except SystemExit as e:
+        await event.respond(f"⚠️ {e}")
+        return
+    except Exception as e:
+        await event.respond(f"⚠️ Cannot read that message: {type(e).__name__}: {e}")
+        return
+
+    if chat_key(last) != chat_key(first):
+        try:
+            other = await resolve(client, last, join=(last.get("kind") == "invite"))
+        except SystemExit as e:
+            await event.respond(f"⚠️ {e}")
+            return
+        except Exception as e:
+            await event.respond(f"⚠️ Cannot read the second link: {type(e).__name__}: {e}")
+            return
+        if getattr(other, "id", None) != getattr(entity, "id", None):
+            await event.respond("Both links must be in the same channel.")
+            return
+
+    first_ref = ref_of(entity, first["msg"])
+    name = getattr(entity, "username", None) or str(getattr(entity, "id", "?"))
+    st = {"step": "target", "start": first_ref, "start_chat": name, "end": last["msg"]}
+    SESSIONS[event.sender_id] = st
+    st["range_info"] = f"`{name}/{first['msg']}..{last['msg']}`{info}"
+
+    if target_text:
+        await event.respond(f"📥 Range {st['range_info']}")
+        await handle_target_text(event, target_text)
+        return
+
+    try:
+        target, dtopic = await resolve_default(event.client, event)
+    except Exception:
+        await event.respond(f"📥 Range {st['range_info']}")
+        await ask_target(event)
+        return
+    st["target"] = target
+    st["target_ref"] = getattr(target, "username", None) or str(getattr(target, "id", "chat"))
+    st["dTopic"] = dtopic
+    if getattr(target, "forum", False) and dtopic is not None:
+        st["topic"] = dtopic
+        st["step"] = "confirm"
+        await show_confirm(event, prefix=f"📥 Range {st['range_info']}")
+    else:
+        st["step"] = "topic"
+        await event.respond(f"📥 Range {st['range_info']}")
+        await ask_topic(event, getattr(target, "forum", False), suggest=dtopic)
+
+
+async def handle_end_link(event, text):
+    st = SESSIONS.get(event.sender_id) or {}
+    if text.strip().lower() in {"same", "only", "one", "-"}:
+        end = st["start"]["msg"]
+    else:
+        parsed = parse_any_link(text)
+        if not parsed or not parsed.get("msg"):
+            digits = text.strip()
+            if digits.isdigit():
+                parsed = {"kind": st["start"]["kind"], "chat": st["start"]["chat"],
+                          "msg": int(digits)}
+            else:
+                await event.respond("Send the last message link, or `same`.")
+                return
+        if chat_key(parsed) != st["start_chat"]:
+            await event.respond("The last link must be in the same channel as the first.")
+            return
+        end = parsed["msg"]
+    if end < st["start"]["msg"]:
+        await event.respond("The last id is before the first one.")
+        return
+    st.update(step="target", end=end)
+    await ask_target(event)
+
+
+async def ask_target(event):
+    default = (CFG["target"] or "").strip()
+    buttons = []
+    if default.lower() in SELF_VALUES:
+        buttons.append([Button.inline("Use this chat", b"tgt:default")])
+    elif default:
+        label = default + (f" · topic {CFG['topic']}" if CFG["topic"] else "")
+        buttons.append([Button.inline(f"Use {label}", b"tgt:default")])
+    buttons.append([Button.inline("Another destination…", b"tgt:other")])
+    await event.respond("Where should I post?\n\n"
+                        "Tap a button, send `skip` for the default, or send "
+                        "`@name` / a t.me link / a `-100…` id.",
+                        buttons=buttons)
+
+
+async def handle_target_text(event, text):
+    st = SESSIONS[event.sender_id]
+    if text.strip().lower() in {"skip", "default", "-", "none", "same", "here"}:
+        try:
+            target, dtopic = await resolve_default(client, event)
+        except Exception as e:
+            await event.respond(f"⚠️ Default destination failed: {type(e).__name__}: {e}")
+            return
+        st["target"] = target
+        st["target_ref"] = getattr(target, "username", None) or str(getattr(target, "id", "chat"))
+        st["dTopic"] = dtopic
+        st["step"] = "topic"
+        await ask_topic(event, getattr(target, "forum", False), suggest=dtopic)
+        return
+
+    parsed = parse_any_link(text)
+    try:
+        client = engine(event)
+        if parsed:
+            target = await resolve(client, parsed, False)
+            ref = chat_key(parsed)
+        else:
+            ref = text.strip()
+            target = await client.get_entity(int(ref) if re.fullmatch(r"-?\d+", ref) else ref)
+    except SystemExit as e:
+        await event.respond(f"⚠️ {e}")
+        return
+    except Exception as e:
+        await event.respond(f"⚠️ Cannot use that destination: {type(e).__name__}: {e}\n"
+                            "The bot must be a member there (admin with 'Post messages').")
+        return
+    if getattr(target, "bot", False):
+        await event.respond("That is a bot — Telegram does not let bots message bots.\n"
+                            "Send `skip` to post here in this chat instead.")
+        return
+    st = SESSIONS[event.sender_id]
+    st["target"] = target
+    st["target_ref"] = getattr(target, "username", None) or ref
+    st["step"] = "topic"
+    await ask_topic(event, getattr(target, "forum", False))
+
+
+async def ask_topic(event, forum: bool, suggest=None):
+    if not forum:
+        st = SESSIONS[event.sender_id]
+        st["topic"] = None
+        st["step"] = "confirm"
+        await show_confirm(event)
+        return
+    buttons = []
+    if suggest:
+        buttons.append([Button.inline(f"Use topic {suggest}", b"topic:def")])
+    buttons.append([Button.inline("General (no topic)", b"topic:none")])
+    await event.respond(
+        "This chat has topics. Send the **topic id** (the number in "
+        "`t.me/…/<topic_id>`), or `none` for General.\n"
+        "Example: the link `https://t.me/syncourse/2` means topic `2`.",
+        buttons=buttons)
+
+
+async def handle_topic_text(event, text):
+    st = SESSIONS[event.sender_id]
+    t = text.strip()
+    if t.lower() in {"none", "general", "0"}:
+        st["topic"] = None
+    elif t.isdigit():
+        st["topic"] = int(t)
+    else:
+        await event.respond("Send a number (the topic id), or `none`.")
+        return
+    st["step"] = "confirm"
+    await show_confirm(event)
+
+
+async def show_confirm(event, prefix: str = ""):
+    st = SESSIONS[event.sender_id]
+    try:
+        client = engine(event)
+        source = await resolve(client, st["start"], False)
+        ids = list(range(st["start"]["msg"], st["end"] + 1))
+        msgs = await fetch_ids(client, source, ids)
+        missing = [i for i in ids if i not in msgs]
+        if missing:
+            await event.respond(f"⚠️ These ids are missing in the source: {missing}\n"
+                                "Send /start to try another range.")
+            return
+        msgs = await expand_albums(client, source, msgs)
+        units = build_units(msgs)
+        st["units"] = len(units)
+        st["total"] = sum((media_size(m) or 0) for u in units for m in u)
+        long_caps = sum(1 for u in units for m in u
+                        if len(m.raw_text or "") > CAPTION_LIMIT_BOT)
+    except SystemExit as e:
+        await event.respond(f"⚠️ {e}")
+        return
+    except Exception as e:
+        await event.respond(f"⚠️ Cannot read the range: {type(e).__name__}: {e}")
+        return
+
+    tgt = getattr(st["target"], "title", st.get("target_ref"))
+    note = (f"\n\n_messages: {st['units']} · {human(st['total'])}_"
+            + (f"\n_{long_caps} long caption(s) will continue as a reply_"
+               if long_caps else ""))
+    await event.respond(
+        (prefix + "\n\n" if prefix else "") +
+        f"**Ready to mirror**\n\n"
+        f"• from `{st['start_chat']}/{st['start']['msg']}` to `{st['start_chat']}/{st['end']}`\n"
+        f"• to **{tgt}**" + (f" · topic {st['topic']}" if st["topic"] else "") + note,
+        buttons=[[Button.inline("Start", b"go")],
+                 [Button.inline("Change destination", b"tgt:other"),
+                  Button.inline("Cancel", b"cancel")]])
+
+
+# --------------------------------------------------------------------- job ---
+
+def make_args(topic):
+    return SimpleNamespace(
+        topic=topic, is_bot=(WORKER is None),
+        long_caption="split",
+        caption_limit=(4096 if (WORKER is not None and PREMIUM) else CAPTION_LIMIT_BOT),
+        photos_as_files=False, upload_workers=8, workers=8,
+        mode="auto", force=False,
+    )
+
+
+async def run_job(client, st, status):
+    """Mirror one unit at a time, in order, rolling back on failure."""
+    client = WORKER or client
+    args = make_args(st["topic"])
+    source = await resolve(client, st["start"], False)
+    target = st["target"]
+    ids = list(range(st["start"]["msg"], st["end"] + 1))
+    msgs = await fetch_ids(client, source, ids)
+    msgs = await expand_albums(client, source, msgs)
+    units = build_units(msgs)
+
+    posted: list[int] = []
+    groups: list[list[int]] = []
+    ok = True
+    t0 = time.time()
+    try:
+      for n, unit in enumerate(units, 1):
+        first, last = unit[0], unit[-1]
+        head = f"{n}/{len(units)} · `{first.id}..{last.id}` {kind_of(first)} {human(media_size(first))}"
+        await status(f"⏳ {head}\nposted so far: {len(posted)}")
+        try:
+            out = await copy_unit(client, target, unit, args)
+            if not out:  # nothing copyable (text-only) -> use the normal path
+                raise RuntimeError("empty copy result")
+        except Exception:
+            p = await prepare_unit(client, source, unit, args, Path("/tmp/tgm-cache"))
+            out = await send_unit(client, target, p, args)
+        out = out if isinstance(out, list) else [out]
+        got = [m.id for m in out if m is not None]
+        groups.append(got)
+        posted.extend(got)
+    except Exception as e:
+      if posted:
+          try:
+              await client.delete_messages(target, posted)
+              await status(f"⚠️ failed, rolled back {len(posted)} post(s)")
+          except Exception:
+              pass
+      raise RuntimeError(f"{type(e).__name__}: {e} (rolled back {len(posted)})") from e
+
+    # verify order + captions
+    fetched = {}
+    for i in range(0, len(posted), 50):
+        for m in await client.get_messages(target, ids=posted[i:i + 50]):
+            if m is not None:
+                fetched[m.id] = m
+    links, bad = [], 0
+    for unit, gids in zip(units, groups):
+        if not gids:
+            bad += 1
+            continue
+        tid = gids[0]
+        m = fetched.get(tid)
+        src = unit[0]
+        if m is None or len(gids) != len(unit):
+            bad += 1
+            continue
+        got_cap = m.raw_text or ""
+        want = src.raw_text or ""
+        if got_cap != want and not want.startswith(got_cap):
+            bad += 1
+        links.append(link_for(target, tid, st["topic"]))
+    ok = bad == 0 and len(groups) == len(units)
+
+    async with HISTORY_LOCK:
+        with open(HISTORY, "a", encoding="utf-8") as f:
+            f.write(json.dumps({
+                "time": dt.datetime.now(dt.timezone.utc).isoformat(),
+                "source": st["start_chat"], "ids": [st["start"]["msg"], st["end"]],
+                "target": st.get("target_ref"), "topic": st["topic"],
+                "posted": posted, "seconds": round(time.time() - t0, 1), "ok": ok,
+            }, ensure_ascii=False) + "\n")
+
+    return ok, links, posted, round(time.time() - t0, 1)
+
+
+# ------------------------------------------------------------------ handlers --
+
+CFG: dict = {}
+
+
+def main() -> None:
+    global CFG
+    CFG = cfg()
+    if not CFG["token"]:
+        raise SystemExit("No BOT_TOKEN (or BOT_UI_TOKEN) in .env")
+
+    client = TelegramClient(CFG["session"], CFG["api_id"], CFG["api_hash"],
+                            connection_retries=15, retry_delay=3,
+                            request_retries=15, timeout=30)
+
+    @client.on(events.NewMessage(incoming=True))
+    async def on_message(event):
+        global BUSY
+        uid = event.sender_id or 0
+        if event.message.media:
+            return  # mirrored content arriving in this chat, not a command
+        text = (event.raw_text or "").strip()
+        if not is_allowed(uid, CFG["allowed"]):
+            await event.respond(f"⛔ Not authorized.\nYour id: `{uid}`\n"
+                                "Ask the owner to add it to ALLOWED_USERS.")
+            return
+
+        cmd = text.split()[0].lower() if text.startswith("/") else ""
+        if cmd in ("/start", "/mirror"):
+            if BUSY:
+                await event.respond("A job is running right now. Try again in a moment.")
+                return
+            await ask_start(event)
+            return
+        if cmd == "/cancel":
+            SESSIONS.pop(uid, None)
+            await event.respond("Cancelled.")
+            return
+        if cmd == "/help":
+            await event.respond(HELP)
+            return
+        if cmd == "/status":
+            st = SESSIONS.get(uid)
+            engine_line = ("🔑 engine: your account (private chats OK)"
+                           if WORKER is not None else
+                           "🔒 engine: bot only (public chats; add the bot to a private one)")
+            lines = [
+                f"🤖 bot: running ({'busy with a job' if BUSY else 'idle'})",
+                engine_line,
+                f"📥 default: {CFG['target'] or '(not set)'}"
+                + (f" · topic {CFG['topic']}" if CFG['topic'] else ""),
+            ]
+            if st:
+                lines.append(f"🧭 step: {st.get('step')} · range: "
+                             f"{st.get('start_chat','?')}/{st.get('start',{}).get('msg','?')}"
+                             f"..{st.get('end','?')}")
+            else:
+                lines.append("🧭 no conversation in progress")
+            await event.respond("\n".join(lines))
+            return
+        if BUSY:
+            if WORKER is not None and not text.startswith("/"):
+                return  # mirrored text landing in this chat, not a command
+            await event.respond("A job is running right now. Wait for it to finish.")
+            return
+
+        links = extract_links(text)
+        if len(links) == 1 and links[0].get("kind") == "invite" and not links[0].get("msg"):
+            ent = await join_invite(event, links[0])
+            if ent is not None:
+                await event.respond(f"✅ Joined **{getattr(ent,'title','the channel')}**.\n"
+                                    "Now send the two message links (or one link).")
+            return
+
+        st = SESSIONS.get(uid)
+        if not st:
+            if links:
+                await quick_start(event, links, extract_target(text))
+            else:
+                await ask_start(event)
+            return
+
+        step = st.get("step")
+        if step == "start":
+            if len(links) >= 2:
+                await quick_start(event, links, extract_target(text))
+            else:
+                await handle_start_link(event, text)
+        elif step == "end":
+            await handle_end_link(event, text)
+        elif step == "target":
+            await handle_target_text(event, text)
+        elif step == "topic":
+            await handle_topic_text(event, text)
+        elif step == "confirm":
+            await event.respond("Tap **Start** or **Cancel** above, or send /cancel.")
+        else:
+            await ask_start(event)
+
+    @client.on(events.CallbackQuery)
+    async def on_button(event):
+        global BUSY
+        uid = event.sender_id or 0
+        if not is_allowed(uid, CFG["allowed"]):
+            await event.answer("Not authorized", alert=True)
+            return
+        data = event.data.decode()
+        st = SESSIONS.get(uid)
+
+        if data == "cancel":
+            SESSIONS.pop(uid, None)
+            await event.edit("Cancelled.")
+            return
+
+        if data == "tgt:default":
+            try:
+                target, dtopic = await resolve_default(event.client, event)
+            except Exception as e:
+                await event.answer(f"Cannot open the default destination: {e}", alert=True)
+                return
+            st.update(target=target,
+                      target_ref=getattr(target, "username", None) or str(getattr(target, "id", "chat")))
+            st["step"] = "confirm" if not getattr(target, "forum", False) else "topic"
+            name = getattr(target, "title", None) or getattr(target, "first_name", None) or "this chat"
+            await event.edit(f"Destination: **{name}**")
+            if st["step"] == "topic":
+                if dtopic is not None:
+                    st["topic"] = dtopic
+                    st["step"] = "confirm"
+                    await show_confirm(event)
+                else:
+                    await ask_topic(event, True)
+            else:
+                st["topic"] = None
+                await show_confirm(event)
+            return
+
+        if data == "tgt:other":
+            if st:
+                st["step"] = "target"
+            await event.edit("Send the destination: `@name`, a t.me link, or `-100…` id.")
+            return
+
+        if data == "topic:def":
+            st["topic"] = CFG["topic"]
+            st["step"] = "confirm"
+            await event.edit(f"Topic: {CFG['topic']}")
+            await show_confirm(event)
+            return
+
+        if data == "topic:none":
+            st["topic"] = None
+            st["step"] = "confirm"
+            await event.edit("Topic: General")
+            await show_confirm(event)
+            return
+
+        if data == "go":
+            if not st:
+                await event.answer("Session expired, send /start", alert=True)
+                return
+            if BUSY:
+                await event.answer("Already running", alert=True)
+                return
+            BUSY = True
+            SESSIONS.pop(uid, None)
+
+            async def status(text):
+                try:
+                    await msg.edit(text)
+                except Exception:
+                    pass
+
+            msg = await event.edit("⏳ Starting…")
+            try:
+                ok, links, posted, secs = await run_job(event.client, st, status)
+                if ok:
+                    body = "\n".join(x for x in links[:60] if x)
+                    more = "" if len(links) <= 60 else f"\n… and {len(links)-60} more"
+                    where = f"\n\n{body}{more}" if body else "\ndelivered in this chat."
+                    await msg.edit(f"✅ **Done** in {secs}s · {len(posted)} post(s){where}")
+                else:
+                    await msg.edit("⚠️ Finished with mismatches — check the chat.")
+            except Exception as e:
+                await msg.edit(f"❌ Failed: {e}")
+            finally:
+                BUSY = False
+            return
+
+        await event.answer()
+
+    async def runner():
+        global WORKER, BOT_USERNAME, PREMIUM
+        await client.start(bot_token=CFG["token"])
+        me = await client.get_me()
+        BOT_USERNAME = me.username or ""
+        sess = env_value("SESSION")
+        if sess and not await start_worker(sess):
+            asyncio.create_task(watch_session())
+        elif not sess:
+            print("Worker: none (public chats only until you link an account)",
+                  flush=True)
+            asyncio.create_task(watch_session())
+        print(f"Bot @{me.username} is listening.")
+        print(f"Allowed users: {sorted(CFG['allowed']) or 'EMPTY (everyone; ids are shown to you)'}")
+        print(f"Default target: {CFG['target'] or '(none)'} topic={CFG['topic']}", flush=True)
+        await client.run_until_disconnected()
+
+    asyncio.run(runner())
+
+
+if __name__ == "__main__":
+    main()

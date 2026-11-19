@@ -1,0 +1,28 @@
+# secrets / credentials — never commit
+.env
+*.session
+*.session-journal
+.login_state.json
+qr_url.txt
+qr.png
+qr.html
+
+# runtime state and logs
+*.log
+bot_ui_history.jsonl
+mirror_state.json
+mirror_manifest.json
+state.json
+manifest.json
+cache/
+tmp/
+
+# python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# editors / OS
+.DS_Store
+*.swp
