@@ -82,6 +82,7 @@ PREMIUM = False
 HISTORY_LOCK = asyncio.Lock()
 SEEN_FILE = HERE / "bot_ui_seen.json"
 HANDLED: dict[int, list[int]] = {}   # chat -> recent handled message ids
+INFLIGHT: set[int] = set()           # being handled right now
 UPD_OFFSET: int | None = None  # Bot API getUpdates offset
 
 
@@ -753,13 +754,27 @@ def main() -> None:
 
     @client.on(events.NewMessage(incoming=True))
     async def on_message(event):
-        global BUSY
+        """Dedupe, run the handler, and only mark done if it finished."""
         uid = event.sender_id or 0
         mid = getattr(event.message, "id", 0)
         if uid and mid:
-            if mid in HANDLED.get(uid, ()):
-                return  # already handled by the Bot API inbox
-            mark_handled(uid, mid)
+            if mid in HANDLED.get(uid, ()) or mid in INFLIGHT:
+                return
+            INFLIGHT.add(mid)
+        try:
+            await handle_message(event)
+        except Exception as e:
+            print(f"[handler] {type(e).__name__}: {e}", flush=True)
+        else:
+            if uid and mid:
+                mark_handled(uid, mid)
+        finally:
+            INFLIGHT.discard(mid)
+
+    async def handle_message(event):
+        global BUSY
+        uid = event.sender_id or 0
+        mid = getattr(event.message, "id", 0)
         media = event.message.media
         if media and not isinstance(media, MessageMediaWebPage):
             return  # mirrored content arriving in this chat, not a command
