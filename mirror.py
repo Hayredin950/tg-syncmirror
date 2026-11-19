@@ -157,6 +157,17 @@ def progress(label: str):
     return cb
 
 
+def emit_progress(args, phase: str, label: str, cur, total) -> None:
+    """Forward progress to whoever asked for it (the bot UI), safely."""
+    cb = getattr(args, "on_progress", None)
+    if not cb:
+        return
+    try:
+        cb(phase, label, cur, total)
+    except Exception:
+        pass
+
+
 def media_size(m) -> int | None:
     if isinstance(m.media, MessageMediaDocument) and m.document:
         return m.document.size
@@ -202,7 +213,7 @@ FAST_CHUNK = 512 * 1024
 
 
 async def fast_download(client, entity, m, dest: Path, expected: int,
-                        workers: int, label: str) -> Path:
+                        workers: int, label: str, on_progress=None) -> Path:
     """Parallel, resumable download (several getFile ranges at once).
 
     A single MTProto stream is often throttled. This splits the file into
@@ -260,6 +271,11 @@ async def fast_download(client, entity, m, dest: Path, expected: int,
             last[0] = pct
             print(f"\r  {label}: {pct:5.1f}%  {human(total)}/{human(expected)}",
                   end="", flush=True)
+            if on_progress:
+                try:
+                    on_progress("\u2b07\ufe0f", label, total, expected)
+                except Exception:
+                    pass
 
     async def checkpoint(force=False):
         if force or total - saved[0] >= 4 * 1024 * 1024:
@@ -321,7 +337,7 @@ async def fast_download(client, entity, m, dest: Path, expected: int,
     return dest
 
 async def download_resume(client, entity, m, dest: Path, expected: int, label: str,
-                          max_attempts: int = 60) -> Path:
+                          max_attempts: int = 60, on_progress=None) -> Path:
     """Download a document, resuming from the bytes already on disk.
 
     Telethon's download_media restarts from zero; a single dropped connection on
@@ -352,6 +368,11 @@ async def download_resume(client, entity, m, dest: Path, expected: int, label: s
                         last_pct = pct
                         print(f"\r  {label}: {pct:5.1f}%  {human(have)}/{human(expected)}",
                               end="", flush=True)
+                        if on_progress:
+                            try:
+                                on_progress("\u2b07\ufe0f", label, have, expected)
+                            except Exception:
+                                pass
             print()
             if not expected or dest.stat().st_size == expected:
                 return dest
@@ -387,7 +408,8 @@ def clean_entities(text: str, ents, is_bot: bool = False):
 UPLOAD_CHUNK = 512 * 1024
 
 
-async def fast_upload_big(client, path: Path, label: str, workers: int = 8) -> tl_types.InputFileBig:
+async def fast_upload_big(client, path: Path, label: str, workers: int = 8,
+                          on_progress=None) -> tl_types.InputFileBig:
     """Upload a >10 MB file with several saveBigFilePart calls in flight."""
     size = path.stat().st_size
     parts = max(1, math.ceil(size / UPLOAD_CHUNK))
@@ -414,6 +436,11 @@ async def fast_upload_big(client, path: Path, label: str, workers: int = 8) -> t
                         last[0] = pct
                         print(f"\r  {label}: {pct:5.1f}%  {human(done)}/{human(size)}",
                               end="", flush=True)
+                        if on_progress:
+                            try:
+                                on_progress("\u2b06\ufe0f", label, done, size)
+                            except Exception:
+                                pass
                         if done >= size:
                             print()
                     return
@@ -713,18 +740,30 @@ async def prepare_unit(client, source, unit, args, workdir) -> "Prepared":
                 print(f"[cache] {m.id} {dest.name}")
             else:
                 print(f"[download] {m.id} ({k}, {human(expected)})")
+                cb = getattr(args, "on_progress", None)
                 if isinstance(m.media, MessageMediaDocument) and m.document and expected:
                     if args.workers > 1:
                         dest = await fast_download(client, source, m, Path(dest),
-                                                   expected, args.workers, f"dl {m.id}")
+                                                   expected, args.workers, f"dl {m.id}",
+                                                   on_progress=cb)
                     else:
                         dest = await download_resume(client, source, m, Path(dest),
-                                                     expected, f"dl {m.id}")
+                                                     expected, f"dl {m.id}",
+                                                     on_progress=cb)
                     path = str(dest)
                 else:
-                    path = await client.download_media(
-                        m, file=str(dest),
-                        progress_callback=progress(f"dl {m.id}"))
+                    plain = progress(f"dl {m.id}")
+
+                    def cb2(cur, total, _plain=plain, _id=m.id, _cb=cb):
+                        _plain(cur, total)
+                        if _cb:
+                            try:
+                                _cb("\u2b07\ufe0f", f"dl {_id}", cur, total)
+                            except Exception:
+                                pass
+
+                    path = await client.download_media(m, file=str(dest),
+                                                       progress_callback=cb2)
                 if not path or not os.path.exists(str(path)):
                     raise RuntimeError(f"download failed for {m.id}")
                 dest = Path(path)
@@ -988,10 +1027,11 @@ async def send_unit(client, target, p: Prepared, args):
         captions = [(m.raw_text or "") for m in p.unit]
         ents = [clean_entities(m.raw_text or "", m.entities, args.is_bot) or [] for m in p.unit]
         files = []
-        for x in p.paths:
+        for x, src in zip(p.paths, p.unit):
             if x and Path(x).stat().st_size > 10 * 1024 * 1024 and args.upload_workers > 1:
-                files.append(await fast_upload_big(client, Path(x),
-                                                   f"ul {m.id}", args.upload_workers))
+                files.append(await fast_upload_big(
+                    client, Path(x), f"ul {src.id}", args.upload_workers,
+                    on_progress=getattr(args, "on_progress", None)))
             else:
                 files.append(x)
         return await retry_flood(lambda: client.send_file(
@@ -1010,7 +1050,9 @@ async def send_unit(client, target, p: Prepared, args):
 
     file_arg = path
     if path and Path(path).stat().st_size > 10 * 1024 * 1024 and args.upload_workers > 1:
-        file_arg = await fast_upload_big(client, Path(path), f"ul {m.id}", args.upload_workers)
+        file_arg = await fast_upload_big(
+            client, Path(path), f"ul {m.id}", args.upload_workers,
+            on_progress=getattr(args, "on_progress", None))
 
     sent = None
     if not path:

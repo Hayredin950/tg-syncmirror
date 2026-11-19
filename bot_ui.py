@@ -546,6 +546,26 @@ async def show_confirm(event, prefix: str = ""):
 
 # --------------------------------------------------------------------- job ---
 
+def progress_reporter(status, head):
+    """Turn engine progress into a throttled status edit with a percentage."""
+    state = {"t": 0.0}
+
+    def cb(phase: str, label: str, cur, total):
+        now = time.time()
+        if total and cur < total and now - state["t"] < 3:
+            return
+        state["t"] = now
+        pct = (cur * 100 / total) if total else 0.0
+        text = (f"{head}\n{phase} {label}: {pct:.0f}% · "
+                f"{human(cur)} / {human(total)}")
+        try:
+            asyncio.get_running_loop().create_task(status(text))
+        except RuntimeError:
+            pass
+
+    return cb
+
+
 def real_units(units):
     """Drop service messages (pins/joins) and empty posts: nothing to copy."""
     return [u for u in units
@@ -563,7 +583,7 @@ def make_args(topic, is_bot=None):
                        else (4096 if (WORKER is not None and PREMIUM)
                              else CAPTION_LIMIT_BOT)),
         photos_as_files=False, upload_workers=8, workers=8,
-        mode="auto", force=False,
+        mode="auto", force=False, on_progress=None,
     )
 
 
@@ -618,6 +638,9 @@ async def run_job(client, st, status):
         first, last = unit[0], unit[-1]
         head = f"{n}/{len(units)} · `{first.id}..{last.id}` {kind_of(first)} {human(media_size(first))}"
         await status(f"⏳ {head}\nposted so far: {len(posted)}")
+        rep = progress_reporter(status, head)
+        args.on_progress = rep
+        bot_args.on_progress = rep
 
         out, sender, starget = None, None, None
         # 1) the bot: server-side copy (instant) and the only account Telegram
