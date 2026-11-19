@@ -28,6 +28,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from telethon import Button, TelegramClient, events
+from telethon.tl.types import MessageMediaWebPage
 from telethon.sessions import StringSession
 
 import mirror
@@ -375,6 +376,7 @@ async def quick_start(event, links, target_text=None):
         return
     st["target"] = target
     st["target_ref"] = getattr(target, "username", None) or str(getattr(target, "id", "chat"))
+    st["origin"] = event.chat_id
     st["dTopic"] = dtopic
     if getattr(target, "forum", False) and dtopic is not None:
         st["topic"] = dtopic
@@ -436,6 +438,7 @@ async def handle_target_text(event, text):
             return
         st["target"] = target
         st["target_ref"] = getattr(target, "username", None) or str(getattr(target, "id", "chat"))
+        st["origin"] = event.chat_id
         st["dTopic"] = dtopic
         st["step"] = "topic"
         await ask_topic(event, getattr(target, "forum", False), suggest=dtopic)
@@ -464,6 +467,7 @@ async def handle_target_text(event, text):
     st = SESSIONS[event.sender_id]
     st["target"] = target
     st["target_ref"] = getattr(target, "username", None) or ref
+    st["origin"] = event.chat_id
     st["step"] = "topic"
     await ask_topic(event, getattr(target, "forum", False))
 
@@ -509,11 +513,12 @@ async def show_confirm(event, prefix: str = ""):
         msgs = await fetch_ids(client, source, ids)
         missing = [i for i in ids if i not in msgs]
         if missing:
-            await event.respond(f"⚠️ These ids are missing in the source: {missing}\n"
-                                "Send /start to try another range.")
+            await event.respond(f"ℹ️ Skipping ids that don't exist in the source: {missing}")
+        if not msgs:
+            await event.respond("⚠️ None of those ids exist in the source.")
             return
         msgs = await expand_albums(client, source, msgs)
-        units = build_units(msgs)
+        units = real_units(build_units(msgs))
         st["units"] = len(units)
         st["total"] = sum((media_size(m) or 0) for u in units for m in u)
         long_caps = sum(1 for u in units for m in u
@@ -541,11 +546,22 @@ async def show_confirm(event, prefix: str = ""):
 
 # --------------------------------------------------------------------- job ---
 
-def make_args(topic):
+def real_units(units):
+    """Drop service messages (pins/joins) and empty posts: nothing to copy."""
+    return [u for u in units
+            if any(getattr(m, "media", None) is not None or (m.raw_text or "")
+                   for m in u)]
+
+
+def make_args(topic, is_bot=None):
+    if is_bot is None:
+        is_bot = (WORKER is None)
     return SimpleNamespace(
-        topic=topic, is_bot=(WORKER is None),
+        topic=topic, is_bot=is_bot,
         long_caption="split",
-        caption_limit=(4096 if (WORKER is not None and PREMIUM) else CAPTION_LIMIT_BOT),
+        caption_limit=(CAPTION_LIMIT_BOT if is_bot
+                       else (4096 if (WORKER is not None and PREMIUM)
+                             else CAPTION_LIMIT_BOT)),
         photos_as_files=False, upload_workers=8, workers=8,
         mode="auto", force=False,
     )
@@ -553,57 +569,119 @@ def make_args(topic):
 
 async def run_job(client, st, status):
     """Mirror one unit at a time, in order, rolling back on failure."""
+    botc = client                      # the daemon client is the bot account
     client = WORKER or client
     args = make_args(st["topic"])
     source = await resolve(client, st["start"], False)
     target = st["target"]
+
+    # Protected chats refuse copies made by a *user* account, but Telegram
+    # lets the bot re-use the media reference (server-side copy, instant).
+    # So the bot is the preferred copy engine whenever it can see both ends.
+    bot_args = make_args(st["topic"], is_bot=True)
+    bot_source = bot_target = None
+    try:
+        ref = str(st.get("target_ref") or "")
+        if BOT_USERNAME and ref.lstrip("@").lower() == BOT_USERNAME.lower():
+            # destination is "this chat": for the bot that is the user's DM,
+            # not the bot itself (bots cannot message bots)
+            peer = st.get("origin")
+        else:
+            peer = int(ref) if ref.lstrip("-").isdigit() else ref
+        bot_target = await asyncio.wait_for(botc.get_entity(peer), 20)
+        bot_source = await asyncio.wait_for(resolve(botc, st["start"], False), 20)
+    except Exception as e:
+        print(f"[bot-copy] unavailable: {type(e).__name__}: {e}", flush=True)
+        bot_source = bot_target = None
     ids = list(range(st["start"]["msg"], st["end"] + 1))
     msgs = await fetch_ids(client, source, ids)
     msgs = await expand_albums(client, source, msgs)
-    units = build_units(msgs)
+    units = real_units(build_units(msgs))
 
     posted: list[int] = []
     groups: list[list[int]] = []
+    senders: list[tuple] = []      # (client, target) that sent each group
     ok = True
     t0 = time.time()
+    cached: dict[int, object] = {}
+
+    async def unit_for_bot(unit):
+        """Same album, but with the bot's own file references."""
+        missing = [m.id for m in unit if m.id not in cached]
+        if missing:
+            cached.update(await fetch_ids(botc, bot_source, missing))
+        got = [cached.get(m.id) for m in unit]
+        return got if all(got) else None
+
     try:
       for n, unit in enumerate(units, 1):
         first, last = unit[0], unit[-1]
         head = f"{n}/{len(units)} · `{first.id}..{last.id}` {kind_of(first)} {human(media_size(first))}"
         await status(f"⏳ {head}\nposted so far: {len(posted)}")
-        try:
-            out = await copy_unit(client, target, unit, args)
-            if not out:  # nothing copyable (text-only) -> use the normal path
-                raise RuntimeError("empty copy result")
-        except Exception as e:
-            why = type(e).__name__
-            if why == "ChatForwardsRestrictedError":
-                await status(f"🔒 {head}\n"
-                             "this chat is protected (saving content restricted)\n"
-                             "Telegram blocks copying — downloading + re-uploading")
-            print(f"[copy] {first.id}..{last.id} fell back to download: "
-                  f"{why}: {e}", flush=True)
-            p = await prepare_unit(client, source, unit, args, Path("/tmp/tgm-cache"))
-            out = await send_unit(client, target, p, args)
+
+        out, sender, starget = None, None, None
+        # 1) the bot: server-side copy (instant) and the only account Telegram
+        #    lets re-use media that lives in a protected chat
+        if bot_source is not None and bot_target is not None:
+            try:
+                bunit = await unit_for_bot(unit)
+                if bunit:
+                    out = await copy_unit(botc, bot_target, bunit, bot_args)
+                    sender, starget = botc, bot_target
+            except Exception as be:
+                print(f"[bot-copy] {first.id}..{last.id} -> "
+                      f"{type(be).__name__}: {be}", flush=True)
+                out = None
+
+        # 2) the user account (works in every chat it is a member of)
+        if not out:
+            try:
+                out = await copy_unit(client, target, unit, args)
+                sender, starget = client, target
+            except Exception as e:
+                why = type(e).__name__
+                print(f"[copy] {first.id}..{last.id} fell back: {why}: {e}",
+                      flush=True)
+                if why == "ChatForwardsRestrictedError":
+                    await status(f"🔒 {head}\n"
+                                 "this chat is protected (saving content restricted)\n"
+                                 "downloading + re-uploading")
+                p = await prepare_unit(client, source, unit, args,
+                                       Path("/tmp/tgm-cache"))
+                if bot_target is not None:
+                    out = await send_unit(botc, bot_target, p, bot_args)
+                    sender, starget = botc, bot_target
+                else:
+                    out = await send_unit(client, target, p, args)
+                    sender, starget = client, target
+
         out = out if isinstance(out, list) else [out]
         got = [m.id for m in out if m is not None]
+        if not got:
+            raise RuntimeError(f"{first.id}..{last.id}: nothing was posted")
         groups.append(got)
+        senders.append((sender, starget))
         posted.extend(got)
     except Exception as e:
       if posted:
-          try:
-              await client.delete_messages(target, posted)
-              await status(f"⚠️ failed, rolled back {len(posted)} post(s)")
-          except Exception:
-              pass
+          for (sc, stg), gids in zip(senders, groups):
+              if not gids:
+                  continue
+              try:
+                  await sc.delete_messages(stg, gids)
+              except Exception:
+                  pass
+          await status(f"⚠️ failed, rolled back {len(posted)} post(s)")
       raise RuntimeError(f"{type(e).__name__}: {e} (rolled back {len(posted)})") from e
 
-    # verify order + captions
+    # verify order + captions with the same client that did the posting:
+    # the bot and the user see different message ids in the same chat
     fetched = {}
-    for i in range(0, len(posted), 50):
-        for m in await client.get_messages(target, ids=posted[i:i + 50]):
-            if m is not None:
-                fetched[m.id] = m
+    for (sc, stg), gids in zip(senders, groups):
+        for i in range(0, len(gids), 50):
+            for m in await sc.get_messages(stg, ids=gids[i:i + 50]):
+                if m is not None:
+                    fetched[m.id] = m
     links, bad = [], 0
     for unit, gids in zip(units, groups):
         if not gids:
@@ -659,7 +737,8 @@ def main() -> None:
             if mid in HANDLED.get(uid, ()):
                 return  # already handled by the Bot API inbox
             mark_handled(uid, mid)
-        if event.message.media:
+        media = event.message.media
+        if media and not isinstance(media, MessageMediaWebPage):
             return  # mirrored content arriving in this chat, not a command
         text = (event.raw_text or "").strip()
         print(f"[{dt.datetime.now():%H:%M:%S}] in {uid} chat={event.chat_id} "
@@ -810,14 +889,17 @@ def main() -> None:
                         continue
                     if mid in HANDLED.get(cid, ()):
                         continue
-                    if m.get("media"):
+                    if any(m.get(k) for k in ("photo", "document", "video",
+                                               "audio", "voice", "sticker",
+                                               "animation")):
                         mark_handled(cid, mid)
                         continue
                     text = m.get("text") or ""
-                    mark_handled(cid, mid)
                     print(f"[inbox] recovered {cid} #{mid}: {text[:90]!r}",
                           flush=True)
                     try:
+                        # on_message() records the id itself; marking it here
+                        # would make its own duplicate guard drop the message
                         await on_message(SyntheticEvent(cid, mid, text))
                     except Exception as e:
                         print(f"[inbox] handler failed: {type(e).__name__}: {e}",
