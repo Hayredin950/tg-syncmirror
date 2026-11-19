@@ -184,3 +184,17 @@ password is used locally and is never logged or sent to the bot. On success
 
 Bare invite links now work too: send `https://t.me/+HASH` and the bot (or the
 linked account) joins the chat; then normal `t.me/c/...` links resolve.
+
+## Troubleshooting "no reply"
+
+The bot logs every incoming update and pings Telegram every 45 s:
+
+```bash
+tail -f bot_ui.log
+```
+
+* `in 2078574296: '…' step=…` — the message reached the bot
+* no `in` line at all — the update never arrived (network/connection)
+* `[watchdog] ping failed` — connection is down; after 3 failures the process
+  restarts itself, and the supervisor relaunches it if it exits
+* still nothing? `./stop.sh && ./start.sh`

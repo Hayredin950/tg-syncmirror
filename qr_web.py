@@ -97,7 +97,8 @@ def page() -> str:
           <p class="err">{STATE['message']}</p>
           <p class="muted">Wrong password? Try again or rescan a fresh code.</p>"""
     else:
-        body = f"""<h2>Scan with your phone</h2>
+        body = f"""<meta http-equiv="refresh" content="3">
+          <h2>Scan with your phone</h2>
           <img id="qr" src="qr.png" alt="QR code">
           <p>Telegram → <b>Settings</b> → <b>Devices</b> → <b>Link Desktop Device</b>,
           then point the camera at this screen.</p>

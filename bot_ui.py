@@ -609,6 +609,8 @@ def main() -> None:
         if event.message.media:
             return  # mirrored content arriving in this chat, not a command
         text = (event.raw_text or "").strip()
+        print(f"[{dt.datetime.now():%H:%M:%S}] in {uid}: {text[:110]!r} "
+              f"step={SESSIONS.get(uid, {}).get('step', '-')}", flush=True)
         if not is_allowed(uid, CFG["allowed"]):
             await event.respond(f"⛔ Not authorized.\nYour id: `{uid}`\n"
                                 "Ask the owner to add it to ALLOWED_USERS.")
@@ -778,6 +780,24 @@ def main() -> None:
 
         await event.answer()
 
+    async def watchdog():
+        """Ping every 45 s; force a clean restart if Telegram goes silent."""
+        fails = 0
+        while True:
+            await asyncio.sleep(45)
+            target = WORKER or client
+            try:
+                me = await asyncio.wait_for(target.get_me(), timeout=20)
+                if fails:
+                    print(f"[watchdog] back online as {me.username or me.id}", flush=True)
+                fails = 0
+            except Exception as e:
+                fails += 1
+                print(f"[watchdog] ping failed {fails}/3: {type(e).__name__}", flush=True)
+                if fails >= 3:
+                    print("[watchdog] restarting process", flush=True)
+                    os._exit(1)   # supervisor brings it back in 5 s
+
     async def runner():
         global WORKER, BOT_USERNAME, PREMIUM
         await client.start(bot_token=CFG["token"])
@@ -793,6 +813,8 @@ def main() -> None:
         print(f"Bot @{me.username} is listening.")
         print(f"Allowed users: {sorted(CFG['allowed']) or 'EMPTY (everyone; ids are shown to you)'}")
         print(f"Default target: {CFG['target'] or '(none)'} topic={CFG['topic']}", flush=True)
+        asyncio.create_task(watchdog())
+        print("Watchdog: on (45 s ping)", flush=True)
         await client.run_until_disconnected()
 
     asyncio.run(runner())
