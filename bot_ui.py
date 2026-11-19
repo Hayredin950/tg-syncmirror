@@ -327,8 +327,21 @@ async def join_invite(event, parsed):
 
 
 async def quick_start(event, links, target_text=None):
-    """Pasted link(s) -> range -> default destination (or the one given)."""
-    first, last = links[0], links[-1]
+    """Pasted link(s) -> range -> default destination (or the one given).
+
+    A pasted link that points at a *different* chat is the destination, e.g.
+        .../machine_learning_courses/1677 .../1684 https://t.me/syncourse/1
+    (the number on a destination link is the forum topic, if any).
+    """
+    src_key = chat_key(links[0])
+    same = [l for l in links if chat_key(l) == src_key]
+    others = [l for l in links if chat_key(l) != src_key]
+    first = same[0] if same else links[0]
+    last = same[-1] if same else first
+    dest_link, dest_topic = None, None
+    if others:
+        dest_link = dict(others[-1])
+        dest_topic = dest_link.pop("msg", None)
     if last["msg"] < first["msg"]:
         await event.respond("The second link is before the first one.")
         return
@@ -369,6 +382,31 @@ async def quick_start(event, links, target_text=None):
         await handle_target_text(event, target_text)
         return
 
+    if dest_link is not None:
+        try:
+            dest = await resolve(client, dest_link, join=False)
+        except SystemExit as e:
+            await event.respond(f"⚠️ {e}")
+            return
+        except Exception as e:
+            await event.respond(f"⚠️ Cannot use that destination: "
+                                f"{type(e).__name__}: {e}")
+            return
+        st["target"] = dest
+        st["target_ref"] = getattr(dest, "username", None) or str(getattr(dest, "id", "chat"))
+        st["origin"] = event.chat_id
+        st["dTopic"] = dest_topic
+        forum = getattr(dest, "forum", False)
+        await event.respond(f"📥 Range {st['range_info']}")
+        if forum and dest_topic:
+            st["topic"] = dest_topic
+            st["step"] = "confirm"
+            await show_confirm(event)
+        else:
+            st["step"] = "topic"
+            await ask_topic(event, forum, suggest=dest_topic)
+        return
+
     try:
         target, dtopic = await resolve_default(event.client, event)
     except Exception:
@@ -395,6 +433,32 @@ async def handle_end_link(event, text):
         end = st["start"]["msg"]
     else:
         parsed = parse_any_link(text)
+        if parsed and parsed.get("msg") and \
+                chat_key(parsed) != chat_key(st.get("start") or {}):
+            # user pasted the destination link while we asked for the end
+            ref = dict(parsed)
+            topic = ref.pop("msg", None)
+            try:
+                client = engine(event)
+                dest = await resolve(client, ref, join=False)
+            except Exception as e:
+                await event.respond(f"⚠️ Cannot use that destination: "
+                                    f"{type(e).__name__}: {e}")
+                return
+            st["target"] = dest
+            st["target_ref"] = (getattr(dest, "username", None)
+                                or str(getattr(dest, "id", "chat")))
+            st["origin"] = event.chat_id
+            st["end"] = st["start"]["msg"]
+            st["step"] = "topic"
+            forum = getattr(dest, "forum", False)
+            if forum and topic:
+                st["topic"] = topic
+                st["step"] = "confirm"
+                await show_confirm(event)
+            else:
+                await ask_topic(event, forum, suggest=topic)
+            return
         if not parsed or not parsed.get("msg"):
             digits = text.strip()
             if digits.isdigit():
