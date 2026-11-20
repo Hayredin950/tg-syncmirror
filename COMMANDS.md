@@ -60,24 +60,34 @@ syncmirror login --status
 /cancel     cancel the current step
 ```
 
-Fastest use — paste **two links in one message**, then tap **Start**:
+Fastest use — paste the range **and the destination in one message**:
 
 ```
-https://t.me/Mosh4Learning/560 https://t.me/Mosh4Learning/570
+https://t.me/machine_learning_courses/1641 https://t.me/machine_learning_courses/1654 https://t.me/syncourse/1
+https://t.me/Mosh4Learning/560 https://t.me/Mosh4Learning/570 @my_channel
 https://t.me/c/3900018111/39 https://t.me/c/3900018111/57
 ```
 
-Interactive alternative: send one link, then the last link (or `same`), then the
-destination (`skip` = this chat), then the topic (`none` for normal chats).
+Rules: links in the **same chat** are the range; a link to a **different chat**
+is the destination, and its number is the forum topic (`/syncourse/1` → topic 1).
+Without a destination it goes to `DEFAULT_TARGET`.
 
-Preview buttons: **Start / Change destination / Cancel**.
-Progress looks like:
+The bot shows the range, then **starts by itself after 12 s**. Tap **Start now**
+to start immediately, **Cancel** (or `/cancel`) to stop. A text `start` also
+works, in case a button press gets lost.
+
+**Progress is sent to the bot DM, never into the destination channel** — the
+destination only receives the mirrored content. Example:
 
 ```
 11/20 · 45..45 video 106.7 MiB
 ⬆️ ul 45: 47% · 50.0 MiB / 106.7 MiB
-✅ Done in 300.8s · 23 post(s)
+✅ Done in 18.8s · 13 post(s)
+https://t.me/syncourse/1/1034 …
 ```
+
+If one message cannot be posted it is skipped and listed at the end; everything
+already posted stays (`⚠️ Done with issues`).
 
 ## BotFather (one time, command menu)
 

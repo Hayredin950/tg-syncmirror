@@ -17,9 +17,11 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import faulthandler
 import json
 import os
 import re
+import signal
 import sys
 import time
 import urllib.parse
@@ -27,7 +29,7 @@ import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
 
-from telethon import Button, TelegramClient, events
+from telethon import Button, TelegramClient, events, utils
 from telethon.tl.types import MessageMediaWebPage
 from telethon.sessions import StringSession
 
@@ -57,7 +59,11 @@ WELCOME = (
     "exactly as they are.\n\n"
     "**Fastest:** paste the start and end links together, e.g.\n"
     "`https://t.me/channel/100 https://t.me/channel/120`\n"
-    "and I post them to the default destination.\n\n"
+    "Add the destination as a third link (`…/other/1` = its topic 1) or\n"
+    "`@name` to send it somewhere else.\n\n"
+    "It reviews the range, then posts by itself after 12 s — tap Cancel or send\n"
+    "`/cancel` to stop it. Progress arrives in this chat, never in the\n"
+    "destination channel.\n\n"
     "Or send the **first message link** alone and I ask step by step.\n"
     "Commands: /start · /cancel · /help"
 )
@@ -68,14 +74,22 @@ HELP = (
     "2. last message link (or `same`)\n"
     "3. destination (@name, t.me link or -100… id)\n"
     "4. topic id for forums (or `none`)\n"
-    "5. confirm → I post in order and reply with the links\n\n"
+    "5. review → posts by itself in 12 s (or tap Start now)\n\n"
+    "You can also paste the destination as a third link in step 1, or answer\n"
+    "`start` / `cancel` in text if a button does not respond.\n\n"
     "`/cancel` stops at any step. Files are copied on Telegram's side, so big "
-    "ranges take seconds. Captions over 1024 chars are sent as a reply (Telegram "
-    "limit for bots)."
+    "ranges take seconds. A message that cannot be posted is skipped and listed "
+    "at the end; nothing already posted is rolled back. Captions over 1024 chars "
+    "continue as a reply (Telegram limit for bots)."
 )
 
 SESSIONS: dict[int, dict] = {}
 BUSY = False
+AUTO_START = int(os.environ.get("AUTO_START_SECS", "12"))
+COUNTDOWNS: dict[int, asyncio.Task] = {}
+LIVE: set[asyncio.Task] = set()
+CALL_TIMEOUT = int(os.environ.get("CALL_TIMEOUT_SECS", "45"))
+STALL_SECS = int(os.environ.get("STALL_SECS", "600"))
 WORKER: TelegramClient | None = None   # optional user session (member of private chats)
 BOT_USERNAME = ""
 PREMIUM = False
@@ -326,6 +340,184 @@ async def join_invite(event, parsed):
     return entity
 
 
+def peer_matches_chat(entity, chat_id) -> bool:
+    """True when `entity` is the chat with that Telethon chat_id."""
+    if entity is None or not chat_id:
+        return False
+    try:
+        return utils.get_peer_id(entity) == chat_id
+    except Exception:
+        return False
+
+
+def set_notify(event, st: dict, dest) -> None:
+    """Keep the chatter out of the destination.
+
+    When the job posts into the chat the request came from, progress and
+    previews go to the requester's DM with the bot instead of becoming
+    posts in that channel.
+    """
+    st["origin"] = event.chat_id
+    if peer_matches_chat(dest, event.chat_id) and event.sender_id:
+        st["notify_chat"] = event.sender_id
+    else:
+        st.pop("notify_chat", None)
+
+
+async def say(event, text, buttons=None, st=None):
+    """Reply, in the requester's DM when the destination is this chat."""
+    st = st if st is not None else (SESSIONS.get(event.sender_id) or {})
+    chat = st.get("notify_chat")
+    if chat and chat != event.chat_id:
+        try:
+            return await event.client.send_message(chat, text, buttons=buttons)
+        except Exception as e:
+            print(f"[say] DM {chat} failed: {type(e).__name__}: {e}", flush=True)
+    return await event.respond(text, buttons=buttons)
+
+
+def cancel_countdown(uid: int, keep=None) -> None:
+    """Cancel the pending auto-start, but never the task calling this."""
+    t = COUNTDOWNS.pop(uid, None)
+    if t and not t.done() and t is not keep and t is not asyncio.current_task():
+        t.cancel()
+
+
+def spawn(coro) -> None:
+    task = asyncio.create_task(coro)
+    LIVE.add(task)
+    task.add_done_callback(LIVE.discard)
+
+
+def schedule_autostart(client, uid: int, st: dict) -> None:
+    """Start the job even if the Start button press never reaches us.
+
+    Callback queries are delivered once, over MTProto, and are lost forever if
+    the connection drops at that moment (this network does that often). The
+    pasted messages still arrive through the Bot API inbox, so the job must be
+    able to start without anybody pressing a button.
+    """
+    cancel_countdown(uid)
+    if AUTO_START <= 0:
+        return
+
+    async def later():
+        try:
+            await asyncio.sleep(AUTO_START)
+        except asyncio.CancelledError:
+            return
+        if SESSIONS.get(uid) is not st or st.get("step") != "confirm":
+            return
+        if BUSY:
+            return
+        print(f"[auto] starting {st.get('start_chat')}/"
+              f"{st.get('start', {}).get('msg')}..{st.get('end')}", flush=True)
+        COUNTDOWNS.pop(uid, None)      # do not cancel ourselves below
+        await start_pending(client, uid, st)
+
+    task = asyncio.create_task(later())
+    COUNTDOWNS[uid] = task
+    LIVE.add(task)
+    task.add_done_callback(LIVE.discard)
+
+
+async def net(coro, what: str, secs: int | None = None):
+    """A Telegram call that cannot hang forever.
+
+    With request_retries=15 a single call on a flapping connection can block
+    for many minutes; a stuck job would keep BUSY set and the bot unusable.
+    """
+    secs = secs or CALL_TIMEOUT
+    try:
+        return await asyncio.wait_for(coro, secs)
+    except asyncio.TimeoutError:
+        raise RuntimeError(f"{what}: no answer from Telegram in {secs}s "
+                           "(network)") from None
+
+
+async def wait_with_stall(task, stamp: dict, secs: int):
+    """Await a job, but give up if it stops reporting progress."""
+    while True:
+        try:
+            return await asyncio.wait_for(asyncio.shield(task), 30)
+        except asyncio.TimeoutError:
+            if time.time() - stamp.get("t", time.time()) > secs:
+                task.cancel()
+                try:
+                    await task
+                except BaseException:
+                    pass
+                raise RuntimeError(f"no progress for {secs}s — stopped "
+                                   "(network)") from None
+
+
+async def start_pending(client, uid: int, st: dict, edit_msg=None) -> None:
+    """Run the job stored in `st`; report where the destination is not."""
+    global BUSY
+    if BUSY:
+        return
+    BUSY = True
+    try:
+        cancel_countdown(uid, keep=asyncio.current_task())
+        if SESSIONS.get(uid) is st:
+            SESSIONS.pop(uid, None)
+
+        holder = {"m": edit_msg or st.get("preview_msg")}
+        stamp = {"t": time.time()}
+
+        async def status(text):
+            stamp["t"] = time.time()
+            m = holder["m"]
+            if m is None:
+                return
+            try:
+                await m.edit(text)
+            except Exception:
+                pass
+
+        if holder["m"] is not None:
+            try:
+                await holder["m"].edit("⏳ Starting…")
+            except Exception:
+                holder["m"] = None
+        if holder["m"] is None:
+            chat = st.get("notify_chat") or st.get("origin")
+            try:
+                holder["m"] = await client.send_message(chat, "⏳ Starting…")
+            except Exception as e:
+                print(f"[start] no status chat: {type(e).__name__}: {e}",
+                      flush=True)
+
+        job = asyncio.create_task(run_job(client, st, status))
+        LIVE.add(job)
+        job.add_done_callback(LIVE.discard)
+        ok, links, posted, secs, failures = await wait_with_stall(
+            job, stamp, STALL_SECS)
+        if ok:
+            body = "\n".join(x for x in links[:60] if x)
+            more = "" if len(links) <= 60 else f"\n… and {len(links)-60} more"
+            where = f"\n\n{body}{more}" if body else "\ndelivered in this chat."
+            await status(f"✅ **Done** in {secs}s · {len(posted)} post(s){where}")
+        elif failures:
+            rows = "\n".join(f"• {x}" for x in failures[:6])
+            more = "" if len(failures) <= 6 else f"\n… and {len(failures)-6} more"
+            await status(
+                f"⚠️ **Done with issues** in {secs}s\n"
+                f"posted: {len(posted)} · failed: {len(failures)}\n\n"
+                f"{rows}{more}\n\n"
+                "Successful posts were kept (nothing rolled back).")
+        else:
+            await status("⚠️ Finished with mismatches — check the chat.")
+    except Exception as e:
+        print(f"[job] {type(e).__name__}: {e}", flush=True)
+        try:
+            await status(f"❌ Failed: {e}")
+        except Exception:
+            pass
+    finally:
+        BUSY = False
+
+
 async def quick_start(event, links, target_text=None):
     """Pasted link(s) -> range -> default destination (or the one given).
 
@@ -333,6 +525,7 @@ async def quick_start(event, links, target_text=None):
         .../machine_learning_courses/1677 .../1684 https://t.me/syncourse/1
     (the number on a destination link is the forum topic, if any).
     """
+    cancel_countdown(event.sender_id)
     src_key = chat_key(links[0])
     same = [l for l in links if chat_key(l) == src_key]
     others = [l for l in links if chat_key(l) != src_key]
@@ -392,12 +585,16 @@ async def quick_start(event, links, target_text=None):
             await event.respond(f"⚠️ Cannot use that destination: "
                                 f"{type(e).__name__}: {e}")
             return
+        if getattr(dest, "bot", False):
+            await event.respond("That link is a bot, not a channel. Send the "
+                                "**channel** link (or `@name`) instead.")
+            return
         st["target"] = dest
         st["target_ref"] = getattr(dest, "username", None) or str(getattr(dest, "id", "chat"))
-        st["origin"] = event.chat_id
         st["dTopic"] = dest_topic
+        set_notify(event, st, dest)
         forum = getattr(dest, "forum", False)
-        await event.respond(f"📥 Range {st['range_info']}")
+        await say(event, f"📥 Range {st['range_info']}", st=st)
         if forum and dest_topic:
             st["topic"] = dest_topic
             st["step"] = "confirm"
@@ -415,15 +612,15 @@ async def quick_start(event, links, target_text=None):
         return
     st["target"] = target
     st["target_ref"] = getattr(target, "username", None) or str(getattr(target, "id", "chat"))
-    st["origin"] = event.chat_id
     st["dTopic"] = dtopic
+    set_notify(event, st, target)
     if getattr(target, "forum", False) and dtopic is not None:
         st["topic"] = dtopic
         st["step"] = "confirm"
         await show_confirm(event, prefix=f"📥 Range {st['range_info']}")
     else:
         st["step"] = "topic"
-        await event.respond(f"📥 Range {st['range_info']}")
+        await say(event, f"📥 Range {st['range_info']}", st=st)
         await ask_topic(event, getattr(target, "forum", False), suggest=dtopic)
 
 
@@ -448,8 +645,8 @@ async def handle_end_link(event, text):
             st["target"] = dest
             st["target_ref"] = (getattr(dest, "username", None)
                                 or str(getattr(dest, "id", "chat")))
-            st["origin"] = event.chat_id
             st["end"] = st["start"]["msg"]
+            set_notify(event, st, dest)
             st["step"] = "topic"
             forum = getattr(dest, "forum", False)
             if forum and topic:
@@ -503,8 +700,8 @@ async def handle_target_text(event, text):
             return
         st["target"] = target
         st["target_ref"] = getattr(target, "username", None) or str(getattr(target, "id", "chat"))
-        st["origin"] = event.chat_id
         st["dTopic"] = dtopic
+        set_notify(event, st, target)
         st["step"] = "topic"
         await ask_topic(event, getattr(target, "forum", False), suggest=dtopic)
         return
@@ -532,7 +729,7 @@ async def handle_target_text(event, text):
     st = SESSIONS[event.sender_id]
     st["target"] = target
     st["target_ref"] = getattr(target, "username", None) or ref
-    st["origin"] = event.chat_id
+    set_notify(event, st, target)
     st["step"] = "topic"
     await ask_topic(event, getattr(target, "forum", False))
 
@@ -548,11 +745,11 @@ async def ask_topic(event, forum: bool, suggest=None):
     if suggest:
         buttons.append([Button.inline(f"Use topic {suggest}", b"topic:def")])
     buttons.append([Button.inline("General (no topic)", b"topic:none")])
-    await event.respond(
-        "This chat has topics. Send the **topic id** (the number in "
-        "`t.me/…/<topic_id>`), or `none` for General.\n"
-        "Example: the link `https://t.me/syncourse/2` means topic `2`.",
-        buttons=buttons)
+    await say(event,
+              "This chat has topics. Send the **topic id** (the number in "
+              "`t.me/…/<topic_id>`), or `none` for General.\n"
+              "Example: the link `https://t.me/syncourse/2` means topic `2`.",
+              buttons=buttons)
 
 
 async def handle_topic_text(event, text):
@@ -563,7 +760,7 @@ async def handle_topic_text(event, text):
     elif t.isdigit():
         st["topic"] = int(t)
     else:
-        await event.respond("Send a number (the topic id), or `none`.")
+        await say(event, "Send a number (the topic id), or `none`.", st=st)
         return
     st["step"] = "confirm"
     await show_confirm(event)
@@ -578,9 +775,10 @@ async def show_confirm(event, prefix: str = ""):
         msgs = await fetch_ids(client, source, ids)
         missing = [i for i in ids if i not in msgs]
         if missing:
-            await event.respond(f"ℹ️ Skipping ids that don't exist in the source: {missing}")
+            await say(event, f"ℹ️ Skipping ids that don't exist in the source: {missing}",
+                      st=st)
         if not msgs:
-            await event.respond("⚠️ None of those ids exist in the source.")
+            await say(event, "⚠️ None of those ids exist in the source.", st=st)
             return
         msgs = await expand_albums(client, source, msgs)
         units = real_units(build_units(msgs))
@@ -589,24 +787,31 @@ async def show_confirm(event, prefix: str = ""):
         long_caps = sum(1 for u in units for m in u
                         if len(m.raw_text or "") > CAPTION_LIMIT_BOT)
     except SystemExit as e:
-        await event.respond(f"⚠️ {e}")
+        await say(event, f"⚠️ {e}", st=st)
         return
     except Exception as e:
-        await event.respond(f"⚠️ Cannot read the range: {type(e).__name__}: {e}")
+        await say(event, f"⚠️ Cannot read the range: {type(e).__name__}: {e}", st=st)
         return
 
     tgt = getattr(st["target"], "title", st.get("target_ref"))
     note = (f"\n\n_messages: {st['units']} · {human(st['total'])}_"
             + (f"\n_{long_caps} long caption(s) will continue as a reply_"
                if long_caps else ""))
-    await event.respond(
+    hint = (f"\n\n_starting in {AUTO_START}s · tap Cancel to stop_"
+            if AUTO_START > 0 else "")
+    sent = await say(
+        event,
         (prefix + "\n\n" if prefix else "") +
         f"**Ready to mirror**\n\n"
         f"• from `{st['start_chat']}/{st['start']['msg']}` to `{st['start_chat']}/{st['end']}`\n"
-        f"• to **{tgt}**" + (f" · topic {st['topic']}" if st["topic"] else "") + note,
-        buttons=[[Button.inline("Start", b"go")],
+        f"• to **{tgt}**" + (f" · topic {st['topic']}" if st["topic"] else "") + note + hint,
+        buttons=[[Button.inline("Start now", b"go")],
                  [Button.inline("Change destination", b"tgt:other"),
-                  Button.inline("Cancel", b"cancel")]])
+                  Button.inline("Cancel", b"cancel")]],
+        st=st)
+    st["preview_msg"] = sent
+    st["step"] = "confirm"
+    schedule_autostart(event.client, event.sender_id, st)
 
 
 # --------------------------------------------------------------------- job ---
@@ -653,11 +858,15 @@ def make_args(topic, is_bot=None):
 
 
 async def run_job(client, st, status):
-    """Mirror one unit at a time, in order, rolling back on failure."""
+    """Mirror one unit at a time, in order; skip failures, never roll back."""
+    def _t(msg):
+        print(f"[job] {time.time():.1f} {msg}", flush=True)
     botc = client                      # the daemon client is the bot account
     client = WORKER or client
     args = make_args(st["topic"])
-    source = await resolve(client, st["start"], False)
+    _t("opening source")
+    source = await net(resolve(client, st["start"], False), "open the source")
+    _t("source open")
     target = st["target"]
 
     # Protected chats refuse copies made by a *user* account, but Telegram
@@ -678,9 +887,13 @@ async def run_job(client, st, status):
     except Exception as e:
         print(f"[bot-copy] unavailable: {type(e).__name__}: {e}", flush=True)
         bot_source = bot_target = None
+    _t(f"bot source={bot_source is not None} target={bot_target is not None}")
     ids = list(range(st["start"]["msg"], st["end"] + 1))
-    msgs = await fetch_ids(client, source, ids)
-    msgs = await expand_albums(client, source, msgs)
+    _t(f"fetching {ids[0]}..{ids[-1]}")
+    msgs = await net(fetch_ids(client, source, ids), "read the source messages")
+    _t(f"fetched {len(msgs)}")
+    msgs = await net(expand_albums(client, source, msgs), "read the album")
+    _t(f"albums done {len(msgs)}")
     units = real_units(build_units(msgs))
 
     posted: list[int] = []
@@ -808,6 +1021,7 @@ CFG: dict = {}
 
 def main() -> None:
     global CFG
+    faulthandler.register(signal.SIGUSR1)   # kill -USR1 <pid> -> stack dump
     CFG = cfg()
     if not CFG["token"]:
         raise SystemExit("No BOT_TOKEN (or BOT_UI_TOKEN) in .env")
@@ -860,6 +1074,7 @@ def main() -> None:
             await ask_start(event)
             return
         if cmd == "/cancel":
+            cancel_countdown(uid)
             SESSIONS.pop(uid, None)
             await event.respond("Cancelled.")
             return
@@ -920,7 +1135,19 @@ def main() -> None:
         elif step == "topic":
             await handle_topic_text(event, text)
         elif step == "confirm":
-            await event.respond("Tap **Start** or **Cancel** above, or send /cancel.")
+            cancel_countdown(uid)
+            low = text.strip().lower()
+            if low in {"start", "start now", "go", "yes", "ok", "run"}:
+                # a text command survives a dropped callback; the button may not
+                spawn(start_pending(event.client, uid, st))
+                return
+            if links:
+                # a fresh paste replaces the preview that is waiting
+                SESSIONS.pop(uid, None)
+                await quick_start(event, links, extract_target(text))
+                return
+            await say(event, "Tap **Start now** or **Cancel** above, send "
+                             "`start` to begin, or /cancel to drop it.", st=st)
         else:
             await ask_start(event)
 
@@ -1014,7 +1241,6 @@ def main() -> None:
 
     @client.on(events.CallbackQuery)
     async def on_button(event):
-        global BUSY
         uid = event.sender_id or 0
         if not is_allowed(uid, CFG["allowed"]):
             await event.answer("Not authorized", alert=True)
@@ -1023,6 +1249,7 @@ def main() -> None:
         st = SESSIONS.get(uid)
 
         if data == "cancel":
+            cancel_countdown(uid)
             SESSIONS.pop(uid, None)
             await event.edit("Cancelled.")
             return
@@ -1077,38 +1304,8 @@ def main() -> None:
             if BUSY:
                 await event.answer("Already running", alert=True)
                 return
-            BUSY = True
-            SESSIONS.pop(uid, None)
-
-            async def status(text):
-                try:
-                    await msg.edit(text)
-                except Exception:
-                    pass
-
-            msg = await event.edit("⏳ Starting…")
-            try:
-                ok, links, posted, secs, failures = await run_job(
-                    event.client, st, status)
-                if ok:
-                    body = "\n".join(x for x in links[:60] if x)
-                    more = "" if len(links) <= 60 else f"\n… and {len(links)-60} more"
-                    where = f"\n\n{body}{more}" if body else "\ndelivered in this chat."
-                    await msg.edit(f"✅ **Done** in {secs}s · {len(posted)} post(s){where}")
-                elif failures:
-                    rows = "\n".join(f"• {x}" for x in failures[:6])
-                    more = "" if len(failures) <= 6 else f"\n… and {len(failures)-6} more"
-                    await msg.edit(
-                        f"⚠️ **Done with issues** in {secs}s\n"
-                        f"posted: {len(posted)} · failed: {len(failures)}\n\n"
-                        f"{rows}{more}\n\n"
-                        "Successful posts were kept (nothing rolled back).")
-                else:
-                    await msg.edit("⚠️ Finished with mismatches — check the chat.")
-            except Exception as e:
-                await msg.edit(f"❌ Failed: {e}")
-            finally:
-                BUSY = False
+            spawn(start_pending(event.client, uid, st))
+            await event.answer("Started")
             return
 
         await event.answer()
