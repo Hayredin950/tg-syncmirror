@@ -66,15 +66,25 @@ Fastest use — paste the range **and the destination in one message**:
 https://t.me/machine_learning_courses/1641 https://t.me/machine_learning_courses/1654 https://t.me/syncourse/1
 https://t.me/Mosh4Learning/560 https://t.me/Mosh4Learning/570 @my_channel
 https://t.me/c/3900018111/39 https://t.me/c/3900018111/57
+https://t.me/Detectiv_Conan_AR_DUB/1468 https://t.me/Detectiv_Conan_AR_DUB/1469 saved
+https://t.me/Mosh4Learning/2 https://t.me/Mosh4Learning/4 @SomePerson
 ```
 
 Rules: links in the **same chat** are the range; a link to a **different chat**
 is the destination, and its number is the forum topic (`/syncourse/1` → topic 1).
 Without a destination it goes to `DEFAULT_TARGET`.
 
-The bot shows the range, then **starts by itself after 12 s**. Tap **Start now**
+Destination can be any of:
+
+- `@username` or a `t.me/…` link — a channel, a group, or a person
+- `saved` / `me` / `myself` — your own **Saved Messages**
+- `-100…` — a private channel/group id (optional; you normally never need it)
+- omitted — `DEFAULT_TARGET` from `.env` (`self` = bot DM)
+
+The bot shows the range, then **starts by itself after 6 s**. Tap **Start now**
 to start immediately, **Cancel** (or `/cancel`) to stop. A text `start` also
-works, in case a button press gets lost.
+works, in case a button press gets lost. Ranges over 40 messages or 2 GiB wait
+for an explicit start.
 
 **Progress is sent to the bot DM, never into the destination channel** — the
 destination only receives the mirrored content. Example:
@@ -101,12 +111,19 @@ help - How it works
 cancel - Cancel the current step
 ```
 
-## Speed
+## Speed — server-side only
 
-- **Public channels:** the bot copies server-side — a 1 GiB range takes seconds.
-- **Private channel with “Restrict saving content”:** instant only if the bot
-  is inside the source. Add `@SyncMirrorBot` to that channel/group (member is
-  enough). Otherwise it downloads and re-uploads at your ~300 KB/s.
+- **Public channels, groups, people, Saved Messages:** the bot copies
+  server-side (Telegram re-uses the existing file) — a 1 GiB range takes
+  seconds. Nothing is downloaded.
+- **Protected channels** (“Restrict saving content”, `noforwards`): your own
+  account is not allowed to re-use the media, so the bot relays it in **two
+  server-side hops** — source → your bot DM → destination. Still no download,
+  still seconds.
+- **Private `t.me/c/…` channel the bot is not in:** the bot cannot read the
+  source at all, so that one falls back to download + re-upload. Add
+  `@SyncMirrorBot` to that channel/group (member is enough) and it becomes an
+  instant server-side copy.
 
 ## Service details (this PC)
 

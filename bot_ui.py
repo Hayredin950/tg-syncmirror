@@ -998,27 +998,48 @@ async def run_job(client, st, status):
         # sees the user, the user sees the bot
         rpeer_bot = await asyncio.wait_for(botc.get_entity(int(st["uid"])), 20)
         rpeer_user = await asyncio.wait_for(client.get_entity("@" + BOT_USERNAME), 20)
-        if utils.get_peer_id(rpeer_bot) == utils.get_peer_id(target):
-            return None                      # destination is that very chat
+        if utils.get_peer_id(rpeer_user) == utils.get_peer_id(target):
+            return None                      # destination is the bot chat itself
+        # private-chat message ids are numbered per sender, so the id the bot
+        # got back is meaningless to the user session. Remember where the DM
+        # ended instead, then pick up whatever the bot appends.
+        before = 0
+        try:
+            prev = await client.get_messages(rpeer_user, limit=1)
+            if prev:
+                before = prev[0].id
+        except Exception:
+            pass
         runit = await unit_for_bot(unit)
         if not runit:
             return None
         rmsg = await copy_unit(botc, rpeer_bot, runit, bot_args)
         rmsg = rmsg if isinstance(rmsg, list) else [rmsg]
-        rids = [m.id for m in rmsg if m is not None]
-        print(f"[relay] {first.id}..{last.id} -> bot chat {rids}", flush=True)
-        if not rids:
+        if not any(rmsg):
             return None
-        hop = [m for m in await client.get_messages(rpeer_user, ids=rids)
-               if m is not None]
+        print(f"[relay] {first.id}..{last.id} -> bot chat", flush=True)
+        want = len([m for m in rmsg if m is not None])
+        hop = []
+        for _ in range(20):
+            await asyncio.sleep(1)
+            try:
+                recent = await client.get_messages(rpeer_user, limit=30)
+            except Exception:
+                continue
+            hop = [m for m in recent if m.id > before and not m.out and m.media]
+            hop.sort(key=lambda m: m.id)
+            if len(hop) >= want:
+                break
         if not hop:
             print(f"[relay] {first.id}..{last.id} -> hop empty", flush=True)
             return None
+        hop = hop[-want:]
+        ids_user = [m.id for m in hop]
         try:
             out = await copy_unit(client, target, hop, args)
         finally:
             try:
-                await client.delete_messages(rpeer_user, rids, revoke=True)
+                await client.delete_messages(rpeer_user, ids_user, revoke=True)
             except Exception:
                 pass
         print(f"[relay] {first.id}..{last.id} -> target ok", flush=True)
@@ -1055,7 +1076,8 @@ async def run_job(client, st, status):
                           f"{type(be).__name__}: {be}", flush=True)
                     out = None
 
-            # 2) known protected source: relay through the bot chat right away
+            # 2) protected source: relay server-side, never download. Once a
+            #    unit proved the chat is protected, later units skip hop 3.
             if not out and st.get("protected"):
                 try:
                     out = await relay_unit(unit, first, last)
@@ -1067,7 +1089,7 @@ async def run_job(client, st, status):
                     out = None
 
             # 3) the user account copies straight from the source
-            if not out:
+            if not out and not st.get("protected"):
                 try:
                     out = await copy_unit(client, target, unit, args)
                     sender, starget = client, target
@@ -1087,18 +1109,19 @@ async def run_job(client, st, status):
                             print(f"[relay] {first.id}..{last.id} failed: "
                                   f"{type(re).__name__}: {re}", flush=True)
                             out = None
-                    if not out:
-                        # last resort: download + upload
-                        cache = Path("/tmp/tgm-cache")
-                        cache.mkdir(parents=True, exist_ok=True)
-                        p = await prepare_unit(client, source, unit, args, cache)
-                        if (bot_target is not None and TARGET_ENGINE != "user"
-                                and st.get("engine") != "user"):
-                            out = await send_unit(botc, bot_target, p, bot_args)
-                            sender, starget = botc, bot_target
-                        else:
-                            out = await send_unit(client, target, p, args)
-                            sender, starget = client, target
+
+            # 4) last resort only: download + upload
+            if not out:
+                cache = Path("/tmp/tgm-cache")
+                cache.mkdir(parents=True, exist_ok=True)
+                p = await prepare_unit(client, source, unit, args, cache)
+                if (bot_target is not None and TARGET_ENGINE != "user"
+                        and st.get("engine") != "user"):
+                    out = await send_unit(botc, bot_target, p, bot_args)
+                    sender, starget = botc, bot_target
+                else:
+                    out = await send_unit(client, target, p, args)
+                    sender, starget = client, target
 
             out = out if isinstance(out, list) else [out]
             got = [m.id for m in out if m is not None]
