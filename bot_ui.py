@@ -1329,6 +1329,8 @@ async def run_job(client, st, status):
                     pass
             out = out if isinstance(out, list) else [out]
             out = [m for m in out if m is not None]
+            print(f"[relay] {all_ids[0]}..{all_ids[-1]} -> target ok "
+                  f"({len(out)})", flush=True)
             j = 0
             for ids_u, u in zip(per_unit_ids, chunk):
                 if not ids_u or j >= len(out):
@@ -1392,11 +1394,14 @@ async def run_job(client, st, status):
     # verify order + captions with the same client that did the posting:
     # the bot and the user see different message ids in the same chat
     fetched = {}
-    by_peer: dict[tuple, list] = {}
+    by_peer: dict[tuple, tuple] = {}
     for (sc, stg), gids in zip(senders, groups):
         if gids:
-            by_peer.setdefault((sc, stg), []).extend(gids)
-    for (sc, stg), gids in by_peer.items():
+            key = (id(sc), utils.get_peer_id(stg))
+            if key not in by_peer:
+                by_peer[key] = (sc, stg, [])
+            by_peer[key][2].extend(gids)
+    for sc, stg, gids in by_peer.values():
         for i in range(0, len(gids), 100):
             try:
                 chunk = await net(sc.get_messages(stg, ids=gids[i:i + 100]),

@@ -27,3 +27,6 @@ venv/
 .DS_Store
 *.swp
 bot_ui_seen.json
+
+# runtime resume state
+bot_ui_resume.json
