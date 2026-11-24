@@ -221,6 +221,8 @@ async def fast_download(client, entity, m, dest: Path, expected: int,
     fetches all segments concurrently. Killing the process loses nothing:
     the next run continues each segment where it stopped.
     """
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
     plan_path = Path(str(dest) + ".parts.json")
     if dest.exists() and dest.stat().st_size == expected and not plan_path.exists():
         return dest
@@ -762,6 +764,8 @@ class Prepared:
 
 async def prepare_unit(client, source, unit, args, workdir) -> "Prepared":
     """Download every file of a unit to the cache and verify its size."""
+    workdir = Path(workdir)
+    workdir.mkdir(parents=True, exist_ok=True)   # /tmp is wiped on reboot
     p = Prepared(unit=unit)
     for m in unit:
         k = kind_of(m)

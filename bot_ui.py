@@ -85,12 +85,25 @@ HELP = (
 
 SESSIONS: dict[int, dict] = {}
 BUSY = False
-AUTO_START = int(os.environ.get("AUTO_START_SECS", "12"))
+AUTO_START = int(os.environ.get("AUTO_START_SECS", "6"))
 COUNTDOWNS: dict[int, asyncio.Task] = {}
 LIVE: set[asyncio.Task] = set()
 CALL_TIMEOUT = int(os.environ.get("CALL_TIMEOUT_SECS", "45"))
 STALL_SECS = int(os.environ.get("STALL_SECS", "600"))
+# a range this big never starts on its own: a mistyped link must not kick off
+# a 100 GiB download by accident
+BIG_UNITS = int(os.environ.get("AUTO_START_MAX_UNITS", "40"))
+BIG_BYTES = int(os.environ.get("AUTO_START_MAX_BYTES", str(2 * 1024 ** 3)))
 WORKER: TelegramClient | None = None   # optional user session (member of private chats)
+# Read .env now: the posting-engine choice below and every other env default
+# must be known before cfg() runs.
+mirror.load_env()
+# Who writes the mirrored posts into the destination: the bot (server-side copy,
+# instant) or the user account. Default `bot` keeps the old behaviour. A
+# destination that is read by *another* bot must use `user`: Telegram never
+# shows one bot the messages of another, so bot-authored posts are invisible to
+# any consumer bot no matter how it tries to read them.
+TARGET_ENGINE = os.environ.get("TARGET_ENGINE", "bot").strip().lower()
 BOT_USERNAME = ""
 PREMIUM = False
 HISTORY_LOCK = asyncio.Lock()
@@ -324,7 +337,13 @@ def ref_of(entity, msg_id: int) -> dict:
     """A stable {kind, chat, msg} reference for a resolved entity."""
     if type(entity).__name__ == "User":
         return {"kind": "private", "chat": entity.id, "msg": msg_id}
-    return {"kind": "private", "chat": int(f"-100{entity.id}"), "msg": msg_id}
+    ref = {"kind": "private", "chat": int(f"-100{entity.id}"), "msg": msg_id}
+    uname = getattr(entity, "username", None)
+    if uname:
+        # a bot cannot look a channel up by its numeric id (that needs
+        # getDialogs); a public @username it can resolve
+        ref["username"] = uname
+    return ref
 
 
 async def join_invite(event, parsed):
@@ -459,6 +478,7 @@ async def start_pending(client, uid: int, st: dict, edit_msg=None) -> None:
     BUSY = True
     try:
         cancel_countdown(uid, keep=asyncio.current_task())
+        st["uid"] = uid                 # the bot can always post to this DM
         if SESSIONS.get(uid) is st:
             SESSIONS.pop(uid, None)
 
@@ -496,7 +516,8 @@ async def start_pending(client, uid: int, st: dict, edit_msg=None) -> None:
         if ok:
             body = "\n".join(x for x in links[:60] if x)
             more = "" if len(links) <= 60 else f"\n… and {len(links)-60} more"
-            where = f"\n\n{body}{more}" if body else "\ndelivered in this chat."
+            where = (f"\n\n{body}{more}" if body else
+                     f"\ndelivered to **{st.get('target_ref')}**.")
             await status(f"✅ **Done** in {secs}s · {len(posted)} post(s){where}")
         elif failures:
             rows = "\n".join(f"• {x}" for x in failures[:6])
@@ -793,12 +814,25 @@ async def show_confirm(event, prefix: str = ""):
         await say(event, f"⚠️ Cannot read the range: {type(e).__name__}: {e}", st=st)
         return
 
-    tgt = getattr(st["target"], "title", st.get("target_ref"))
+    tgt = (getattr(st["target"], "title", None)
+           or getattr(st["target"], "first_name", None)
+           or st.get("target_ref"))
+    person = type(st["target"]).__name__ == "User"
     note = (f"\n\n_messages: {st['units']} · {human(st['total'])}_"
             + (f"\n_{long_caps} long caption(s) will continue as a reply_"
-               if long_caps else ""))
-    hint = (f"\n\n_starting in {AUTO_START}s · tap Cancel to stop_"
-            if AUTO_START > 0 else "")
+               if long_caps else "")
+            + ("\n_person destination: instant copy works once they have "
+               "pressed /start on @SyncMirrorBot; otherwise it downloads and "
+               "uploads_" if person else ""))
+    big = (st.get("units", 0) > BIG_UNITS
+           or st.get("total", 0) > BIG_BYTES)
+    if big:
+        hint = (f"\n\n_large range: tap **Start now** (or send `start`) "
+                f"— it will not start on its own_")
+    elif AUTO_START > 0:
+        hint = f"\n\n_starting in {AUTO_START}s · tap Cancel to stop_"
+    else:
+        hint = ""
     sent = await say(
         event,
         (prefix + "\n\n" if prefix else "") +
@@ -811,7 +845,8 @@ async def show_confirm(event, prefix: str = ""):
         st=st)
     st["preview_msg"] = sent
     st["step"] = "confirm"
-    schedule_autostart(event.client, event.sender_id, st)
+    if not big:
+        schedule_autostart(event.client, event.sender_id, st)
 
 
 # --------------------------------------------------------------------- job ---
@@ -882,8 +917,18 @@ async def run_job(client, st, status):
             peer = st.get("origin")
         else:
             peer = int(ref) if ref.lstrip("-").isdigit() else ref
-        bot_target = await asyncio.wait_for(botc.get_entity(peer), 20)
-        bot_source = await asyncio.wait_for(resolve(botc, st["start"], False), 20)
+        try:
+            bot_target = await asyncio.wait_for(botc.get_entity(peer), 20)
+        except Exception:
+            # A bot cannot call contacts.getDialogs / resolve usernames, so it
+            # cannot look a person up by @name. The user session can, and the
+            # bot normally has that person cached from their messages to it.
+            ent = await asyncio.wait_for(client.get_entity(peer), 20)
+            bot_target = await asyncio.wait_for(botc.get_entity(ent.id), 20)
+        bot_ref = dict(st["start"])
+        if bot_ref.get("username"):
+            bot_ref["chat"] = bot_ref["username"]
+        bot_source = await asyncio.wait_for(resolve(botc, bot_ref, False), 20)
     except Exception as e:
         print(f"[bot-copy] unavailable: {type(e).__name__}: {e}", flush=True)
         bot_source = bot_target = None
@@ -907,9 +952,47 @@ async def run_job(client, st, status):
         """Same album, but with the bot's own file references."""
         missing = [m.id for m in unit if m.id not in cached]
         if missing:
-            cached.update(await fetch_ids(botc, bot_source, missing))
+            got_map = await fetch_ids(botc, bot_source, missing)
+            if not got_map:
+                print(f"[bot-fetch] {missing} -> nothing", flush=True)
+            cached.update(got_map)
         got = [cached.get(m.id) for m in unit]
         return got if all(got) else None
+
+    async def relay_unit(unit, first, last):
+        """Two server-side hops: bot copies source -> this DM, user DM -> target.
+
+        Needed when the source is protected (the user account may not re-use
+        its media) and/or the bot cannot post to the destination itself (a
+        person who never started it). Nothing is downloaded.
+        """
+        if bot_source is None or not st.get("uid"):
+            return None
+        rpeer = await asyncio.wait_for(botc.get_entity(int(st["uid"])), 20)
+        if utils.get_peer_id(rpeer) == utils.get_peer_id(target):
+            return None                      # destination is that very chat
+        runit = await unit_for_bot(unit)
+        if not runit:
+            return None
+        rmsg = await copy_unit(botc, rpeer, runit, bot_args)
+        rmsg = rmsg if isinstance(rmsg, list) else [rmsg]
+        rids = [m.id for m in rmsg if m is not None]
+        print(f"[relay] {first.id}..{last.id} -> bot chat {rids}", flush=True)
+        if not rids:
+            return None
+        hop = [m for m in await client.get_messages(rpeer, ids=rids)
+               if m is not None]
+        if not hop:
+            return None
+        try:
+            out = await copy_unit(client, target, hop, args)
+        finally:
+            try:
+                await client.delete_messages(rpeer, rids, revoke=True)
+            except Exception:
+                pass
+        print(f"[relay] {first.id}..{last.id} -> target ok", flush=True)
+        return out
 
     failures: list[str] = []
     for n, unit in enumerate(units, 1):
@@ -922,20 +1005,37 @@ async def run_job(client, st, status):
             bot_args.on_progress = rep
 
             out, sender, starget = None, None, None
-            # 1) the bot: server-side copy (instant) and the only account
-            #    Telegram lets re-use media that lives in a protected chat
-            if bot_source is not None and bot_target is not None:
+
+            # 1) the bot posts straight into the destination: one hop, and the
+            #    only account Telegram lets re-use media of a protected chat.
+            #    Skipped when TARGET_ENGINE=user (a consumer bot in the
+            #    destination cannot read posts authored by another bot).
+            direct_ok = (TARGET_ENGINE != "user"
+                         or type(target).__name__ == "User")
+            if direct_ok and bot_source is not None and bot_target is not None:
                 try:
                     bunit = await unit_for_bot(unit)
                     if bunit:
                         out = await copy_unit(botc, bot_target, bunit, bot_args)
                         sender, starget = botc, bot_target
+                        print(f"[bot-copy] {first.id}..{last.id} ok", flush=True)
                 except Exception as be:
                     print(f"[bot-copy] {first.id}..{last.id} -> "
                           f"{type(be).__name__}: {be}", flush=True)
                     out = None
 
-            # 2) the user account (works in every chat it is a member of)
+            # 2) known protected source: relay through the bot chat right away
+            if not out and st.get("protected"):
+                try:
+                    out = await relay_unit(unit, first, last)
+                    if out:
+                        sender, starget = client, target
+                except Exception as e:
+                    print(f"[relay] {first.id}..{last.id} failed: "
+                          f"{type(e).__name__}: {e}", flush=True)
+                    out = None
+
+            # 3) the user account copies straight from the source
             if not out:
                 try:
                     out = await copy_unit(client, target, unit, args)
@@ -945,17 +1045,28 @@ async def run_job(client, st, status):
                     print(f"[copy] {first.id}..{last.id} fell back: {why}: {e}",
                           flush=True)
                     if why == "ChatForwardsRestrictedError":
+                        st["protected"] = True
                         await status(f"🔒 {head}\n"
-                                     "this chat is protected (saving content restricted)\n"
-                                     "downloading + re-uploading")
-                    p = await prepare_unit(client, source, unit, args,
-                                           Path("/tmp/tgm-cache"))
-                    if bot_target is not None:
-                        out = await send_unit(botc, bot_target, p, bot_args)
-                        sender, starget = botc, bot_target
-                    else:
-                        out = await send_unit(client, target, p, args)
-                        sender, starget = client, target
+                                     "protected chat: relaying server-side")
+                        try:
+                            out = await relay_unit(unit, first, last)
+                            if out:
+                                sender, starget = client, target
+                        except Exception as re:
+                            print(f"[relay] {first.id}..{last.id} failed: "
+                                  f"{type(re).__name__}: {re}", flush=True)
+                            out = None
+                    if not out:
+                        # last resort: download + upload
+                        cache = Path("/tmp/tgm-cache")
+                        cache.mkdir(parents=True, exist_ok=True)
+                        p = await prepare_unit(client, source, unit, args, cache)
+                        if bot_target is not None and TARGET_ENGINE != "user":
+                            out = await send_unit(botc, bot_target, p, bot_args)
+                            sender, starget = botc, bot_target
+                        else:
+                            out = await send_unit(client, target, p, args)
+                            sender, starget = client, target
 
             out = out if isinstance(out, list) else [out]
             got = [m.id for m in out if m is not None]
@@ -1089,6 +1200,9 @@ def main() -> None:
             lines = [
                 f"🤖 bot: running ({'busy with a job' if BUSY else 'idle'})",
                 engine_line,
+                ("✍️ posts as: your account (readable by other bots)"
+                 if TARGET_ENGINE == "user" else
+                 "🤖 posts as: the bot (invisible to other bots)"),
                 f"📥 default: {CFG['target'] or '(not set)'}"
                 + (f" · topic {CFG['topic']}" if CFG['topic'] else ""),
             ]
