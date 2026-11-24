@@ -30,3 +30,4 @@ bot_ui_seen.json
 
 # runtime resume state
 bot_ui_resume.json
+bot_ui_settings.json

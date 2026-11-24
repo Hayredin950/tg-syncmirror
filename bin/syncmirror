@@ -44,6 +44,8 @@ case "${1:-help}" in
     echo "$URL" ;;
   login)
     shift; exec "$PY" -u "$APP/login_user.py" "$@" ;;
+  verify)
+    shift; exec "$PY" -u "$APP/verify_delivery.py" "$@" ;;
   update)
     git -C "$APP" pull --ff-only && \
     { has_systemd && systemctl --user restart "$SERVICE" || true; }
@@ -62,6 +64,9 @@ usage: syncmirror <command>
   qr         open the QR login page  ->  $URL
   link       just print the QR page URL
   login      phone login: login --phone +251... | --code 123 | --status
+  verify     re-check an old job, read-only:
+             verify --source X --start 3 --end 1469 --target @name
+             add --delete-duplicates to remove surplus copies
   update     git pull + restart
   dir        print the app directory
 TXT

@@ -34,6 +34,8 @@ from telethon.tl.types import MessageMediaWebPage
 from telethon.sessions import StringSession
 
 import mirror
+import ui
+import verify as vfy
 from mirror import (
     CAPTION_LIMIT_BOT,
     build_units,
@@ -54,38 +56,53 @@ HERE = Path(__file__).resolve().parent
 HISTORY = HERE / "bot_ui_history.jsonl"
 RESUME_FILE = HERE / "bot_ui_resume.json"
 
-WELCOME = (
-    "👋 **Sync Mirror**\n\n"
-    "I copy a range of Telegram posts into a chat or forum topic, in order, "
-    "exactly as they are.\n\n"
-    "**Fastest:** paste the start and end links together, e.g.\n"
-    "`https://t.me/channel/100 https://t.me/channel/120`\n"
-    "Add the destination as a third link (`…/other/1` = its topic 1) or\n"
-    "`@name` to send it somewhere else.\n\n"
-    "It reviews the range, then posts by itself after 12 s — tap Cancel or send\n"
-    "`/cancel` to stop it. Progress arrives in this chat, never in the\n"
-    "destination channel.\n\n"
-    "Or send the **first message link** alone and I ask step by step.\n"
-    "Commands: /start · /cancel · /help"
-)
-HELP = (
-    "**How it works**\n"
-    "Paste `start-link end-link` in one message for the fast path, or:\n"
-    "1. first message link\n"
-    "2. last message link (or `same`)\n"
-    "3. destination (@name, t.me link or -100… id)\n"
-    "4. topic id for forums (or `none`)\n"
-    "5. review → posts by itself in 12 s (or tap Start now)\n\n"
-    "You can also paste the destination as a third link in step 1, or answer\n"
-    "`start` / `cancel` in text if a button does not respond.\n\n"
-    "`/cancel` stops at any step. Files are copied on Telegram's side, so big "
-    "ranges take seconds. A message that cannot be posted is skipped and listed "
-    "at the end; nothing already posted is rolled back. Captions over 1024 chars "
-    "continue as a reply (Telegram limit for bots)."
-)
+SETTINGS_FILE = HERE / "bot_ui_settings.json"
+
+
+def load_settings() -> dict:
+    try:
+        d = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+SETTINGS: dict = load_settings()
+
+
+def save_settings() -> None:
+    try:
+        SETTINGS_FILE.write_text(json.dumps(SETTINGS, indent=2), encoding="utf-8")
+    except Exception as e:
+        print(f"[settings] save failed: {type(e).__name__}: {e}", flush=True)
+
+
+def dedupe_on() -> bool:
+    if "dedupe" in SETTINGS:
+        return bool(SETTINGS["dedupe"])
+    return os.environ.get("DEDUPE_AFTER_JOB", "1") != "0"
+
+
+def friendly_target(val: str) -> str:
+    val = (val or "").strip()
+    if val.lower() in SELF_VALUES:
+        return "this chat"
+    return val or "not set"
+
+
+def welcome_text() -> str:
+    default = friendly_target(CFG.get("target") if CFG else "")
+    engine_line = ("your account · private chats OK" if WORKER is not None
+                   else "bot only · public chats")
+    return ui.welcome(engine_line, default, BUSY)
+
 
 SESSIONS: dict[int, dict] = {}
 BUSY = False
+RUNNING: dict[int, dict] = {}      # uid -> state of the live job
+LAST_JOB: dict[int, dict] = {}     # uid -> state of the last job
+JOBS: dict[int, list] = {}         # uid -> recent history rows
+VERIFY_CACHE: dict[int, dict] = {} # uid -> last on-demand check
 AUTO_START = int(os.environ.get("AUTO_START_SECS", "6"))
 COUNTDOWNS: dict[int, asyncio.Task] = {}
 LIVE: set[asyncio.Task] = set()
@@ -128,6 +145,16 @@ async def resume_mark(key: str, last_id: int) -> None:
         data = resume_load()
         data[key] = max(int(data.get(key) or 0), int(last_id))
         RESUME_FILE.write_text(json.dumps(data, indent=2))
+
+
+def resume_point(st: dict) -> int:
+    """How far a previous run of this exact range got (0 = start fresh)."""
+    data = resume_load()
+    val = int(data.get(resume_key(st)) or 0)
+    if val:
+        return val
+    prefix = f"{st.get('start_chat')}:{st['start']['msg']}:{st['end']}:"
+    return max([int(v) for k, v in data.items() if k.startswith(prefix)] or [0])
 
 
 async def resume_done(key: str) -> None:
@@ -285,6 +312,140 @@ def link_for(entity, msg_id: int, topic: int | None) -> str:
     return f"https://t.me/c/{cid}/{msg_id}"
 
 
+def peer_key(client, entity) -> tuple:
+    """Stable key for (client, chat), tolerant of unusual peer objects."""
+    try:
+        return (id(client), utils.get_peer_id(entity))
+    except Exception:
+        return (id(client), str(getattr(entity, "id", entity)))
+
+
+def chat_url(entity, topic=None) -> str:
+    """Public link to a destination chat (empty for a person / Saved Messages)."""
+    if entity is None or type(entity).__name__ == "User":
+        return ""
+    username = getattr(entity, "username", None)
+    if username:
+        return f"https://t.me/{username}" + (f"/{topic}" if topic else "")
+    return f"https://t.me/c/{getattr(entity, 'id', 0)}" + (f"/{topic}" if topic else "")
+
+
+def today_stats() -> str:
+    today = dt.datetime.now(dt.timezone.utc).date()
+    jobs = ok = 0
+    try:
+        for line in HISTORY.read_text(encoding="utf-8").splitlines():
+            row = json.loads(line)
+            when = dt.datetime.fromisoformat(row["time"])
+            if when.date() != today:
+                continue
+            jobs += 1
+            ok += 1 if row.get("ok") else 0
+    except Exception:
+        pass
+    if not jobs:
+        return "no jobs yet"
+    return f"{jobs} jobs · {ok} ok" + (f" · {jobs - ok} issue(s)" if jobs > ok else "")
+
+
+def recent_jobs(limit: int = 5) -> list[dict]:
+    rows = []
+    try:
+        lines = HISTORY.read_text(encoding="utf-8").splitlines()
+    except Exception:
+        return rows
+    for line in reversed(lines):
+        try:
+            r = json.loads(line)
+        except Exception:
+            continue
+        when = dt.datetime.fromisoformat(r["time"]).astimezone()
+        rows.append(r)
+        if len(rows) >= limit:
+            break
+    return rows
+
+
+def live_info(st: dict) -> dict:
+    live = st.get("live") or {}
+    start = st.get("start", {}) or {}
+    return {
+        "busy": True,
+        "paused": bool(st.get("paused")),
+        "range": f"{st.get('start_chat', '?')}/{start.get('msg', '?')} → {st.get('end', '?')}",
+        "target": st.get("target_ref") or "?",
+        "head": live.get("head", ""),
+        "posted": live.get("posted", 0),
+        "done": live.get("done", 0),
+        "total": live.get("total", 0),
+        "pct": live.get("pct", 0),
+    }
+
+
+def status_payload(uid: int) -> tuple[str, list]:
+    st = RUNNING.get(uid)
+    if st is not None:
+        return (ui.status_card(live_info(st)),
+                ui.kb_status(True, bool(st.get("paused")),
+                             chat_url(st.get("target"), st.get("topic"))))
+    default = friendly_target(CFG["target"])
+    if CFG["topic"]:
+        default += f" · topic {CFG['topic']}"
+    return (ui.status_card({
+        "busy": False,
+        "engine": ("your account · private chats OK" if WORKER is not None
+                   else "bot only · public chats"),
+        "posts_as": ("your account" if TARGET_ENGINE == "user" else "the bot"),
+        "default": default,
+        "dedupe": dedupe_on(),
+        "today": today_stats(),
+    }), ui.kb_status(False))
+
+
+def jobs_payload(uid: int) -> tuple[str, list]:
+    items = recent_jobs()
+    JOBS[uid] = items
+    rows = []
+    for r in items:
+        when = dt.datetime.fromisoformat(r["time"]).astimezone()
+        rows.append({
+            "ok": bool(r.get("ok")),
+            "source": r.get("source", "?"),
+            "ids": r.get("ids", ["?", "?"]),
+            "target": r.get("target", "?"),
+            "posts": len(r.get("posted") or []),
+            "secs": r.get("seconds"),
+            "when": when.strftime("%d %b %H:%M"),
+        })
+    return ui.jobs_card(rows), ui.kb_jobs(items)
+
+
+def settings_payload() -> tuple[str, list]:
+    default = friendly_target(CFG["target"])
+    dedupe = dedupe_on()
+    return (ui.settings_card({
+        "default": default,
+        "topic": CFG["topic"],
+        "dedupe": dedupe,
+        "auto_start": AUTO_START,
+        "engine": ("your account · private chats OK" if WORKER is not None
+                   else "bot only · public chats"),
+        "posts_as": ("your account" if TARGET_ENGINE == "user" else "the bot"),
+    }), ui.kb_settings(dedupe))
+
+
+async def show_status(event) -> None:
+    await event.respond(*status_payload(event.sender_id))
+
+
+async def show_jobs(event) -> None:
+    await event.respond(*jobs_payload(event.sender_id))
+
+
+async def show_settings(event) -> None:
+    await event.respond(*settings_payload())
+
+
 LINK_RE = re.compile(r"^(https?://)?(www\.)?(t\.me|telegram\.me|telegram\.dog|tx\.me)/", re.I)
 
 
@@ -326,11 +487,88 @@ def parse_any_link(text: str) -> dict | None:
         return None
 
 
+# ------------------------------------------------------------------ verify --
+
+async def check_job(st: dict) -> dict:
+    """Re-read source and destination and compare by content (read-only)."""
+    client = WORKER
+    if client is None:
+        raise RuntimeError("link a user session to verify private chats")
+    source = await resolve(client, st["start"], False)
+    target = st.get("target")
+    if target is None:
+        ref = str(st.get("target_ref") or "")
+        if ref.lower() in {"me", "saved", "myself"}:
+            target = await client.get_entity("me")
+        else:
+            target = await client.get_entity(
+                int(ref) if ref.lstrip("-").isdigit() else ref)
+    ids = list(range(st["start"]["msg"], st["end"] + 1))
+    got = await fetch_ids(client, source, ids)
+    src = [got[i] for i in sorted(got) if vfy.deliverable(got[i])]
+    if not src:
+        raise RuntimeError("the source range has nothing deliverable")
+    since = src[0].date - dt.timedelta(seconds=120)
+    dst = []
+    async for m in client.iter_messages(target):
+        if m.date is not None and m.date < since:
+            break
+        if vfy.deliverable(m):
+            dst.append(m)
+    dst.reverse()
+    return {"res": vfy.align(src, dst), "src": src, "dst": dst,
+            "target": target}
+
+
+async def deliver_verify(client, chat_id: int, st: dict) -> None:
+    """Run check_job in the background and report in the requester's DM."""
+    row = {"chat": chat_id}
+    try:
+        note = await client.send_message(chat_id, "🔎 **Checking…** reading the "
+                                                  "source and the destination.")
+    except Exception as e:
+        print(f"[verify] cannot report: {type(e).__name__}: {e}", flush=True)
+        return
+    try:
+        data = await check_job(st)
+    except Exception as e:
+        await note.edit(ui.error_card("Verify failed",
+                                      f"{type(e).__name__}: {e}",
+                                      "This check needs the linked user session."))
+        return
+    res = data["res"]
+    VERIFY_CACHE[chat_id] = {"st": st, **data}
+    rows = [
+        ui.field("📥", "Source", f"`{st.get('start_chat', '?')}`"),
+        ui.field("🎯", "Range", f"`{st['start']['msg']} → {st['end']}`"),
+        ui.field("📤", "Target", f"**{st.get('target_ref', '?')}**"),
+        ui.field("🔎", "Matched", f"{ui.num(len(res['matched']))} / "
+                                  f"{ui.num(res['src_count'])}"),
+        ui.field("❌", "Missing", ui.num(len(res["missing"]))),
+        ui.field("🧹", "Duplicates", ui.num(len(res["surplus"]))),
+    ]
+    for i in res["missing"][:5]:
+        rows.append(f"   ❌ {vfy.describe(data['src'][i])}")
+    for j in res["surplus"][:5]:
+        rows.append(f"   🧹 {vfy.describe(data['dst'][j])}")
+    buttons = []
+    if res["order_ok"] and res["surplus"]:
+        buttons.append([Button.inline(
+            f"🧹 Delete {ui.num(len(res['surplus']))} duplicates",
+            b"job:dedupe")])
+    buttons.append([Button.inline("🏠 Menu", b"menu:home")])
+    head = ("✅ **Everything is there**" if res["order_ok"]
+            else "❌ **Incomplete range**")
+    await note.edit(ui.card(head, rows,
+                            "Content is matched by file id/text, not by the "
+                            "message id."), buttons=buttons)
+
+
 # ------------------------------------------------------------------ the flow --
 
 async def ask_start(event):
     SESSIONS[event.sender_id] = {"step": "start"}
-    await event.respond(WELCOME)
+    await event.respond(welcome_text(), buttons=ui.kb_main(BUSY))
 
 
 async def handle_start_link(event, text):
@@ -513,13 +751,19 @@ async def start_pending(client, uid: int, st: dict, edit_msg=None) -> None:
         holder = {"m": edit_msg or st.get("preview_msg")}
         stamp = {"t": time.time()}
 
-        async def status(text):
+        edits = {"t": 0.0}
+
+        async def status(text, buttons=None, force=True):
             stamp["t"] = time.time()
             m = holder["m"]
             if m is None:
                 return
+            now = time.time()
+            if not force and now - edits["t"] < 1.5:
+                return
+            edits["t"] = now
             try:
-                await m.edit(text)
+                await m.edit(text, buttons=buttons)
             except Exception:
                 pass
 
@@ -536,35 +780,51 @@ async def start_pending(client, uid: int, st: dict, edit_msg=None) -> None:
                 print(f"[start] no status chat: {type(e).__name__}: {e}",
                       flush=True)
 
+        RUNNING[uid] = st
         job = asyncio.create_task(run_job(client, st, status))
         LIVE.add(job)
         job.add_done_callback(LIVE.discard)
         ok, links, posted, secs, failures = await wait_with_stall(
             job, stamp, STALL_SECS)
+
+        url = chat_url(st.get("target"), st.get("topic"))
+        info = {
+            "secs": secs,
+            "posted": len(posted),
+            "units": st.get("units_done", 0),
+            "rate": st.get("rate"),
+            "check": st.get("verify_summary"),
+            "missing": st.get("missing_n", 0),
+            "target": st.get("target_ref"),
+            "failures": failures,
+            "stopped": bool(st.get("stopped")),
+        }
+        LAST_JOB[uid] = st
+        st["preview_msg"] = holder["m"]
         if ok:
-            body = "\n".join(x for x in links[:60] if x)
-            more = "" if len(links) <= 60 else f"\n… and {len(links)-60} more"
-            where = (f"\n\n{body}{more}" if body else
-                     f"\ndelivered to **{st.get('target_ref')}**.")
-            await status(f"✅ **Done** in {secs}s · {len(posted)} post(s){where}")
-        elif failures:
-            rows = "\n".join(f"• {x}" for x in failures[:6])
-            more = "" if len(failures) <= 6 else f"\n… and {len(failures)-6} more"
-            await status(
-                f"⚠️ **Done with issues** in {secs}s\n"
-                f"posted: {len(posted)} · failed: {len(failures)}\n\n"
-                f"{rows}{more}\n\n"
-                "Successful posts were kept (nothing rolled back).")
+            await status(ui.done_card(True, info), ui.kb_done(True, url))
+        elif st.get("stopped"):
+            info["note"] = ("Continue picks up after the last delivered post — "
+                            "nothing is repeated.")
+            await status(ui.done_card(False, info),
+                         ui.kb_done(False, url, can_continue=True))
         else:
-            await status("⚠️ Finished with mismatches — check the chat.")
+            info["note"] = ("Successful posts were kept (nothing rolled back). "
+                            "Send the same range again to fill the gaps.")
+            await status(ui.done_card(False, info),
+                         ui.kb_done(False, url, can_continue=True))
     except Exception as e:
         print(f"[job] {type(e).__name__}: {e}", flush=True)
         try:
-            await status(f"❌ Failed: {e}")
+            await status(ui.error_card("Job failed", f"{type(e).__name__}: {e}",
+                                       "Send the same range again — it resumes "
+                                       "from the last delivered post."),
+                         ui.kb_done(False, "", can_continue=True))
         except Exception:
             pass
     finally:
         BUSY = False
+        RUNNING.pop(uid, None)
 
 
 async def quick_start(event, links, target_text=None):
@@ -804,15 +1064,8 @@ async def ask_topic(event, forum: bool, suggest=None):
         st["step"] = "confirm"
         await show_confirm(event)
         return
-    buttons = []
-    if suggest:
-        buttons.append([Button.inline(f"Use topic {suggest}", b"topic:def")])
-    buttons.append([Button.inline("General (no topic)", b"topic:none")])
-    await say(event,
-              "This chat has topics. Send the **topic id** (the number in "
-              "`t.me/…/<topic_id>`), or `none` for General.\n"
-              "Example: the link `https://t.me/syncourse/2` means topic `2`.",
-              buttons=buttons)
+    await say(event, ui.topic_card(suggest),
+              buttons=ui.kb_topic(suggest))
 
 
 async def handle_topic_text(event, text):
@@ -832,14 +1085,17 @@ async def handle_topic_text(event, text):
 async def show_confirm(event, prefix: str = ""):
     st = SESSIONS[event.sender_id]
     span = st["end"] - st["start"]["msg"] + 1
+    try:
+        src_ent = await resolve(engine(event), st["start"], False)
+        st["protected"] = bool(getattr(src_ent, "noforwards", False))
+    except Exception:
+        pass
     if span > BIG_UNITS:
         # counting a 1000-message range just to show a preview is slow and can
         # stall on this link; show the span and let the job read it after Start
         st["units"] = span
         st["total"] = 0
         long_caps = 0
-        await say(event, f"ℹ️ Large range: about {span} messages. "
-                         "I will read them after Start.", st=st)
     else:
         try:
             client = engine(event)
@@ -862,41 +1118,48 @@ async def show_confirm(event, prefix: str = ""):
             long_caps = sum(1 for u in units for m in u
                             if len(m.raw_text or "") > CAPTION_LIMIT_BOT)
         except SystemExit as e:
-            await say(event, f"⚠️ {e}", st=st)
+            await say(event, ui.error_card("Cannot open the source", str(e)), st=st)
             return
         except Exception as e:
-            await say(event, f"⚠️ Cannot read the range: {type(e).__name__}: {e}", st=st)
+            await say(event, ui.error_card("Cannot read the range",
+                                           f"{type(e).__name__}: {e}",
+                                           "Check that the bot/linked account can "
+                                           "see that chat."), st=st)
             return
 
     tgt = (getattr(st["target"], "title", None)
            or getattr(st["target"], "first_name", None)
            or st.get("target_ref"))
     person = type(st["target"]).__name__ == "User"
-    size_txt = human(st['total']) if st.get("total") else "size read after Start"
-    note = (f"\n\n_messages: {st['units']} · {size_txt}_"
-            + (f"\n_{long_caps} long caption(s) will continue as a reply_"
-               if long_caps else "")
-            + ("\n_person destination: instant copy works once they have "
-               "pressed /start on @SyncMirrorBot; otherwise it downloads and "
-               "uploads_" if person else ""))
     big = (span > BIG_UNITS or st.get("units", 0) > BIG_UNITS
            or st.get("total", 0) > BIG_BYTES)
+    resume_from = resume_point(st)
     if big:
-        hint = (f"\n\n_large range: tap **Start now** (or send `start`) "
-                f"— it will not start on its own_")
+        note = ("⏱ Large range — tap **Start now**: it will not start on its own."
+                if resume_from else
+                "⏱ Large range — tap **Start now** to begin.")
     elif AUTO_START > 0:
-        hint = f"\n\n_starting in {AUTO_START}s · tap Cancel to stop_"
+        note = f"⏱ Starting in {AUTO_START}s · tap **Cancel** to stop"
     else:
-        hint = ""
+        note = ""
     sent = await say(
         event,
-        (prefix + "\n\n" if prefix else "") +
-        f"**Ready to mirror**\n\n"
-        f"• from `{st['start_chat']}/{st['start']['msg']}` to `{st['start_chat']}/{st['end']}`\n"
-        f"• to **{tgt}**" + (f" · topic {st['topic']}" if st["topic"] else "") + note + hint,
-        buttons=[[Button.inline("Start now", b"go")],
-                 [Button.inline("Change destination", b"tgt:other"),
-                  Button.inline("Cancel", b"cancel")]],
+        (prefix + "\n\n" if prefix else "") + ui.review_card({
+            "source": st["start_chat"],
+            "start": st["start"]["msg"],
+            "end": st["end"],
+            "target": tgt,
+            "topic": st.get("topic"),
+            "units": st.get("units"),
+            "total": st.get("total"),
+            "span": span,
+            "protected": st.get("protected"),
+            "resume_from": resume_from,
+            "person": person,
+            "long_caps": long_caps,
+            "note": note,
+        }),
+        buttons=ui.kb_review(bool(getattr(st["target"], "forum", False))),
         st=st)
     st["preview_msg"] = sent
     st["step"] = "confirm"
@@ -906,20 +1169,19 @@ async def show_confirm(event, prefix: str = ""):
 
 # --------------------------------------------------------------------- job ---
 
-def progress_reporter(status, head):
-    """Turn engine progress into a throttled status edit with a percentage."""
+def progress_reporter(show, head):
+    """Turn engine progress into a throttled card update (≤ 1 edit / 2 s)."""
     state = {"t": 0.0}
 
     def cb(phase: str, label: str, cur, total):
         now = time.time()
-        if total and cur < total and now - state["t"] < 3:
+        if total and cur < total and now - state["t"] < 2:
             return
         state["t"] = now
         pct = (cur * 100 / total) if total else 0.0
-        text = (f"{head}\n{phase} {label}: {pct:.0f}% · "
-                f"{human(cur)} / {human(total)}")
         try:
-            asyncio.get_running_loop().create_task(status(text))
+            asyncio.get_running_loop().create_task(
+                show(f"{head} · {phase} {pct:.0f}%"))
         except RuntimeError:
             pass
 
@@ -1021,14 +1283,7 @@ async def run_job(client, st, status):
     window = int(os.environ.get("FETCH_WINDOW", "120"))
     posted_set: set[int] = set()
     rkey = resume_key(st)
-    _rdata = resume_load()
-    resume_from = int(_rdata.get(rkey) or 0)
-    if not resume_from:
-        # tolerate a renamed destination: the same source range still knows
-        # how far it got
-        prefix = f"{st.get('start_chat')}:{st['start']['msg']}:{st['end']}:"
-        resume_from = max([int(v) for k, v in _rdata.items()
-                           if k.startswith(prefix)] or [0])
+    resume_from = resume_point(st)
     if resume_from:
         _t(f"resuming after {resume_from}")
 
@@ -1062,6 +1317,37 @@ async def run_job(client, st, status):
     ok = True
     t0 = time.time()
     cached: dict[int, object] = {}
+    stats = {"done": 0, "head": "", "last": ""}
+
+    def refresh_live() -> str:
+        elapsed = max(0.001, time.time() - t0)
+        done = stats["done"]
+        pct = (100.0 * done / total_est) if total_est else 0.0
+        rate = (len(posted) / elapsed * 60) if posted else 0.0
+        eta = ((total_est - done) / rate * 60) if rate else None
+        st["live"] = {"head": stats["head"], "posted": len(posted),
+                      "done": done, "total": total_est, "pct": pct,
+                      "elapsed": elapsed}
+        return ui.progress_card({
+            "pct": pct, "posted": len(posted), "done": done,
+            "total": total_est, "elapsed": elapsed, "rate": rate,
+            "eta": eta, "head": stats["head"], "last": stats["last"],
+            "paused": bool(st.get("paused")),
+        })
+
+    async def show_progress(head: str = "") -> None:
+        if head:
+            stats["head"] = head
+        await status(refresh_live(),
+                     ui.kb_progress(bool(st.get("paused")),
+                                    chat_url(target, st.get("topic"))),
+                     force=False)
+
+    async def gate() -> bool:
+        """Pause / stop checkpoints between posts (inline buttons)."""
+        while st.get("paused") and not st.get("stop"):
+            await asyncio.sleep(0.5)
+        return not st.get("stop")
 
     async def unit_for_bot(unit):
         """Same album, but with the bot's own file references."""
@@ -1149,10 +1435,12 @@ async def run_job(client, st, status):
     async def run_one(unit, n):
         all_units.append(unit)
         first, last = unit[0], unit[-1]
-        head = f"{n}/~{total_est} · `{first.id}..{last.id}` {kind_of(first)} {human(media_size(first))}"
+        head = (f"{n}/~{total_est} · {first.id}..{last.id} · "
+                f"{kind_of(first)} {human(media_size(first))}")
+        stats["done"] = n - 1
         try:
-            await status(f"⏳ {head}\nposted so far: {len(posted)}")
-            rep = progress_reporter(status, head)
+            await show_progress(head)
+            rep = progress_reporter(show_progress, head)
             args.on_progress = rep
             bot_args.on_progress = rep
 
@@ -1203,8 +1491,7 @@ async def run_job(client, st, status):
                           flush=True)
                     if why == "ChatForwardsRestrictedError":
                         st["protected"] = True
-                        await status(f"🔒 {head}\n"
-                                     "protected chat: relaying server-side")
+                        await show_progress(f"🔒 {head} · relaying")
                         try:
                             out = await relay_unit(unit, first, last)
                             if out:
@@ -1235,6 +1522,7 @@ async def run_job(client, st, status):
             senders.append((sender, starget))
             posted.extend(got)
             posted_set.update(m.id for m in unit)
+            stats["last"] = ui.clip(first.raw_text or kind_of(first), 36)
             await resume_mark(rkey, last.id)
         except Exception as e:
             # keep everything that already went through; just note this unit
@@ -1244,7 +1532,9 @@ async def run_job(client, st, status):
             groups.append([])
             senders.append((botc, bot_target))
             try:
-                await status(f"⚠️ skipped `{first.id}..{last.id}` ({why})")
+                stats["last"] = f"skipped {first.id}..{last.id} ({why})"
+                await show_progress(f"⚠️ {n}/~{total_est} · skipped "
+                                    f"{first.id}..{last.id} · {why}")
             except Exception:
                 pass
 
@@ -1354,6 +1644,8 @@ async def run_job(client, st, status):
     batch_size = int(os.environ.get("RELAY_BATCH", "20"))
     it = iter_units()
     while True:
+        if not await gate():
+            break
         batch: list[list] = []
         async for unit in it:
             batch.append(unit)
@@ -1378,26 +1670,40 @@ async def run_job(client, st, status):
                     posted.extend(got)
                     posted_set.update(m.id for m in unit)
                     await resume_mark(rkey, unit[-1].id)
-                await status(f"⏳ `{batch[0][0].id}..{batch[-1][-1].id}` "
-                             f"delivered\nposted so far: {len(posted)}")
+                stats["done"] = n
+                stats["last"] = ui.clip(batch[-1][0].raw_text
+                                        or kind_of(batch[-1][0]), 36)
+                await show_progress(f"{n}/~{total_est} · "
+                                    f"{batch[0][0].id}..{batch[-1][-1].id} · batch")
             except Exception as e:
                 print(f"[relay] batch failed: {type(e).__name__}: {e}",
                       flush=True)
                 for unit in batch:
+                    if not await gate():
+                        break
                     n += 1
                     await run_one(unit, n)
         else:
             for unit in batch:
+                if not await gate():
+                    break
                 n += 1
                 await run_one(unit, n)
 
-    # verify order + captions with the same client that did the posting:
-    # the bot and the user see different message ids in the same chat
+    if st.get("stop"):
+        st["stopped"] = True
+        _t("stopped by user; delivered posts are kept")
+
+    # ---- content verification (automatic, every job) --------------------
+    # Re-read what this job posted and match it against the source by content,
+    # not by message id (ids differ between source, bot DM and destination).
+    # This proves the range landed in order, and finds copies a re-run left
+    # behind. Runs with the client that did the posting.
     fetched = {}
     by_peer: dict[tuple, tuple] = {}
     for (sc, stg), gids in zip(senders, groups):
         if gids:
-            key = (id(sc), utils.get_peer_id(stg))
+            key = peer_key(sc, stg)
             if key not in by_peer:
                 by_peer[key] = (sc, stg, [])
             by_peer[key][2].extend(gids)
@@ -1410,24 +1716,63 @@ async def run_job(client, st, status):
                 continue
             for m in chunk:
                 if m is not None:
-                    fetched[(utils.get_peer_id(stg), m.id)] = m
-    links, bad = [], 0
-    for unit, gids, (sc, stg) in zip(all_units, groups, senders):
-        if not gids:
-            bad += 1
-            continue
-        tid = gids[0]
-        m = fetched.get((utils.get_peer_id(stg), tid))
-        src = unit[0]
-        if m is None or len(gids) != len(unit):
-            bad += 1
-            continue
-        got_cap = m.raw_text or ""
-        want = src.raw_text or ""
-        if got_cap != want and not want.startswith(got_cap):
-            bad += 1
-        links.append(link_for(target, tid, st["topic"]))
-    ok = not failures and bad == 0 and len(groups) == len(all_units)
+                    fetched[(peer_key(sc, stg), m.id)] = m
+
+    src_msgs = [m for u in all_units for m in u if vfy.deliverable(m)]
+    dst_msgs, dst_owner = [], []
+    for (sc, stg), gids in zip(senders, groups):
+        pid = peer_key(sc, stg)
+        for gid in gids:
+            m = fetched.get((pid, gid))
+            if m is not None:
+                dst_msgs.append(m)
+                dst_owner.append((sc, stg))
+    vres = vfy.align(src_msgs, dst_msgs)
+    missing_n = len(vres["missing"])
+    surplus = [(dst_owner[j], dst_msgs[j].id) for j in vres["surplus"]]
+
+    # Surplus copies are exact duplicates of content this job already posted;
+    # they are junk (interrupted/re-run job), so they are removed. Only when
+    # the whole range matched — never half-verified.
+    removed = 0
+    if surplus and not missing_n and dedupe_on():
+        grouped: dict[tuple, tuple] = {}
+        for (sc, stg), mid in surplus:
+            key = peer_key(sc, stg)
+            if key not in grouped:
+                grouped[key] = (sc, stg, [])
+            grouped[key][2].append(mid)
+        for sc, stg, mids in grouped.values():
+            for i in range(0, len(mids), 100):
+                try:
+                    await sc.delete_messages(stg, mids[i:i + 100], revoke=True)
+                    removed += len(mids[i:i + 100])
+                except Exception as e:
+                    print(f"[verify] dedupe failed: {type(e).__name__}: {e}",
+                          flush=True)
+
+    links = [link_for(target, dst_msgs[di].id, st["topic"])
+             for _, di in vres["matched"]]
+    if not src_msgs:
+        # every id was already delivered by an earlier run of this range
+        st["verify_summary"] = "already complete — nothing had to be re-sent"
+    else:
+        st["verify_summary"] = (
+            f"{ui.num(len(vres['matched']))} matched · {missing_n} missing · "
+            f"{len(surplus)} duplicate(s)"
+            + (f" · removed {removed}" if removed else "")
+            + (" · stopped early" if st.get("stopped") else ""))
+    st["units_done"] = len(all_units)
+    st["missing_n"] = missing_n
+    elapsed = max(0.001, time.time() - t0)
+    st["rate"] = len(posted) / elapsed * 60
+    _t(st["verify_summary"])
+    if missing_n:
+        failures.append(f"verify: {missing_n} source post(s) missing in the "
+                        "destination")
+    ok = (not failures and missing_n == 0
+          and len(groups) == len(all_units)
+          and not st.get("stopped"))
     if ok:
         await resume_done(rkey)
 
@@ -1504,33 +1849,31 @@ def main() -> None:
             return
         if cmd == "/cancel":
             cancel_countdown(uid)
+            if BUSY and RUNNING.get(uid) is not None:
+                RUNNING[uid]["stop"] = True
+                await event.respond("⏹ Stopping after the current post — "
+                                    "everything already delivered is kept.")
+                return
             SESSIONS.pop(uid, None)
-            await event.respond("Cancelled.")
+            await event.respond("✖️ Cancelled.", buttons=ui.kb_main(BUSY))
             return
         if cmd == "/help":
-            await event.respond(HELP)
+            await event.respond(ui.help_card(), buttons=ui.kb_help())
+            return
+        if cmd == "/menu":
+            if BUSY:
+                await show_status(event)
+            else:
+                await ask_start(event)
             return
         if cmd == "/status":
-            st = SESSIONS.get(uid)
-            engine_line = ("🔑 engine: your account (private chats OK)"
-                           if WORKER is not None else
-                           "🔒 engine: bot only (public chats; add the bot to a private one)")
-            lines = [
-                f"🤖 bot: running ({'busy with a job' if BUSY else 'idle'})",
-                engine_line,
-                ("✍️ posts as: your account (readable by other bots)"
-                 if TARGET_ENGINE == "user" else
-                 "🤖 posts as: the bot (invisible to other bots)"),
-                f"📥 default: {CFG['target'] or '(not set)'}"
-                + (f" · topic {CFG['topic']}" if CFG['topic'] else ""),
-            ]
-            if st:
-                lines.append(f"🧭 step: {st.get('step')} · range: "
-                             f"{st.get('start_chat','?')}/{st.get('start',{}).get('msg','?')}"
-                             f"..{st.get('end','?')}")
-            else:
-                lines.append("🧭 no conversation in progress")
-            await event.respond("\n".join(lines))
+            await show_status(event)
+            return
+        if cmd == "/jobs":
+            await show_jobs(event)
+            return
+        if cmd == "/settings":
+            await show_settings(event)
             return
         if BUSY:
             if WORKER is not None and not text.startswith("/"):
@@ -1671,6 +2014,15 @@ def main() -> None:
                 print(f"[inbox] {type(e).__name__}: {e}", flush=True)
             await asyncio.sleep(4)
 
+    async def safe_edit(event, text, buttons=None):
+        """Edit a card; Telegram errors when nothing changed — ignore that."""
+        try:
+            return await event.edit(text, buttons=buttons)
+        except Exception as e:
+            if type(e).__name__ != "MessageNotModifiedError":
+                print(f"[ui] edit failed: {type(e).__name__}: {e}", flush=True)
+            return None
+
     @client.on(events.CallbackQuery)
     async def on_button(event):
         uid = event.sender_id or 0
@@ -1680,10 +2032,147 @@ def main() -> None:
         data = event.data.decode()
         st = SESSIONS.get(uid)
 
+        if data == "menu:home":
+            await safe_edit(event, welcome_text(), buttons=ui.kb_main(BUSY))
+            return
+
+        if data == "menu:new":
+            if BUSY:
+                await event.answer("A job is running — stop it first", alert=True)
+                return
+            SESSIONS[uid] = {"step": "start"}
+            await safe_edit(event, welcome_text(), buttons=ui.kb_main(False))
+            return
+
+        if data == "menu:status":
+            text, buttons = status_payload(uid)
+            await safe_edit(event, text, buttons=buttons)
+            return
+
+        if data == "menu:jobs":
+            text, buttons = jobs_payload(uid)
+            await safe_edit(event, text, buttons=buttons)
+            return
+
+        if data == "menu:settings":
+            text, buttons = settings_payload()
+            await safe_edit(event, text, buttons=buttons)
+            return
+
+        if data == "menu:help":
+            await safe_edit(event, ui.help_card(), buttons=ui.kb_help())
+            return
+
+        if data == "set:dedupe":
+            SETTINGS["dedupe"] = not dedupe_on()
+            save_settings()
+            text, buttons = settings_payload()
+            await safe_edit(event, text, buttons=buttons)
+            await event.answer("Auto-dedupe " + ("on" if dedupe_on() else "off"))
+            return
+
+        if data in ("job:pause", "job:resume"):
+            job = RUNNING.get(uid)
+            if job is None:
+                await event.answer("No job is running", alert=True)
+                return
+            job["paused"] = (data == "job:pause")
+            await event.answer("Paused" if job["paused"] else "Resumed")
+            text, buttons = status_payload(uid)
+            await safe_edit(event, text, buttons=buttons)
+            return
+
+        if data == "job:cancel":
+            job = RUNNING.get(uid)
+            if job is None:
+                await event.answer("No job is running", alert=True)
+                return
+            job["paused"] = False
+            job["stop"] = True
+            await event.answer("Stopping after the current post")
+            return
+
+        if data == "job:continue":
+            job = LAST_JOB.get(uid)
+            if job is None:
+                await event.answer("Nothing to continue", alert=True)
+                return
+            if BUSY:
+                await event.answer("A job is running", alert=True)
+                return
+            await event.answer("Continuing…")
+            job.pop("stop", None)
+            job["paused"] = False
+            spawn(start_pending(event.client, uid, job,
+                                edit_msg=getattr(event, "message", None)))
+            return
+
+        if data == "job:verify":
+            job = LAST_JOB.get(uid) or RUNNING.get(uid)
+            if job is None:
+                await event.answer("No finished job yet", alert=True)
+                return
+            if BUSY:
+                await event.answer("Wait for the job to finish", alert=True)
+                return
+            await event.answer("Checking…")
+            spawn(deliver_verify(event.client, uid, job))
+            return
+
+        if data == "job:dedupe":
+            cache = VERIFY_CACHE.get(uid)
+            if not cache or not cache["res"]["surplus"]:
+                await event.answer("Nothing to remove", alert=True)
+                return
+            sc = WORKER or event.client
+            ids = [cache["dst"][j].id for j in cache["res"]["surplus"]]
+            await event.answer(f"Removing {len(ids)} duplicates…")
+            removed = 0
+            for i in range(0, len(ids), 100):
+                try:
+                    await sc.delete_messages(cache["target"], ids[i:i + 100],
+                                             revoke=True)
+                    removed += len(ids[i:i + 100])
+                except Exception as e:
+                    print(f"[verify] delete failed: {type(e).__name__}: {e}",
+                          flush=True)
+            cache["res"]["surplus"] = []
+            await safe_edit(event, ui.card("🧹 **Duplicates removed**", [
+                ui.field("✅", "Removed", f"{ui.num(removed)} copies"),
+                ui.field("📤", "Target", f"**{cache['st'].get('target_ref', '?')}**"),
+            ], "Nothing else in the destination was touched."),
+                buttons=[[Button.inline("🏠 Menu", b"menu:home")]])
+            return
+
+        if data.startswith("jobs:verify:"):
+            idx = int(data.rsplit(":", 1)[1]) - 1
+            items = JOBS.get(uid) or recent_jobs()
+            if idx < 0 or idx >= len(items):
+                await event.answer("That job is no longer listed", alert=True)
+                return
+            row = items[idx]
+            src = str(row.get("source") or "")
+            start_id = int(row["ids"][0])
+            end_id = int(row["ids"][-1])
+            link = (f"https://t.me/c/{src[4:]}/{start_id}" if src.startswith("-100")
+                    else f"https://t.me/{src.lstrip('@')}/{start_id}")
+            try:
+                parsed = mirror.parse_link(link)
+            except Exception as e:
+                await event.answer(f"Cannot rebuild the job: {e}", alert=True)
+                return
+            await event.answer("Checking…")
+            spawn(deliver_verify(event.client, uid, {
+                "start": parsed, "start_chat": src, "end": end_id,
+                "target_ref": str(row.get("target") or "").lstrip("@"),
+                "topic": row.get("topic"),
+            }))
+            return
+
         if data == "cancel":
             cancel_countdown(uid)
             SESSIONS.pop(uid, None)
-            await event.edit("Cancelled.")
+            await safe_edit(event, "Cancelled.")
             return
 
         if data == "tgt:default":
@@ -1696,7 +2185,7 @@ def main() -> None:
                       target_ref=getattr(target, "username", None) or str(getattr(target, "id", "chat")))
             st["step"] = "confirm" if not getattr(target, "forum", False) else "topic"
             name = getattr(target, "title", None) or getattr(target, "first_name", None) or "this chat"
-            await event.edit(f"Destination: **{name}**")
+            await safe_edit(event, f"Destination: **{name}**")
             if st["step"] == "topic":
                 if dtopic is not None:
                     st["topic"] = dtopic
@@ -1712,20 +2201,20 @@ def main() -> None:
         if data == "tgt:other":
             if st:
                 st["step"] = "target"
-            await event.edit("Send the destination: `@name`, a t.me link, or `-100…` id.")
+            await safe_edit(event, "Send the destination: `@name`, a t.me link, or `-100…` id.")
             return
 
         if data == "topic:def":
             st["topic"] = CFG["topic"]
             st["step"] = "confirm"
-            await event.edit(f"Topic: {CFG['topic']}")
+            await safe_edit(event, f"Topic: {CFG['topic']}")
             await show_confirm(event)
             return
 
         if data == "topic:none":
             st["topic"] = None
             st["step"] = "confirm"
-            await event.edit("Topic: General")
+            await safe_edit(event, "Topic: General")
             await show_confirm(event)
             return
 

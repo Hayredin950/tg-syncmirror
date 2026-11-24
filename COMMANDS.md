@@ -53,12 +53,37 @@ syncmirror login --status
 ## Bot commands (`@SyncMirrorBot`)
 
 ```
+/menu       home card with buttons
 /start      new mirror job
 /mirror     same as /start
-/status     engine, default destination, current step
+/status     live job card, engine, destination, today's totals
+/jobs       last five jobs, each with a Verify button
+/settings   defaults, auto-dedupe toggle, engine
 /help       how it works
-/cancel     cancel the current step
+/cancel     stop the running job (keeps what is delivered) / drop a step
 ```
+
+## Chat UI
+
+Every screen is an editable card with inline buttons, so nothing is lost when
+a callback is dropped by the network:
+
+| screen | buttons |
+|---|---|
+| Home | New mirror · Status · Recent jobs · Settings · Help |
+| Review | Start now · Target · Topic · Cancel |
+| Live job | Pause/Resume · Stop · Open destination |
+| Finished | Continue (after Stop) · Verify · New mirror · Recent jobs |
+| Recent jobs | Verify job 1…5 · Refresh |
+| Settings | Auto-dedupe on/off · Topic · Destination |
+
+* **Pause** takes effect between posts; **Stop** keeps everything delivered and
+  offers **Continue**, which resumes after the last delivered post.
+* **Verify** re-reads the destination and compares content by file id/text —
+  it reports matched / missing / duplicates and can delete surplus copies.
+* Auto-dedupe (default on) removes duplicates a job created itself; turn it off
+  in Settings (`bot_ui_settings.json`, not committed).
+* A card that would not change is not re-sent, so repeated taps never spin.
 
 Fastest use — paste the range **and the destination in one message**:
 
@@ -152,6 +177,41 @@ AUTO_START_MAX_BYTES=2147483648
 ```
 
 The runtime resume marker is `bot_ui_resume.json` (not committed).
+
+## Automatic verification (every job)
+
+At the end of every job the bot re-reads what it posted and matches it to the
+source **by content**, not by message id:
+
+- media are matched by document/photo id + size (identical after a server-side
+  copy), text by its full text;
+- the source must appear in the destination as an **in-order** sequence, so a
+  missing or reordered post fails the check;
+- leftover destination copies with known content are **duplicates**; they are
+  deleted automatically (they are only ever messages this job posted) and the
+  count is reported.
+
+The result is shown in the bot DM, never in the destination:
+
+```
+✅ Done in 812s · 1274 post(s)
+
+🔎 content check: 1274 posts · missing 0 · duplicates 0
+```
+
+Turn the duplicate cleanup off with `DEDUPE_AFTER_JOB=0` in `.env`.
+
+### Re-checking an old job (read-only)
+
+```bash
+syncmirror verify --source Detectiv_Conan_AR_DUB --start 3 --end 1469 \
+                  --target @Natnael_Tigistu
+```
+
+It prints source vs destination counts, first/last posts side by side, anything
+missing and any surplus copies. It never posts. Add `--delete-duplicates` to
+remove the surplus copies it found (it refuses unless the whole range matched).
+
 
 ## Service details (this PC)
 

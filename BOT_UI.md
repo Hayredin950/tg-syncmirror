@@ -34,9 +34,22 @@ Open `https://t.me/SyncMirrorBot` -> **Start**, then:
 3. destination: tap the default button (`@syncourse · topic 2`) or send another
    `@name`, t.me link, `-100…` id
 4. topic id for forums (or `none`)
-5. preview -> **Start**
+5. review card -> **Start now** (small ranges also auto-start)
 
-It replies with the exact links of what it posted. `/cancel` stops at any step.
+The UI is card-based with inline buttons on every screen:
+
+* **Home** — New mirror · Status · Recent jobs · Settings · Help
+* **Review** — the range, payload size, protection/resume notes; Start · Target ·
+  Topic · Cancel
+* **Live job** — progress bar, delivered count, rate and ETA; Pause/Resume ·
+  Stop · Open destination
+* **Finished** — time, posts, rate, content check (matched/missing/duplicates);
+  Continue after a stop · Verify · New mirror
+* **Recent jobs** — last five runs, each with **Verify**
+* **Settings** — auto-dedupe toggle, topic, destination
+
+`/cancel` stops a running job (keeping delivered posts) or drops the current
+step. `/menu`, `/status`, `/jobs`, `/settings` open the cards directly.
 
 ## Config (`.env`)
 
@@ -55,7 +68,8 @@ can add it.
 
 * jobs run one at a time; a second request gets "a job is running"
 * captions over 1024 chars are automatically continued as a reply
-* if a step fails mid-run, the posts made by that run are deleted again
+* a failing post is skipped and listed; posts that already succeeded are kept
+* duplicated posts a job creates are removed automatically after a verified run
 * history of runs: `bot_ui_history.jsonl`
 
 ## Optional destination
