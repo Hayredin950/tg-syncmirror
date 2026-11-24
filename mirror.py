@@ -696,11 +696,44 @@ async def resolve(client, parsed: dict, join: bool):
 
 # ------------------------------------------------------------------ fetching --
 
-async def fetch_ids(client, entity, ids: list[int]) -> dict[int, object]:
-    out = {}
-    for i in range(0, len(ids), CHUNK):
-        chunk = ids[i:i + CHUNK]
-        res = await client.get_messages(entity, ids=chunk)
+async def _fetch_chunk(client, entity, chunk, tries: int = 5, secs: int = 25):
+    """One getMessages call, retried: the link drops often and a single stall
+    must not lose a 1000-message range."""
+    last = None
+    for attempt in range(tries):
+        try:
+            return await asyncio.wait_for(
+                client.get_messages(entity, ids=chunk), secs)
+        except Exception as e:      # timeout, disconnect, flood-wait…
+            last = e
+            await asyncio.sleep(min(2 ** attempt, 10))
+    raise last
+
+
+async def fetch_ids(client, entity, ids: list[int], workers: int = 8) -> dict[int, object]:
+    """Fetch ids in parallel chunks. Network I/O, so asyncio concurrency (not
+    threads) is what makes a 1000-message range quick."""
+    chunks = [ids[i:i + CHUNK] for i in range(0, len(ids), CHUNK)]
+    sem = asyncio.Semaphore(max(1, workers))
+
+    async def one(chunk):
+        async with sem:
+            return await _fetch_chunk(client, entity, chunk)
+
+    out: dict[int, object] = {}
+    failed: list[list[int]] = []
+    results = await asyncio.gather(*(one(c) for c in chunks),
+                                   return_exceptions=True)
+    for chunk, res in zip(chunks, results):
+        if isinstance(res, BaseException):
+            failed.append(chunk)
+            continue
+        for m in res:
+            if m is not None:
+                out[m.id] = m
+    # a second, calmer pass over whatever failed
+    for chunk in failed:
+        res = await _fetch_chunk(client, entity, chunk, tries=8, secs=30)
         for m in res:
             if m is not None:
                 out[m.id] = m
@@ -708,13 +741,18 @@ async def fetch_ids(client, entity, ids: list[int]) -> dict[int, object]:
 
 
 async def expand_albums(client, entity, msgs: dict[int, object]) -> dict[int, object]:
+    """Complete albums that straddle the range edges with one batched fetch
+    instead of one request per album."""
     grouped = {m.grouped_id for m in msgs.values() if m.grouped_id}
+    if not grouped:
+        return msgs
+    probe: set[int] = set()
     for gid in grouped:
         any_id = next(m.id for m in msgs.values() if m.grouped_id == gid)
-        probe = list(range(max(1, any_id - 9), any_id + 10))
-        for mid, m in (await fetch_ids(client, entity, probe)).items():
-            if m.grouped_id == gid:
-                msgs.setdefault(mid, m)
+        probe.update(range(max(1, any_id - 9), any_id + 10))
+    for mid, m in (await fetch_ids(client, entity, sorted(probe))).items():
+        if m.grouped_id in grouped:
+            msgs.setdefault(mid, m)
     return msgs
 
 

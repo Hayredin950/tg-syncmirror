@@ -52,6 +52,7 @@ from mirror import (
 
 HERE = Path(__file__).resolve().parent
 HISTORY = HERE / "bot_ui_history.jsonl"
+RESUME_FILE = HERE / "bot_ui_resume.json"
 
 WELCOME = (
     "👋 **Sync Mirror**\n\n"
@@ -107,6 +108,33 @@ TARGET_ENGINE = os.environ.get("TARGET_ENGINE", "bot").strip().lower()
 BOT_USERNAME = ""
 PREMIUM = False
 HISTORY_LOCK = asyncio.Lock()
+RESUME_LOCK = asyncio.Lock()
+
+
+def resume_key(st: dict) -> str:
+    return (f"{st.get('start_chat')}:{st['start']['msg']}:{st['end']}:"
+            f"{st.get('target_ref')}:{st.get('topic')}")
+
+
+def resume_load() -> dict:
+    try:
+        return json.loads(RESUME_FILE.read_text())
+    except Exception:
+        return {}
+
+
+async def resume_mark(key: str, last_id: int) -> None:
+    async with RESUME_LOCK:
+        data = resume_load()
+        data[key] = max(int(data.get(key) or 0), int(last_id))
+        RESUME_FILE.write_text(json.dumps(data, indent=2))
+
+
+async def resume_done(key: str) -> None:
+    async with RESUME_LOCK:
+        data = resume_load()
+        if data.pop(key, None) is not None:
+            RESUME_FILE.write_text(json.dumps(data, indent=2))
 SEEN_FILE = HERE / "bot_ui_seen.json"
 HANDLED: dict[int, list[int]] = {}   # chat -> recent handled message ids
 INFLIGHT: set[int] = set()           # being handled right now
@@ -803,42 +831,55 @@ async def handle_topic_text(event, text):
 
 async def show_confirm(event, prefix: str = ""):
     st = SESSIONS[event.sender_id]
-    try:
-        client = engine(event)
-        source = await resolve(client, st["start"], False)
-        ids = list(range(st["start"]["msg"], st["end"] + 1))
-        msgs = await fetch_ids(client, source, ids)
-        missing = [i for i in ids if i not in msgs]
-        if missing:
-            await say(event, f"ℹ️ Skipping ids that don't exist in the source: {missing}",
-                      st=st)
-        if not msgs:
-            await say(event, "⚠️ None of those ids exist in the source.", st=st)
+    span = st["end"] - st["start"]["msg"] + 1
+    if span > BIG_UNITS:
+        # counting a 1000-message range just to show a preview is slow and can
+        # stall on this link; show the span and let the job read it after Start
+        st["units"] = span
+        st["total"] = 0
+        long_caps = 0
+        await say(event, f"ℹ️ Large range: about {span} messages. "
+                         "I will read them after Start.", st=st)
+    else:
+        try:
+            client = engine(event)
+            source = await resolve(client, st["start"], False)
+            ids = list(range(st["start"]["msg"], st["end"] + 1))
+            budget = max(CALL_TIMEOUT, 20 * (len(ids) // 100 + 1))
+            msgs = await net(fetch_ids(client, source, ids), "read the range",
+                             secs=budget)
+            missing = [i for i in ids if i not in msgs]
+            if missing:
+                await say(event, f"ℹ️ Skipping ids that don't exist in the source: {missing}",
+                          st=st)
+            if not msgs:
+                await say(event, "⚠️ None of those ids exist in the source.", st=st)
+                return
+            msgs = await expand_albums(client, source, msgs)
+            units = real_units(build_units(msgs))
+            st["units"] = len(units)
+            st["total"] = sum((media_size(m) or 0) for u in units for m in u)
+            long_caps = sum(1 for u in units for m in u
+                            if len(m.raw_text or "") > CAPTION_LIMIT_BOT)
+        except SystemExit as e:
+            await say(event, f"⚠️ {e}", st=st)
             return
-        msgs = await expand_albums(client, source, msgs)
-        units = real_units(build_units(msgs))
-        st["units"] = len(units)
-        st["total"] = sum((media_size(m) or 0) for u in units for m in u)
-        long_caps = sum(1 for u in units for m in u
-                        if len(m.raw_text or "") > CAPTION_LIMIT_BOT)
-    except SystemExit as e:
-        await say(event, f"⚠️ {e}", st=st)
-        return
-    except Exception as e:
-        await say(event, f"⚠️ Cannot read the range: {type(e).__name__}: {e}", st=st)
-        return
+        except Exception as e:
+            await say(event, f"⚠️ Cannot read the range: {type(e).__name__}: {e}", st=st)
+            return
 
     tgt = (getattr(st["target"], "title", None)
            or getattr(st["target"], "first_name", None)
            or st.get("target_ref"))
     person = type(st["target"]).__name__ == "User"
-    note = (f"\n\n_messages: {st['units']} · {human(st['total'])}_"
+    size_txt = human(st['total']) if st.get("total") else "size read after Start"
+    note = (f"\n\n_messages: {st['units']} · {size_txt}_"
             + (f"\n_{long_caps} long caption(s) will continue as a reply_"
                if long_caps else "")
             + ("\n_person destination: instant copy works once they have "
                "pressed /start on @SyncMirrorBot; otherwise it downloads and "
                "uploads_" if person else ""))
-    big = (st.get("units", 0) > BIG_UNITS
+    big = (span > BIG_UNITS or st.get("units", 0) > BIG_UNITS
            or st.get("total", 0) > BIG_BYTES)
     if big:
         hint = (f"\n\n_large range: tap **Start now** (or send `start`) "
@@ -885,6 +926,16 @@ def progress_reporter(status, head):
     return cb
 
 
+def same_msg(a, b) -> bool:
+    """Loose content match, used to align a forwarded batch with its source."""
+    ta, tb = (getattr(a, "raw_text", "") or ""), (getattr(b, "raw_text", "") or "")
+    if ta and tb and (ta == tb or ta.startswith(tb) or tb.startswith(ta)):
+        return True
+    fa = getattr(getattr(a, "file", None), "size", None)
+    fb = getattr(getattr(b, "file", None), "size", None)
+    return bool(fa and fb and fa == fb)
+
+
 def real_units(units):
     """Drop service messages (pins/joins) and empty posts: nothing to copy."""
     return [u for u in units
@@ -916,6 +967,10 @@ async def run_job(client, st, status):
     _t("opening source")
     source = await net(resolve(client, st["start"], False), "open the source")
     _t("source open")
+    if getattr(source, "noforwards", False):
+        # the user account can never re-use media from this chat; go straight
+        # to the server-side relay (and its batched fast path)
+        st["protected"] = True
     target = st["target"]
 
     # Protected chats refuse copies made by a *user* account, but Telegram
@@ -960,12 +1015,46 @@ async def run_job(client, st, status):
         bot_target = None
     _t(f"bot source={bot_source is not None} target={bot_target is not None}")
     ids = list(range(st["start"]["msg"], st["end"] + 1))
-    _t(f"fetching {ids[0]}..{ids[-1]}")
-    msgs = await net(fetch_ids(client, source, ids), "read the source messages")
-    _t(f"fetched {len(msgs)}")
-    msgs = await net(expand_albums(client, source, msgs), "read the album")
-    _t(f"albums done {len(msgs)}")
-    units = real_units(build_units(msgs))
+    total_est = len(ids)
+    _t(f"fetching {ids[0]}..{ids[-1]} ({total_est} ids)")
+    budget = max(CALL_TIMEOUT, 90)
+    window = int(os.environ.get("FETCH_WINDOW", "120"))
+    posted_set: set[int] = set()
+    rkey = resume_key(st)
+    _rdata = resume_load()
+    resume_from = int(_rdata.get(rkey) or 0)
+    if not resume_from:
+        # tolerate a renamed destination: the same source range still knows
+        # how far it got
+        prefix = f"{st.get('start_chat')}:{st['start']['msg']}:{st['end']}:"
+        resume_from = max([int(v) for k, v in _rdata.items()
+                           if k.startswith(prefix)] or [0])
+    if resume_from:
+        _t(f"resuming after {resume_from}")
+
+    async def iter_units():
+        """Read the range in windows and yield units in order.
+
+        A 1000-message range is read 120 ids at a time, so the first post goes
+        out in seconds instead of after a multi-minute fetch, and one bad
+        window does not throw away what was already delivered.
+        """
+        for w_start in range(ids[0], ids[-1] + 1, window):
+            w_end = min(w_start + window - 1, ids[-1])
+            if w_end <= resume_from:
+                continue
+            wids = list(range(w_start, w_end + 1))
+            _t(f"reading {w_start}..{w_end}")
+            wmsgs = await net(fetch_ids(client, source, wids),
+                              f"read {w_start}..{w_end}", secs=budget)
+            wmsgs = await net(expand_albums(client, source, wmsgs),
+                              "read the album", secs=budget)
+            wmsgs = {k: v for k, v in wmsgs.items()
+                     if k not in posted_set and k > resume_from
+                     and not getattr(v, "action", None)
+                     and (v.media is not None or (v.raw_text or ""))}
+            for u in real_units(build_units(wmsgs)):
+                yield u
 
     posted: list[int] = []
     groups: list[list[int]] = []
@@ -985,6 +1074,8 @@ async def run_job(client, st, status):
         got = [cached.get(m.id) for m in unit]
         return got if all(got) else None
 
+    relay_state = {"cursor": None, "bot": None, "user": None}
+
     async def relay_unit(unit, first, last):
         """Two server-side hops: bot copies source -> this DM, user DM -> target.
 
@@ -994,22 +1085,25 @@ async def run_job(client, st, status):
         """
         if bot_source is None or not st.get("uid"):
             return None
-        # the DM is two different peers depending on who looks at it: the bot
-        # sees the user, the user sees the bot
-        rpeer_bot = await asyncio.wait_for(botc.get_entity(int(st["uid"])), 20)
-        rpeer_user = await asyncio.wait_for(client.get_entity("@" + BOT_USERNAME), 20)
+        if relay_state["bot"] is None:
+            # the DM is two different peers depending on who looks at it: the
+            # bot sees the user, the user sees the bot. Resolve once per job.
+            relay_state["bot"] = await asyncio.wait_for(
+                botc.get_entity(int(st["uid"])), 20)
+            relay_state["user"] = await asyncio.wait_for(
+                client.get_entity("@" + BOT_USERNAME), 20)
+            try:
+                prev = await client.get_messages(relay_state["user"], limit=1)
+                relay_state["cursor"] = prev[0].id if prev else 0
+            except Exception:
+                relay_state["cursor"] = 0
+        rpeer_bot, rpeer_user = relay_state["bot"], relay_state["user"]
         if utils.get_peer_id(rpeer_user) == utils.get_peer_id(target):
             return None                      # destination is the bot chat itself
         # private-chat message ids are numbered per sender, so the id the bot
         # got back is meaningless to the user session. Remember where the DM
         # ended instead, then pick up whatever the bot appends.
-        before = 0
-        try:
-            prev = await client.get_messages(rpeer_user, limit=1)
-            if prev:
-                before = prev[0].id
-        except Exception:
-            pass
+        before = relay_state["cursor"] or 0
         runit = await unit_for_bot(unit)
         if not runit:
             return None
@@ -1020,20 +1114,25 @@ async def run_job(client, st, status):
         print(f"[relay] {first.id}..{last.id} -> bot chat", flush=True)
         want = len([m for m in rmsg if m is not None])
         hop = []
-        for _ in range(20):
-            await asyncio.sleep(1)
+        for _ in range(60):
+            await asyncio.sleep(0.3)
             try:
-                recent = await client.get_messages(rpeer_user, limit=30)
+                recent = await asyncio.wait_for(
+                    client.get_messages(rpeer_user, limit=20), 20)
             except Exception:
                 continue
-            hop = [m for m in recent if m.id > before and not m.out and m.media]
-            hop.sort(key=lambda m: m.id)
+            incoming = [m for m in recent if not m.out]
+            if incoming:
+                relay_state["cursor"] = max(relay_state["cursor"] or 0,
+                                            max(m.id for m in incoming))
+            hop = sorted([m for m in incoming if m.id > before],
+                         key=lambda m: m.id)
             if len(hop) >= want:
                 break
         if not hop:
             print(f"[relay] {first.id}..{last.id} -> hop empty", flush=True)
             return None
-        hop = hop[-want:]
+        hop = hop[:want]
         ids_user = [m.id for m in hop]
         try:
             out = await copy_unit(client, target, hop, args)
@@ -1046,9 +1145,11 @@ async def run_job(client, st, status):
         return out
 
     failures: list[str] = []
-    for n, unit in enumerate(units, 1):
+
+    async def run_one(unit, n):
+        all_units.append(unit)
         first, last = unit[0], unit[-1]
-        head = f"{n}/{len(units)} · `{first.id}..{last.id}` {kind_of(first)} {human(media_size(first))}"
+        head = f"{n}/~{total_est} · `{first.id}..{last.id}` {kind_of(first)} {human(media_size(first))}"
         try:
             await status(f"⏳ {head}\nposted so far: {len(posted)}")
             rep = progress_reporter(status, head)
@@ -1061,9 +1162,10 @@ async def run_job(client, st, status):
             #    only account Telegram lets re-use media of a protected chat.
             #    Skipped when TARGET_ENGINE=user (a consumer bot in the
             #    destination cannot read posts authored by another bot).
-            direct_ok = (st.get("engine") != "user" and
-                         (TARGET_ENGINE != "user"
-                          or type(target).__name__ == "User"))
+            direct_ok = (not st.get("bot_direct_dead")
+                         and st.get("engine") != "user"
+                         and (TARGET_ENGINE != "user"
+                              or type(target).__name__ == "User"))
             if direct_ok and bot_source is not None and bot_target is not None:
                 try:
                     bunit = await unit_for_bot(unit)
@@ -1074,6 +1176,8 @@ async def run_job(client, st, status):
                 except Exception as be:
                     print(f"[bot-copy] {first.id}..{last.id} -> "
                           f"{type(be).__name__}: {be}", flush=True)
+                    if "PeerIdInvalid" in type(be).__name__:
+                        st["bot_direct_dead"] = True
                     out = None
 
             # 2) protected source: relay server-side, never download. Once a
@@ -1130,6 +1234,8 @@ async def run_job(client, st, status):
             groups.append(got)
             senders.append((sender, starget))
             posted.extend(got)
+            posted_set.update(m.id for m in unit)
+            await resume_mark(rkey, last.id)
         except Exception as e:
             # keep everything that already went through; just note this unit
             why = type(e).__name__
@@ -1142,21 +1248,171 @@ async def run_job(client, st, status):
             except Exception:
                 pass
 
+    async def batched_relay(batch):
+        """Two server-side calls per chunk of units (bot -> DM -> target).
+
+        Forwarding a whole list with drop_author is still a server-side copy,
+        so a 20-message batch costs the same as one message.
+        """
+        if bot_source is None or not st.get("uid"):
+            raise RuntimeError("no bot source")
+        if relay_state["bot"] is None:
+            relay_state["bot"] = await asyncio.wait_for(
+                botc.get_entity(int(st["uid"])), 20)
+            relay_state["user"] = await asyncio.wait_for(
+                client.get_entity("@" + BOT_USERNAME), 20)
+            try:
+                prev = await client.get_messages(relay_state["user"], limit=1)
+                relay_state["cursor"] = prev[0].id if prev else 0
+            except Exception:
+                relay_state["cursor"] = 0
+        rpeer_bot, rpeer_user = relay_state["bot"], relay_state["user"]
+        if utils.get_peer_id(rpeer_user) == utils.get_peer_id(target):
+            raise RuntimeError("destination is the bot chat")
+        outs: list[list] = []
+        i = 0
+        while i < len(batch):
+            chunk, total = [], 0
+            while i < len(batch) and total + len(batch[i]) <= 100:
+                chunk.append(batch[i])
+                total += len(batch[i])
+                i += 1
+            if not chunk:
+                chunk = [batch[i]]
+                i += 1
+            per_unit_ids = [[m.id for m in u
+                             if not getattr(m, "action", None)
+                             and (m.media is not None or (m.raw_text or ""))]
+                            for u in chunk]
+            all_ids = [i for ids_u in per_unit_ids for i in ids_u]
+            before = relay_state["cursor"] or 0
+            sent = await net(
+                botc.forward_messages(rpeer_bot, all_ids,
+                                      from_peer=bot_source, drop_author=True),
+                "relay hop 1", secs=budget)
+            sent = sent if isinstance(sent, list) else [sent]
+            sent_ok = [m for m in sent if m is not None]
+            print(f"[relay] {all_ids[0]}..{all_ids[-1]} -> bot chat "
+                  f"({len(sent_ok)})", flush=True)
+            want = len(sent_ok)
+            hop = []
+            for _ in range(150):
+                await asyncio.sleep(0.4)
+                try:
+                    recent = await asyncio.wait_for(
+                        client.get_messages(rpeer_user,
+                                            limit=min(100, want + 20)), 20)
+                except Exception:
+                    continue
+                incoming = [m for m in recent if not m.out]
+                if incoming:
+                    relay_state["cursor"] = max(relay_state["cursor"] or 0,
+                                                max(m.id for m in incoming))
+                hop = sorted([m for m in incoming if m.id > before],
+                             key=lambda m: m.id)
+                if len(hop) >= want:
+                    break
+            if len(hop) > want:
+                hop = hop[:want]
+            ids_user = [m.id for m in hop]
+            try:
+                out = await net(
+                    client.forward_messages(target, ids_user,
+                                            from_peer=rpeer_user,
+                                            drop_author=True),
+                    "relay hop 2", secs=budget)
+            finally:
+                try:
+                    await client.delete_messages(rpeer_user, ids_user,
+                                                 revoke=True)
+                except Exception:
+                    pass
+            out = out if isinstance(out, list) else [out]
+            out = [m for m in out if m is not None]
+            j = 0
+            for ids_u, u in zip(per_unit_ids, chunk):
+                if not ids_u or j >= len(out):
+                    outs.append([])
+                    continue
+                src0 = next((m for m in u
+                             if not getattr(m, "action", None)
+                             and (m.media is not None or (m.raw_text or ""))),
+                            None)
+                if src0 is not None and not same_msg(src0, out[j]):
+                    outs.append([])          # Telegram dropped this unit
+                    continue
+                take = out[j:j + len(ids_u)]
+                outs.append(take)
+                j += len(take)
+        return outs
+
+    all_units: list[list] = []
+    n = 0
+    pending: list[list] = []
+    batch_size = int(os.environ.get("RELAY_BATCH", "20"))
+    it = iter_units()
+    while True:
+        batch: list[list] = []
+        async for unit in it:
+            batch.append(unit)
+            if len(batch) >= batch_size:
+                break
+        if not batch:
+            break
+        if (st.get("protected") and not st.get("topic")
+                and bot_source is not None and st.get("uid")):
+            try:
+                outs = await batched_relay(batch)
+                for unit, out in zip(batch, outs):
+                    n += 1
+                    all_units.append(unit)
+                    got = [m.id for m in out if m is not None]
+                    if not got:
+                        groups.append([])
+                        senders.append((client, target))
+                        continue
+                    groups.append(got)
+                    senders.append((client, target))
+                    posted.extend(got)
+                    posted_set.update(m.id for m in unit)
+                    await resume_mark(rkey, unit[-1].id)
+                await status(f"⏳ `{batch[0][0].id}..{batch[-1][-1].id}` "
+                             f"delivered\nposted so far: {len(posted)}")
+            except Exception as e:
+                print(f"[relay] batch failed: {type(e).__name__}: {e}",
+                      flush=True)
+                for unit in batch:
+                    n += 1
+                    await run_one(unit, n)
+        else:
+            for unit in batch:
+                n += 1
+                await run_one(unit, n)
+
     # verify order + captions with the same client that did the posting:
     # the bot and the user see different message ids in the same chat
     fetched = {}
+    by_peer: dict[tuple, list] = {}
     for (sc, stg), gids in zip(senders, groups):
-        for i in range(0, len(gids), 50):
-            for m in await sc.get_messages(stg, ids=gids[i:i + 50]):
+        if gids:
+            by_peer.setdefault((sc, stg), []).extend(gids)
+    for (sc, stg), gids in by_peer.items():
+        for i in range(0, len(gids), 100):
+            try:
+                chunk = await net(sc.get_messages(stg, ids=gids[i:i + 100]),
+                                  "verify", secs=budget)
+            except Exception:
+                continue
+            for m in chunk:
                 if m is not None:
-                    fetched[m.id] = m
+                    fetched[(utils.get_peer_id(stg), m.id)] = m
     links, bad = [], 0
-    for unit, gids in zip(units, groups):
+    for unit, gids, (sc, stg) in zip(all_units, groups, senders):
         if not gids:
             bad += 1
             continue
         tid = gids[0]
-        m = fetched.get(tid)
+        m = fetched.get((utils.get_peer_id(stg), tid))
         src = unit[0]
         if m is None or len(gids) != len(unit):
             bad += 1
@@ -1166,7 +1422,9 @@ async def run_job(client, st, status):
         if got_cap != want and not want.startswith(got_cap):
             bad += 1
         links.append(link_for(target, tid, st["topic"]))
-    ok = not failures and bad == 0 and len(groups) == len(units)
+    ok = not failures and bad == 0 and len(groups) == len(all_units)
+    if ok:
+        await resume_done(rkey)
 
     async with HISTORY_LOCK:
         with open(HISTORY, "a", encoding="utf-8") as f:
