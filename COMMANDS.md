@@ -63,6 +63,41 @@ syncmirror login --status
 /cancel     stop the running job (keeps what is delivered) / drop a step
 ```
 
+## Assistant (DM drafts + curated feed)
+
+```bash
+/ai                  assistant card: drafts on/off, feed on/off, topics, digest
+/ai on | /ai off     draft replies to people who DM you (nothing is sent until you tap Send)
+/ai auto             send drafts without asking (opt-in; keep cooldowns)
+/feed on | /feed off start/stop watching your sources
+/feed target @group  destination forum group; creates one topic per category
+/feed topic ml 123   manual topic id for a category
+/feed every 300      poll interval in seconds
+/feed now            read the sources once, right now
+/sources add @chan   watch a channel or group (also a t.me link, -100… id, or `dm`)
+/sources remove @chan | /sources list
+/prefs               show the keyword profile per category
+/prefs add ml rag, embeddings      (remove works the same way)
+/digest              what happened in the last 24 h
+```
+
+Drafts arrive in the bot chat with **Send · Edit · Rewrite · Dismiss**. Nothing
+leaves your account until **Send**; **Edit** takes the next message you type as
+the reply text. Cooldown (10 min per person) and a daily cap (25) stop loops.
+
+The feed classifies each new post (job / internship / ML / AI / DL / other),
+summarises it and posts it into its topic with a link to the original. The same
+post seen in several channels is posted once. Keyword rules work offline; an
+LLM improves the summary and the borderline calls:
+
+```
+LLM_API_KEY=sk-...
+LLM_BASE_URL=https://api.openai.com/v1     # any OpenAI-compatible endpoint
+LLM_MODEL=gpt-4o-mini
+```
+
+State lives in `assistant.db` and `assistant_settings.json` (both gitignored).
+
 ## Chat UI
 
 Every screen is an editable card with inline buttons, so nothing is lost when

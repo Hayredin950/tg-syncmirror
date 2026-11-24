@@ -212,3 +212,17 @@ tail -f bot_ui.log
 * `[watchdog] ping failed` — connection is down; after 3 failures the process
   restarts itself, and the supervisor relaunches it if it exits
 * still nothing? `./stop.sh && ./start.sh`
+
+## Assistant
+
+Two extra features ride on the same daemon (one Telegram connection):
+
+* **DM drafts** — a private message to you produces a draft reply in the bot
+  chat with Send / Edit / Rewrite / Dismiss. `dm_mode=auto` sends without asking.
+  Off by default; `/ai on`.
+* **Curated feed** — watches the sources you add, keeps the posts that match
+  your preference profile, summarises them and posts them into the matching
+  topic of your forum group. Deduped across sources, with a link to the
+  original. `/feed on` after `/feed target @yourforum`.
+
+Commands and environment knobs are listed in `COMMANDS.md`.

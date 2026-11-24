@@ -33,6 +33,7 @@ from telethon import Button, TelegramClient, events, utils
 from telethon.tl.types import MessageMediaWebPage
 from telethon.sessions import StringSession
 
+import assistant
 import mirror
 import ui
 import verify as vfy
@@ -1850,6 +1851,10 @@ def main() -> None:
                                 "Ask the owner to add it to ALLOWED_USERS.")
             return
 
+        if assistant.claims_text(uid, text):
+            await assistant.take_text(event.client, WORKER, uid, text)
+            return
+
         cmd = text.split()[0].lower() if text.startswith("/") else ""
         if cmd in ("/start", "/mirror"):
             if BUSY:
@@ -1858,6 +1863,7 @@ def main() -> None:
             await ask_start(event)
             return
         if cmd == "/cancel":
+            assistant.EDITING.pop(uid, None)
             cancel_countdown(uid)
             if BUSY and RUNNING.get(uid) is not None:
                 RUNNING[uid]["stop"] = True
@@ -1870,6 +1876,9 @@ def main() -> None:
         if cmd == "/help":
             await event.respond(ui.help_card(), buttons=ui.kb_help())
             return
+        if cmd in ("/ai", "/assistant", "/feed", "/sources", "/prefs", "/digest"):
+            if await assistant.command(event, cmd, text.split()[1:]):
+                return
         if cmd == "/menu":
             if BUSY:
                 await show_status(event)
@@ -2040,6 +2049,9 @@ def main() -> None:
             await event.answer("Not authorized", alert=True)
             return
         data = event.data.decode()
+        if assistant.claims_cb(data):
+            await assistant.handle_cb(event, event.client, WORKER, uid)
+            return
         st = SESSIONS.get(uid)
 
         if data == "menu:home":
@@ -2271,6 +2283,10 @@ def main() -> None:
             print("Worker: none (public chats only until you link an account)",
                   flush=True)
             asyncio.create_task(watch_session())
+        try:
+            assistant.register(client, lambda: WORKER, sorted(CFG["allowed"]))
+        except Exception as e:
+            print(f"[ai] register failed: {type(e).__name__}: {e}", flush=True)
         print(f"Bot @{me.username} is listening.")
         print(f"Allowed users: {sorted(CFG['allowed']) or 'EMPTY (everyone; ids are shown to you)'}")
         print(f"Default target: {CFG['target'] or '(none)'} topic={CFG['topic']}", flush=True)

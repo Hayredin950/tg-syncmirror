@@ -1,33 +1,33 @@
-# secrets / credentials — never commit
+assistant.db
+assistant.db-shm
+assistant.db-wal
+assistant_settings.json
+bot_ui_history.jsonl
+bot_ui_resume.json
+bot_ui_seen.json
+bot_ui_settings.json
+cache/
+.DS_Store
+# editors / OS
 .env
+*.log
+.login_state.json
+manifest.json
+mirror_manifest.json
+mirror_state.json
+*.pyc
+__pycache__/
+# python
+qr.html
+qr.png
+qr_url.txt
+# runtime resume state
+# runtime state and logs
+# secrets / credentials — never commit
 *.session
 *.session-journal
-.login_state.json
-qr_url.txt
-qr.png
-qr.html
-
-# runtime state and logs
-*.log
-bot_ui_history.jsonl
-mirror_state.json
-mirror_manifest.json
 state.json
-manifest.json
-cache/
+*.swp
 tmp/
-
-# python
-__pycache__/
-*.pyc
 .venv/
 venv/
-
-# editors / OS
-.DS_Store
-*.swp
-bot_ui_seen.json
-
-# runtime resume state
-bot_ui_resume.json
-bot_ui_settings.json
