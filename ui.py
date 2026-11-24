@@ -25,6 +25,15 @@ def num(n) -> str:
         return "?"
 
 
+def posts(n) -> str:
+    """`1 post` / `12 posts`."""
+    try:
+        n = int(n)
+    except (TypeError, ValueError):
+        return "? posts"
+    return f"{n:,} post" if n == 1 else f"{n:,} posts"
+
+
 def bar(pct: float, width: int = 12) -> str:
     pct = max(0.0, min(100.0, float(pct or 0)))
     filled = int(round(width * pct / 100))
@@ -145,7 +154,7 @@ def status_card(info: dict) -> str:
         if info.get("head"):
             rows.append(field("🧩", "Now", f"`{info['head']}`"))
         rows += [
-            field("📦", "Delivered", f"{num(info.get('posted', 0))} posts"),
+            field("📦", "Delivered", posts(info.get('posted', 0))),
             field("📈", "Progress", f"{num(info.get('done', 0))} / "
                                      f"{num(info.get('total', 0))} ids · "
                                      f"{info.get('pct', 0):.0f}%"),
@@ -190,7 +199,7 @@ def review_card(info: dict) -> str:
     ]
     if info.get("units"):
         rows.append(field("🧩", "Payload",
-                          f"{num(info['units'])} posts · "
+                          f"{posts(info['units'])} · "
                           f"{size(info.get('total', 0)) if info.get('total') else 'size later'}"))
     else:
         rows.append(field("🧩", "Payload",
@@ -201,6 +210,8 @@ def review_card(info: dict) -> str:
         rows.append(field("⏩", "Resume", f"continues after id {num(info['resume_from'])}"))
     if info.get("person"):
         rows.append(field("👤", "Person", "they must have pressed /start once"))
+    if info.get("saved"):
+        rows.append(field("🔖", "Destination", "your Saved Messages — private"))
     if info.get("long_caps"):
         rows.append(field("📝", "Captions", f"{num(info['long_caps'])} continue as a reply"))
     note = info.get("note", "")
@@ -259,7 +270,7 @@ def done_card(ok: bool, info: dict) -> str:
         head = "⚠️ **Finished with issues**"
     rows = [
         field("⏱", "Time", dur(info.get("secs"))),
-        field("📦", "Posted", f"{num(info.get('posted', 0))} posts"),
+        field("📦", "Posted", posts(info.get('posted', 0))),
         field("🧩", "Units", num(info.get("units", 0))),
     ]
     if info.get("rate"):
@@ -269,7 +280,7 @@ def done_card(ok: bool, info: dict) -> str:
     if info.get("target"):
         rows.append(field("📤", "Target", f"`{info['target']}`"))
     if info.get("missing"):
-        rows.append(field("❌", "Missing", f"{num(info['missing'])} posts"))
+        rows.append(field("❌", "Missing", posts(info['missing'])))
         for line in info.get("missing_rows", [])[:5]:
             rows.append(f"   • {line}")
     if info.get("failures"):
@@ -305,7 +316,7 @@ def jobs_card(rows: list[dict]) -> str:
         out.append(
             f"{mark} **{i}.** `{r.get('source', '?')}` "
             f"`{r.get('ids', ['?', '?'])[0]}→{r.get('ids', ['?', '?'])[-1]}`\n"
-            f"   → `{r.get('target', '?')}` · {num(r.get('posts', 0))} posts · "
+            f"   → `{r.get('target', '?')}` · {posts(r.get('posts', 0))} · "
             f"{dur(r.get('secs'))} · {r.get('when', '')}")
     return card("🗂 **Recent jobs**", out,
                 "Tap a job below to verify what is in its destination.")

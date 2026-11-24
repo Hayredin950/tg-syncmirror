@@ -83,6 +83,20 @@ def dedupe_on() -> bool:
     return os.environ.get("DEDUPE_AFTER_JOB", "1") != "0"
 
 
+def target_label(st: dict) -> tuple[str, bool, bool]:
+    """(name, is_other_person, is_saved) for cards."""
+    ref = str(st.get("target_ref") or "").strip()
+    ent = st.get("target")
+    if ref.lower() in {"me", "saved", "myself"}:
+        return "Saved Messages", False, True
+    uname = getattr(ent, "username", None)
+    if getattr(ent, "bot", False):
+        return ("@" + uname) if uname else "this bot chat", False, False
+    if type(ent).__name__ == "User":
+        return (getattr(ent, "first_name", None) or ref or "their DM"), True, False
+    return (getattr(ent, "title", None) or ref or "?"), False, False
+
+
 def friendly_target(val: str) -> str:
     val = (val or "").strip()
     if val.lower() in SELF_VALUES:
@@ -373,7 +387,7 @@ def live_info(st: dict) -> dict:
         "busy": True,
         "paused": bool(st.get("paused")),
         "range": f"{st.get('start_chat', '?')}/{start.get('msg', '?')} → {st.get('end', '?')}",
-        "target": st.get("target_ref") or "?",
+        "target": target_label(st)[0] if st.get("target") else "?",
         "head": live.get("head", ""),
         "posted": live.get("posted", 0),
         "done": live.get("done", 0),
@@ -795,7 +809,7 @@ async def start_pending(client, uid: int, st: dict, edit_msg=None) -> None:
             "rate": st.get("rate"),
             "check": st.get("verify_summary"),
             "missing": st.get("missing_n", 0),
-            "target": st.get("target_ref"),
+            "target": target_label(st)[0],
             "failures": failures,
             "stopped": bool(st.get("stopped")),
         }
@@ -880,7 +894,6 @@ async def quick_start(event, links, target_text=None):
     st["range_info"] = f"`{name}/{first['msg']}..{last['msg']}`{info}"
 
     if target_text:
-        await event.respond(f"📥 Range {st['range_info']}")
         await handle_target_text(event, target_text)
         return
 
@@ -903,7 +916,6 @@ async def quick_start(event, links, target_text=None):
         st["dTopic"] = dest_topic
         set_notify(event, st, dest)
         forum = getattr(dest, "forum", False)
-        await say(event, f"📥 Range {st['range_info']}", st=st)
         if forum and dest_topic:
             st["topic"] = dest_topic
             st["step"] = "confirm"
@@ -929,8 +941,8 @@ async def quick_start(event, links, target_text=None):
         await show_confirm(event, prefix=f"📥 Range {st['range_info']}")
     else:
         st["step"] = "topic"
-        await say(event, f"📥 Range {st['range_info']}", st=st)
-        await ask_topic(event, getattr(target, "forum", False), suggest=dtopic)
+        await ask_topic(event, getattr(target, "forum", False), suggest=dtopic,
+                        prefix=f"📥 Range {st['range_info']}")
 
 
 async def handle_end_link(event, text):
@@ -1057,14 +1069,14 @@ async def handle_target_text(event, text):
     await ask_topic(event, getattr(target, "forum", False))
 
 
-async def ask_topic(event, forum: bool, suggest=None):
+async def ask_topic(event, forum: bool, suggest=None, prefix: str = ""):
     if not forum:
         st = SESSIONS[event.sender_id]
         st["topic"] = None
         st["step"] = "confirm"
         await show_confirm(event)
         return
-    await say(event, ui.topic_card(suggest),
+    await say(event, (prefix + "\n\n" if prefix else "") + ui.topic_card(suggest),
               buttons=ui.kb_topic(suggest))
 
 
@@ -1127,10 +1139,7 @@ async def show_confirm(event, prefix: str = ""):
                                            "see that chat."), st=st)
             return
 
-    tgt = (getattr(st["target"], "title", None)
-           or getattr(st["target"], "first_name", None)
-           or st.get("target_ref"))
-    person = type(st["target"]).__name__ == "User"
+    tgt, person, saved = target_label(st)
     big = (span > BIG_UNITS or st.get("units", 0) > BIG_UNITS
            or st.get("total", 0) > BIG_BYTES)
     resume_from = resume_point(st)
@@ -1156,6 +1165,7 @@ async def show_confirm(event, prefix: str = ""):
             "protected": st.get("protected"),
             "resume_from": resume_from,
             "person": person,
+            "saved": saved,
             "long_caps": long_caps,
             "note": note,
         }),
