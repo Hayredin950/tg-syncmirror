@@ -125,6 +125,34 @@ cancel - Cancel the current step
   `@SyncMirrorBot` to that channel/group (member is enough) and it becomes an
   instant server-side copy.
 
+### Large ranges (1000+ messages)
+
+These are on by default, no flags needed:
+
+- the range is read in **120-id windows**, so the first post goes out in
+  seconds instead of after a multi-minute fetch;
+- chunk reads run **in parallel** with per-call retries;
+- album expansion is a **single batched fetch**, not one request per album;
+- protected sources use a **batched relay**: the bot forwards up to ~100
+  messages per call to the DM, then your account forwards them to the
+  destination in one call (`drop_author`, so no “Forwarded from” header);
+- **resume:** progress is saved after every delivered unit. If the link drops
+  and the job stops, send the same range again and press **Start** — it
+  continues from the last delivered id, with no duplicates.
+
+Tuning (optional, in `.env`):
+
+```
+FETCH_WINDOW=120        # ids read per window
+RELAY_BATCH=20          # units per batched relay (capped at 100 messages)
+CALL_TIMEOUT_SECS=45    # one Telegram call may not hang longer than this
+AUTO_START_SECS=6       # auto-start delay for small ranges
+AUTO_START_MAX_UNITS=40 # bigger ranges wait for an explicit Start
+AUTO_START_MAX_BYTES=2147483648
+```
+
+The runtime resume marker is `bot_ui_resume.json` (not committed).
+
 ## Service details (this PC)
 
 ```bash
