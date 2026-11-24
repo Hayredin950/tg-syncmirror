@@ -1839,6 +1839,8 @@ def main() -> None:
         global BUSY
         uid = event.sender_id or 0
         mid = getattr(event.message, "id", 0)
+        if not event.is_private:
+            return          # never answer inside groups/channels we post to
         media = event.message.media
         if media and not isinstance(media, MessageMediaWebPage):
             return  # mirrored content arriving in this chat, not a command

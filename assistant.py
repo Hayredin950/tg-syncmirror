@@ -40,12 +40,14 @@ from telethon.tl import functions, types
 
 import ui
 import verify as vfy
+from mirror import human, kind_of, media_size
 
 HERE = Path(__file__).resolve().parent
 SETTINGS_FILE = HERE / "assistant_settings.json"
 DB_FILE = HERE / "assistant.db"
 
 CATS = ["jobs", "internship", "ml", "ai", "dl", "other"]
+TOPICS = CATS + ["class"]
 CAT_LABEL = {
     "jobs": "💼 jobs",
     "internship": "🎓 internships",
@@ -53,6 +55,7 @@ CAT_LABEL = {
     "ai": "🤖 AI",
     "dl": "🧠 deep learning",
     "other": "📎 other",
+    "class": "📚 class",
 }
 
 DEFAULT_PREFS = {
@@ -142,7 +145,9 @@ def db() -> sqlite3.Connection:
         create table if not exists seen(hash text primary key, ts real);
         create table if not exists sources(
             ref text primary key, last_id integer default 0,
-            title text, added real);
+            title text, added real,
+            mode text default 'curated',      -- curated | all
+            topic integer);
         create table if not exists drafts(
             id integer primary key autoincrement, peer text, user_name text,
             incoming text, reply text, why text, msg_id integer,
@@ -150,6 +155,10 @@ def db() -> sqlite3.Connection:
         create table if not exists topics(cat text primary key, topic_id integer);
         create table if not exists meta(k text primary key, v text);
         """)
+        cols = {r[1] for r in _STORE.execute("pragma table_info(sources)")}
+        for col, decl in (("mode", "text default 'curated'"), ("topic", "integer")):
+            if col not in cols:
+                _STORE.execute(f"alter table sources add column {col} {decl}")
         _STORE.commit()
     return _STORE
 
@@ -229,6 +238,16 @@ def hash_text(text: str) -> str:
     return hashlib.sha1(norm(text).encode()).hexdigest()
 
 
+def _hits(low: str, kw: str) -> int:
+    """Whole-word matches for single words, substring for phrases."""
+    kw = kw.strip().lower()
+    if not kw:
+        return 0
+    if " " in kw:
+        return low.count(kw)
+    return len(re.findall(r"\b" + re.escape(kw) + r"\b", low))
+
+
 def keyword_cat(text: str) -> tuple[str, int, list[str]]:
     """Cheap classifier used without an LLM (and as the LLM's hint)."""
     low = " " + norm(text) + " "
@@ -237,15 +256,12 @@ def keyword_cat(text: str) -> tuple[str, int, list[str]]:
     for cat in CATS:
         score = 0
         for kw in prefs.get(cat) or []:
-            kw = kw.strip().lower()
-            if not kw:
-                continue
-            hits = low.count(" " + kw) if " " in kw else low.count(kw)
+            hits = _hits(low, kw)
             if hits:
                 score += hits * (2 if cat in ("ml", "ai", "dl") else 1)
                 words.append(kw)
         scores[cat] = score
-    noise = sum(low.count(kw) for kw in prefs.get("noise") or [] if kw)
+    noise = sum(_hits(low, kw) for kw in prefs.get("noise") or [] if kw)
     domains = ("ml", "ai", "dl")
     best = max(scores, key=scores.get)
     cat = best if scores[best] else "other"
@@ -259,7 +275,7 @@ def keyword_cat(text: str) -> tuple[str, int, list[str]]:
     if cat in ("jobs", "internship"):
         # keep the field (ML / AI / DL) as tags so the card still says what it is
         extra = [w for d in domains for w in (prefs.get(d) or [])
-                 if (w.strip().lower() in low)]
+                 if _hits(low, w)]
         words = list(dict.fromkeys(extra + words))[:6]
     if scores[best] == 0 and cat == "other":
         return "other", 0, []
@@ -297,13 +313,33 @@ def fingerprint_keys(msg) -> list[str]:
 
 # ------------------------------------------------------------------ summary --
 
+BOILER = re.compile(r"^(for you\b|see new posts\b|following\b|you might like\b|"
+                    r"@?\w+\s*[·|]\s*$)", re.I)
+
+
+def clean_lines(text: str) -> list[str]:
+    """Drop hashtags, channel mentions and app boilerplate from a caption."""
+    out = []
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        bare = re.sub(r"[#@][\w\u1200-\u137f]+|[^\w\s]", "", line).strip()
+        if not bare:                       # only hashtags / emojis / links
+            continue
+        if BOILER.match(line):
+            continue
+        out.append(line)
+    return out
+
+
 def fallback_summary(text: str) -> dict:
     plain = re.sub(r"https?://\S+", "", text or "").strip()
-    plain = re.sub(r"[ \t]+", " ", plain)
-    first = re.split(r"(?<=[.!?\n])\s+", plain)[0] if plain else ""
+    lines = clean_lines(plain)
+    body = " ".join(lines) if lines else plain
+    first = re.split(r"(?<=[.!?])\s+", body)[0] if body else ""
     title = (first[:80] or "New post").strip()
-    lines = [ln.strip() for ln in plain.splitlines() if ln.strip()][:3]
-    return {"title": title, "summary": " ".join(lines)[:420],
+    return {"title": title, "summary": " ".join(lines[:3])[:420] or body[:420],
             "tags": [], "category": None, "score": 0}
 
 
@@ -394,14 +430,34 @@ def post_link(msg, ref: str) -> str:
 
 # ------------------------------------------------------------------- topics --
 
-async def ensure_topics(bot) -> dict:
+_TARGET: list = [None]
+
+
+async def target(client):
+    """The destination entity, resolved from an invite link or a username/id."""
+    if _TARGET[0] is not None:
+        return _TARGET[0]
+    ref = str(SET.get("target_chat") or "").strip()
+    if not ref:
+        return None
+    if "t.me/+" in ref or ref.startswith("+"):
+        h = ref.split("+")[-1].rstrip("/")
+        r = await client(functions.messages.CheckChatInviteRequest(h))
+        ent = getattr(r, "chat", None)
+    elif ref.lstrip("-").isdigit():
+        ent = await client.get_entity(int(ref))
+    else:
+        ent = await client.get_entity(ref)
+    _TARGET[0] = ent
+    return ent
+
+
+async def ensure_topics(client) -> dict:
     """Create one forum topic per category in the target group."""
-    target = (SET.get("target_chat") or "").strip()
-    if not target:
+    if not (SET.get("target_chat") or "").strip():
         return {}
     try:
-        ent = await bot.get_entity(int(target) if target.lstrip("-").isdigit()
-                                   else target)
+        ent = await target(client)
     except Exception as e:
         log(f"target unavailable: {type(e).__name__}: {e}")
         return {}
@@ -409,12 +465,16 @@ async def ensure_topics(bot) -> dict:
     topics = dict(SET.get("topics") or {})
     if not forum:
         return topics
-    for cat in CATS:
+    for cat in TOPICS:
         if topics.get(cat):
             continue
         try:
-            res = await bot(functions.channels.CreateForumTopicRequest(
-                channel=ent, title=CAT_LABEL[cat][:64]))
+            create = (getattr(functions.messages, "CreateForumTopicRequest", None)
+                      or getattr(functions.channels, "CreateForumTopicRequest"))
+            try:
+                res = await client(create(peer=ent, title=CAT_LABEL[cat][:64]))
+            except TypeError:               # older layers call it `channel`
+                res = await client(create(channel=ent, title=CAT_LABEL[cat][:64]))
             tid = None
             for u in getattr(res, "updates", []) or []:
                 if isinstance(u, types.UpdateNewChannelMessage):
@@ -447,38 +507,102 @@ async def resolve_source(client, ref: str):
                                    else ref)
 
 
+async def repost_all(bot, worker, ent, msg, ref: str, title: str,
+                     topic: int | None) -> str:
+    """Post a message from a class group exactly as it is.
+
+    1. forward it (keeps media, caption, layout — server-side, no download)
+    2. if the source forbids forwarding, let the bot re-use the media
+    3. last resort: a card with what it is plus a link to the original
+    """
+    dest = await target(worker)
+    if dest is None:
+        raise RuntimeError("no destination set")
+    try:
+        # this layer wants the topic as `top_msg_id`, not `reply_to`
+        try:
+            await worker.forward_messages(dest, msg.id, from_peer=ent,
+                                          top_msg_id=topic)
+        except TypeError:
+            await worker.forward_messages(dest, msg.id, from_peer=ent,
+                                          reply_to=topic)
+        return "forward"
+    except Exception as e:
+        first = e
+    link = post_link(msg, ref if ref.startswith("@") else title)
+    bits = [kind_of(msg)]
+    size = media_size(msg)
+    if size:
+        bits.append(human(size))
+    head = (msg.raw_text or "").strip().splitlines()
+    text = ui.card(f"📚 **{ui.clip(title, 40)}**",
+                   [f"**{ui.clip(head[0], 90)}**" if head else "*(media post)*",
+                    " · ".join(bits) + (f" · [open]({link})" if link else "")],
+                   "forwarding is blocked here — this is a pointer to the original")
+    await worker.send_message(dest, text, reply_to=topic, link_preview=True)
+    return f"card ({type(first).__name__})"
+
+
 async def collect_once(bot, worker, limit_per_source: int = 40) -> dict:
     """Read new posts from every source, classify, dedupe, and post."""
-    stats = {"sources": 0, "read": 0, "posted": 0, "skipped": 0, "dup": 0,
-             "errors": []}
+    stats = {"sources": 0, "read": 0, "posted": 0, "forwarded": 0,
+             "skipped": 0, "dup": 0, "errors": []}
+    log(f"collect started ({len(SET.get('sources') or [])} sources)")
     if not SET.get("collect_enabled"):
         return stats
-    topics = await ensure_topics(bot)
+    topics = await ensure_topics(worker)      # bots cannot resolve invite links
     budget = int(SET.get("max_posts_per_run") or 8)
-    rows = db().execute("select ref, last_id from sources").fetchall()
-    for ref, last_id in rows:
+    try:
+        dest = await target(worker)
+    except Exception as e:
+        stats["errors"].append(f"target: {type(e).__name__}: {e}")
+        return stats
+    if dest is None:
+        return stats
+    rows = db().execute("select ref, last_id, mode, topic from sources").fetchall()
+    for ref, last_id, mode, fixed_topic in rows:
         stats["sources"] += 1
         if budget <= 0:
             break
         if ref == "dm":
             continue
         try:
-            ent = await resolve_source(worker, ref)
+            ent = await asyncio.wait_for(resolve_source(worker, ref), 40)
         except Exception as e:
             stats["errors"].append(f"{ref}: {type(e).__name__}")
+            log(f"resolve {ref} failed: {type(e).__name__}: {e}")
             continue
         title = getattr(ent, "username", None) or str(getattr(ent, "id", ref))
         try:
-            msgs = await worker.get_messages(ent, limit=limit_per_source,
-                                             min_id=int(last_id or 0))
+            msgs = await asyncio.wait_for(
+                worker.get_messages(ent, limit=limit_per_source,
+                                    min_id=int(last_id or 0)), 60)
         except Exception as e:
             stats["errors"].append(f"{ref}: {type(e).__name__}")
+            log(f"read {ref} failed: {type(e).__name__}: {e}")
             continue
         msgs = [m for m in msgs if vfy.deliverable(m) and (m.raw_text or "").strip()]
         msgs.sort(key=lambda m: m.id)
         for msg in msgs:
             stats["read"] += 1
             keys = fingerprint_keys(msg)
+            if (mode or "curated") == "all":
+                if seen(keys):
+                    stats["dup"] += 1
+                    mark_seen(keys)
+                    continue
+                reply_to = fixed_topic or (topics or {}).get("class")
+                try:
+                    how = await repost_all(bot, worker, ent, msg, ref, title,
+                                           reply_to)
+                    mark_seen(keys)
+                    stats["forwarded"] += 1
+                    if how == "forward" or how == "bot-forward":
+                        stats["posted"] += 1
+                    await asyncio.sleep(1.5)
+                except Exception as e:
+                    stats["errors"].append(f"{ref}/{msg.id}: {type(e).__name__}: {e}")
+                continue
             if seen(keys):
                 stats["dup"] += 1
                 mark_seen(keys)
@@ -497,9 +621,8 @@ async def collect_once(bot, worker, limit_per_source: int = 40) -> dict:
             buttons = [[Button.url("🔗 Open original", link)]] if link else None
             reply_to = (topics or {}).get(cat)
             try:
-                await bot.send_message(SET["target_chat"], text,
-                                       buttons=buttons, reply_to=reply_to,
-                                       link_preview=True)
+                await worker.send_message(dest, text, buttons=buttons,
+                                          reply_to=reply_to, link_preview=True)
                 stats["posted"] += 1
                 budget -= 1
                 await asyncio.sleep(2.0)
@@ -510,6 +633,9 @@ async def collect_once(bot, worker, limit_per_source: int = 40) -> dict:
         if msgs:
             db().execute("update sources set last_id=? where ref=?", (msgs[-1].id, ref))
             db().commit()
+    log(f"collect done: read={stats['read']} posted={stats['posted']} "
+        f"forwarded={stats['forwarded']} dup={stats['dup']} "
+        f"skipped={stats['skipped']} errors={stats['errors'][:3]}")
     return stats
 
 
@@ -668,6 +794,7 @@ def status_card() -> str:
                                   f"{SET.get('daily_cap')} per day"),
         ui.field("📡", "Feed", "ON" if SET.get("collect_enabled") else "OFF"),
         ui.field("🎯", "Destination", SET.get("target_chat") or "not set"),
+        ui.field("🧩", "Topics ready", str(len(SET.get("topics") or {}))),
         ui.field("🧵", "Topics", ", ".join(f"{k}={v}" for k, v in
                                           (SET.get("topics") or {}).items()) or "auto"),
         ui.field("📚", "Sources", str(len(SET.get("sources") or []))),
@@ -703,18 +830,22 @@ def prefs_card() -> str:
 
 
 def sources_card() -> str:
-    rows = db().execute("select ref, last_id, title from sources order by added").fetchall()
+    rows = db().execute("select ref, last_id, title, mode, topic from sources "
+                        "order by added").fetchall()
     if not rows:
         return ui.card("📚 **Sources**", ["Nothing yet."],
-                       "Add with `/sources add @channel` (or a t.me link, "
-                       "`-100…` id, or `dm` for private chats).")
+                       "`/sources add @channel` · `/sources add -100… all` for a "
+                       "class group that should post everything.")
     out = []
-    for ref, last_id, title in rows:
-        out.append(f"• `{ref}`" + (f" · {title}" if title and title != ref else "")
+    for ref, last_id, title, mode, topic in rows:
+        mode = mode or "curated"
+        where = f"topic {topic}" if topic else ("class topic" if mode == "all"
+                                                else "auto topic")
+        out.append(f"• `{ref}` · {mode} · {where}"
                    + (f" · up to `{last_id}`" if last_id else " · new"))
     return ui.card("📚 **Sources**", out,
-                   "`/sources add @name` · `/sources remove @name` · "
-                   "`/sources list`")
+                   "`add <ref> [all|curated] [topic]` · `remove <ref>` · "
+                   "`mode <ref> all|curated`")
 
 
 def digest_text() -> str:
@@ -764,8 +895,9 @@ async def command(event, cmd: str, args: list[str]) -> bool:
         elif sub == "target" and len(args) > 1:
             SET["target_chat"] = args[1]
             SET["topics"] = {}
+            _TARGET[0] = None
             save()
-            topics = await ensure_topics(bot)
+            topics = await ensure_topics(WORKER[0] or bot)
             if topics:
                 await event.respond(f"🎯 Destination set to `{args[1]}` with "
                                     f"{len(topics)} topic(s).")
@@ -794,12 +926,30 @@ async def command(event, cmd: str, args: list[str]) -> bool:
             await event.respond(sources_card())
             return True
         action, ref = args[0], (args[1] if len(args) > 1 else "")
+        rest = [a.lower() for a in args[2:]]
+        mode = next((m for m in rest if m in ("all", "curated")), None)
+        topic = next((int(x) for x in rest if x.isdigit()), None)
         if action == "add" and ref:
             db().execute("insert or ignore into sources(ref, added) values (?,?)",
                          (ref, time.time()))
+            if mode:
+                db().execute("update sources set mode=? where ref=?", (mode, ref))
+            if topic:
+                db().execute("update sources set topic=? where ref=?", (topic, ref))
             db().commit()
             SET["sources"] = [r[0] for r in db().execute("select ref from sources")]
             save()
+            if mode == "all":
+                topics = await ensure_topics(WORKER[0] or bot)
+                if topics and not topic:
+                    db().execute("update sources set topic=? where ref=?",
+                                 (topics.get("class"), ref))
+                    db().commit()
+            await event.respond(sources_card())
+            return True
+        if action == "mode" and ref and mode:
+            db().execute("update sources set mode=? where ref=?", (mode, ref))
+            db().commit()
             await event.respond(sources_card())
             return True
         if action == "remove" and ref:
@@ -835,9 +985,10 @@ async def command(event, cmd: str, args: list[str]) -> bool:
 
 
 async def run_now(bot, worker, owner_id: int) -> None:
+    note = None
     try:
         note = await bot.send_message(owner_id, "📡 **Reading your sources…**")
-        stats = await collect_once(bot, worker)
+        stats = await asyncio.wait_for(collect_once(bot, worker), 180)
         rows = [
             ui.field("📚", "Sources", str(stats["sources"])),
             ui.field("📥", "Read", str(stats["read"])),
@@ -851,6 +1002,13 @@ async def run_now(bot, worker, owner_id: int) -> None:
                                 "Matches land in their topic."))
     except Exception as e:
         log(f"run_now failed: {type(e).__name__}: {e}")
+        try:
+            await note.edit(ui.error_card("Feed run failed",
+                                          f"{type(e).__name__}: {e}",
+                                          "Check that the account can read the "
+                                          "source and the group."))
+        except Exception:
+            pass
 
 
 # --------------------------------------------------------------- callbacks ---
@@ -884,7 +1042,7 @@ async def handle_cb(event, bot, worker, owner_id: int) -> None:
         return
     if act == "topics":
         await event.answer("Creating topics…")
-        topics = await ensure_topics(bot)
+        topics = await ensure_topics(worker or bot)
         await event.edit(status_card(), buttons=kb_status())
         if not topics:
             await event.respond("⚠️ Set the destination first: "
