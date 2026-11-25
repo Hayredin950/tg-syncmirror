@@ -306,8 +306,27 @@ def short_duration(seconds: float) -> str:
 
 # --------------------------------------------------------------------- llm ---
 
+def _llm_keys() -> list[str]:
+    """Every Gemini key we can rotate through: primary, extras, numbered."""
+    raw = []
+    primary = os.environ.get("LLM_API_KEY", "").strip()
+    if primary:
+        raw.append(primary)
+    for part in re.split(r"[,;\s]+", os.environ.get("LLM_API_KEYS", "")):
+        if part.strip():
+            raw.append(part.strip())
+    for name, value in os.environ.items():
+        if re.fullmatch(r"LLM_API_KEY_\d+", name) and value.strip():
+            raw.append(value.strip())
+    out = []
+    for key in raw:
+        if key not in out:
+            out.append(key)
+    return out
+
+
 def llm_ready() -> bool:
-    return bool(os.environ.get("LLM_API_KEY", "").strip())
+    return bool(_llm_keys())
 
 
 def _model_chain() -> list[str]:
@@ -328,9 +347,10 @@ def _model_chain() -> list[str]:
     return out
 
 
-def _llm_call(payload: dict, timeout: float = 45) -> dict:
+def _llm_call(payload: dict, timeout: float = 45,
+              key: str | None = None) -> dict:
     base = os.environ.get("LLM_BASE_URL", "https://api.openai.com/v1").rstrip("/")
-    key = os.environ.get("LLM_API_KEY", "").strip()
+    key = (key or (os.environ.get("LLM_API_KEY") or "")).strip()
     req = urllib.request.Request(
         base + "/chat/completions",
         data=json.dumps(payload).encode(),
@@ -361,17 +381,22 @@ async def llm_json(system: str, user: str, fallback: dict, *,
                      {"role": "user", "content": user}],
     }
     models = _model_chain()
-    attempts = min(len(models), 5 if fast else len(models))
+    keys = _llm_keys() or [""]
+    # try the primary model on every key before moving to the next model
+    pairs = [(m, k) for m in models for k in keys]
+    # With many keys, try every key on the first models before moving on.
+    attempts = min(len(pairs), max(8, (2 if fast else 3) * len(keys)))
     last = None
     for attempt in range(attempts):
         if deadline and time.time() >= deadline:
             break
-        payload["model"] = models[attempt]
+        model, key = pairs[attempt]
+        payload["model"] = model
         wait = 8 if fast else 40
         if deadline:
             wait = max(2, min(wait, deadline - time.time()))
         try:
-            out = await asyncio.to_thread(_llm_call, payload, wait)
+            out = await asyncio.to_thread(_llm_call, payload, wait, key)
             message = (out.get("choices") or [{}])[0].get("message") or {}
             text = (message.get("content") or "").strip()
             if "{" not in text or "}" not in text:
@@ -384,9 +409,10 @@ async def llm_json(system: str, user: str, fallback: dict, *,
         except Exception as e:
             last = e
             log(f"llm try {attempt + 1}/{attempts} "
-                f"({models[attempt]}): {type(e).__name__}: {e}")
+                f"({model} key {keys.index(key) + 1}/{len(keys)}): "
+                f"{type(e).__name__}: {e}")
             if attempt < attempts - 1:
-                await asyncio.sleep(0.25 if fast else 1.0)
+                await asyncio.sleep(0.2 if fast else 0.8)
     log(f"llm failed: {type(last).__name__}: {last}")
     out = dict(fallback)
     out["_failed"] = True
@@ -2335,7 +2361,7 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
                      avoid: str = "") -> dict:
     """Write in the owner's voice, using his examples, week memory and history."""
     base = {"reply": "one sec, let me check and get back to you",
-            "react": "", "why": "template (no LLM key)"}
+            "react": "", "why": "every model and key failed — retrying"}
 
     sched = _schedule_answer(text)
     fallback = {"reply": sched or base["reply"], "react": "",
@@ -5059,20 +5085,23 @@ async def llm_text(messages: list, fallback: str) -> str:
     if not llm_ready():
         return fallback
     models = _model_chain()
+    keys = _llm_keys() or [""]
+    pairs = [(m, k) for m in models for k in keys]
     last = None
-    for attempt, model in enumerate(models):
+    for attempt, (model, key) in enumerate(pairs):
         payload = {"model": model, "temperature": 0.4,
                    "messages": messages}
         try:
-            out = await asyncio.to_thread(_llm_call, payload)
+            out = await asyncio.to_thread(_llm_call, payload, 45, key)
             message = (out.get("choices") or [{}])[0].get("message") or {}
             text = (message.get("content") or "").strip()
             if text:
                 return text
         except Exception as e:
             last = e
-            log(f"chat llm try {attempt + 1}/{len(models)} "
-                f"({model}): {type(e).__name__}: {e}")
+            log(f"chat llm try {attempt + 1}/{len(pairs)} "
+                f"({model} key {keys.index(key) + 1}/{len(keys)}): "
+                f"{type(e).__name__}: {e}")
             await asyncio.sleep(0.5)
     log(f"chat llm failed: {type(last).__name__}: {last}")
     return fallback
