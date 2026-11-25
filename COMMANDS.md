@@ -80,6 +80,8 @@ syncmirror login --status
 /prefs               show the keyword profile per category
 /prefs add ml rag, embeddings      (remove works the same way)
 /digest              what happened in the last 24 h
+/discover            scan free public sources now and post the best finds as the bot
+/checkin             send today's agenda + one-tap actions to your DM
 
 /drafts              every waiting DM draft, tap one to review and send
 /today               journal of what happened in your Telegram today
@@ -111,6 +113,43 @@ A post saying “No class tomorrow” is stored against the day it refers to (us
 the post's own timestamp), kept as a cancellation notice, and answered the next
 day. `/today`, `/yesterday`, `/history` show the journal; `what happened …`
 uses it too.
+
+### Discovery — the feed fills itself
+
+Twice a day (08:00 and 17:00 by default) the assistant scans free public
+sources and posts what is genuinely useful, always as **@SyncMirrorBot**:
+
+| topic | discovered from |
+|---|---|
+| 💼 jobs | Remotive, Arbeitnow (junior / entry / remote roles) |
+| 🎓 internships | the same boards, filtered for intern / trainee / graduate |
+| 🤖 AI · ML · DL | arXiv (cs.AI, cs.LG, cs.CL), GitHub ML projects, Hacker News |
+| 📖 learn | Dev.to, GitHub Python projects, Hacker News tutorials |
+| 📎 other | high-signal Hacker News technology stories |
+| 🏫 campus | Google News for Addis Ababa University |
+
+Every item is deduplicated by URL and headline, capped per category and per
+day (default 16), and never repeated for five days. If the network is down the
+run simply finds nothing — it does not fail or post filler. `/discover` runs a
+scan immediately; the 🔎 **Discover** button does the same.
+
+**Source of every post.** Nothing is posted anonymously:
+
+- Telegram mirrors show `📡 Source: <channel/group>`, a `🔗 Channel:` link and
+  a `🔗 Original post:` link.
+- Discovered items show `📡 Source: <site>` with a link to the site and
+  `🔗 Original:` with a direct link to the job, paper, repo or article.
+- `/sources` lists every Telegram source and every discovery site with links.
+
+### Media is never dropped
+
+If a post has a photo, video, voice note, GIF, sticker or document, the media
+goes with it. Normal sources are copied server-side through a private relay
+channel. Protected (`noforwards`) sources — such as the instructor channel —
+cannot be forwarded, so the bot downloads the attachment and re-uploads it
+itself (up to the 50 MB bot limit), keeping the caption and source links. Only
+if both paths are impossible does it post a text card that links the original,
+so nothing disappears silently.
 
 ### Topics
 
@@ -233,6 +272,9 @@ already posted stays (`⚠️ Done with issues`).
 ```
 start - Home menu and buttons
 menu - Home menu and buttons
+discover - Scan public sources now
+scan - Scan public sources now
+checkin - Send today's check-in
 mirror - Start a new mirror job
 ask - Ask the assistant a question
 schedule - Show today's class schedule
@@ -262,10 +304,14 @@ cancel - Stop the current job or step
 - **Public channels, groups, people, Saved Messages:** the bot copies
   server-side (Telegram re-uses the existing file) — a 1 GiB range takes
   seconds. Nothing is downloaded.
-- **Protected channels** (“Restrict saving content”, `noforwards`): your own
-  account is not allowed to re-use the media, so the bot relays it in **two
-  server-side hops** — source → your bot DM → destination. Still no download,
-  still seconds.
+- **Protected channels** (“Restrict saving content”, `noforwards`): forwarding
+  is forbidden, so the bot downloads the attachment and uploads it itself with
+  the original caption and source links (up to 50 MB). Photos, videos, voice
+  notes, GIFs and documents are all preserved.
+- **Media in the curated feed:** normal channels are relayed through the
+  private **SyncMirror relay** channel (created once, bot promoted) and copied
+  to the topic by the bot — so the destination sender is always
+  @SyncMirrorBot, with the media intact.
 - **Private `t.me/c/…` channel the bot is not in:** the bot cannot read the
   source at all, so that one falls back to download + re-upload. Add
   `@SyncMirrorBot` to that channel/group (member is enough) and it becomes an

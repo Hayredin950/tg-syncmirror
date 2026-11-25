@@ -26,13 +26,19 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import hashlib
+import html as html_lib
 import json
+import mimetypes
 import os
 import re
 import sqlite3
+import tempfile
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from telethon import Button, events
@@ -106,6 +112,12 @@ DEFAULT_SETTINGS = {
     "reply_style": "balanced",   # brief | balanced | detailed
     "emoji_style": "some",       # some | none
     "quiet_hours": [],           # e.g. [[23, 7]]
+    "discover_enabled": True,    # pull fresh material from public APIs
+    "discover_max_per_run": 8,
+    "discover_daily_cap": 16,
+    "discover_min_gap_hours": 3,
+    "discover_hours": [8, 17],
+    "checkin_enabled": True,     # daily DM with one-tap actions
 }
 
 SET: dict = {}
@@ -466,6 +478,18 @@ def post_link(msg, ref: str) -> str:
 _TARGET: list = [None]
 
 
+def target_label() -> str:
+    """Human name for the configured destination, for the home screen."""
+    t = (SET.get("target_chat") or "").strip()
+    if not t:
+        return ""
+    if t.startswith("https://t.me/+"):
+        return "your private forum"
+    if t.startswith("https://t.me/"):
+        return "@" + t.rsplit("/", 1)[-1]
+    return t
+
+
 async def target(client):
     """The destination entity, resolved from an invite link or a username/id."""
     if _TARGET[0] is not None:
@@ -566,45 +590,450 @@ async def resolve_source(client, ref: str):
                                    else ref)
 
 
-async def forward_as(worker, dest, msg, ent, topic: int | None) -> None:
-    """Forward one message into a forum topic (this layer wants top_msg_id)."""
+# ------------------------------------------------------------- bot sender ---
+
+BOT_USERNAME = "SyncMirrorBot"
+BOT_RELAY_ID = 9053325920
+
+
+def bot_token() -> str:
+    return (os.environ.get("BOT_TOKEN") or "").strip()
+
+
+def bot_api(method: str, payload: dict, tries: int = 3) -> dict:
+    """Call the Telegram Bot API as @SyncMirrorBot itself."""
+    token = bot_token()
+    if not token:
+        raise RuntimeError("BOT_TOKEN is not set")
+    url = f"https://api.telegram.org/bot{token}/{method}"
+    last = None
+    for n in range(tries):
+        try:
+            req = urllib.request.Request(
+                url, data=json.dumps(payload).encode(),
+                headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=35) as r:
+                out = json.load(r)
+            if not out.get("ok"):
+                raise RuntimeError(out.get("description") or f"{method} failed")
+            return out["result"]
+        except urllib.error.HTTPError as e:
+            try:
+                body = e.read().decode("utf-8", "ignore")
+                detail = json.loads(body).get("description") or body
+            except Exception:
+                detail = str(e)
+            last = RuntimeError(f"{method}: {detail}")
+            if n + 1 < tries:
+                time.sleep(2 * (n + 1))
+        except Exception as e:
+            last = e
+            if n + 1 < tries:
+                time.sleep(2 * (n + 1))
+    raise last
+
+
+async def bot_call(method: str, payload: dict) -> dict:
+    return await asyncio.to_thread(bot_api, method, payload)
+
+
+def bot_chat_id(ent) -> int:
+    """Bot API chat id for a resolved entity (channels need the -100 prefix)."""
+    i = int(getattr(ent, "id", None) or getattr(ent, "channel_id", 0))
+    if (getattr(ent, "megagroup", False) or getattr(ent, "broadcast", False)
+            or isinstance(ent, types.InputChannel)):
+        return int(f"-100{i}")
+    return i
+
+
+def bot_html(text: str) -> str:
+    """Convert the card Markdown subset into Bot API HTML."""
+    t = (text or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    t = re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)",
+               r'<a href="\2">\1</a>', t)
+    t = re.sub(r"\*\*([^*\n]+)\*\*", r"<b>\1</b>", t)
+    t = re.sub(r"`([^`\n]+)`", r"<code>\1</code>", t)
+    return t
+
+
+async def bot_send_card(text: str, topic: int | None, worker=None) -> int:
+    """Send a card into a topic as the bot; returns the message id."""
+    dest = await target(worker or WORKER[0])
+    if dest is None:
+        raise RuntimeError("no destination set")
+    payload = {"chat_id": bot_chat_id(dest), "text": bot_html(text),
+               "parse_mode": "HTML", "disable_web_page_preview": True}
+    if topic:
+        payload["message_thread_id"] = int(topic)
+    res = await bot_call("sendMessage", payload)
+    return int(res["message_id"])
+
+
+async def bot_edit_card(message_id: int, text: str, worker=None) -> None:
+    dest = await target(worker or WORKER[0])
+    if dest is None:
+        raise RuntimeError("no destination set")
+    await bot_call("editMessageText", {
+        "chat_id": bot_chat_id(dest), "message_id": int(message_id),
+        "text": bot_html(text), "parse_mode": "HTML",
+        "disable_web_page_preview": True})
+
+
+async def bot_pin_card(message_id: int, worker=None) -> None:
+    dest = await target(worker or WORKER[0])
+    if dest is None:
+        raise RuntimeError("no destination set")
+    await bot_call("pinChatMessage", {
+        "chat_id": bot_chat_id(dest), "message_id": int(message_id),
+        "disable_notification": True})
+
+
+RELAY_TITLE = "SyncMirror relay"
+
+
+async def ensure_relay(worker):
+    """Return the private relay channel, creating and wiring it once if needed.
+
+    Media cannot be copied out of a private DM through the Bot API because the
+    two APIs number messages differently. A channel keeps ids consistent, so
+    the account forwards a source post here and the bot copies it onward.
+    """
+    from telethon.tl.functions.channels import CreateChannelRequest, EditAdminRequest
+    from telethon.tl.types import ChatAdminRights
+
+    me = await worker.get_me()
+    stored = meta_get("relay_chat_id")
+    stored_hash = meta_get("relay_access_hash")
+    chan = None
+    if stored and str(stored) not in ("", "0", "None"):
+        if stored_hash and str(stored_hash) not in ("", "0", "None"):
+            # A channel id alone is not resolvable; the access hash is needed.
+            chan = types.InputChannel(int(stored), int(stored_hash))
+        else:
+            try:
+                chan = await worker.get_entity(int(stored))
+            except Exception:
+                chan = None
+
+    if chan is None:
+        created = await worker(CreateChannelRequest(
+            title=RELAY_TITLE,
+            about="Private relay for @SyncMirrorBot media. Do not post here.",
+            broadcast=True))
+        chan = created.chats[0]
+        meta_set("relay_chat_id", chan.id)
+        meta_set("relay_access_hash", getattr(chan, "access_hash", ""))
+        meta_set("relay_owner", getattr(me, "id", ""))
+
+    # Make sure the bot is an admin that can read, copy and delete here.
+    if not relay_bot_ready(chan):
+        bot_user = await worker.get_entity("@" + BOT_USERNAME)
+        await worker(EditAdminRequest(
+            chan, bot_user,
+            ChatAdminRights(post_messages=True, edit_messages=True,
+                            delete_messages=True, invite_users=True),
+            rank="mirror"))
+        log(f"relay bot promoted in {bot_chat_id(chan)}")
+    log(f"relay channel ready: {bot_chat_id(chan)}")
+    return chan
+
+
+def relay_bot_ready(chan) -> bool:
+    """True when the Bot API can already see (and act in) the relay channel."""
     try:
-        await worker.forward_messages(dest, msg.id, from_peer=ent,
-                                      top_msg_id=topic)
-    except TypeError:
-        await worker.forward_messages(dest, msg.id, from_peer=ent,
-                                      reply_to=topic)
+        res = bot_api("getChatMember", {
+            "chat_id": bot_chat_id(chan), "user_id": BOT_RELAY_ID}, tries=1)
+        return (res or {}).get("status") in ("administrator", "creator", "member")
+    except Exception:
+        return False
 
 
-async def repost_all(bot, worker, ent, msg, ref: str, title: str,
-                     topic: int | None) -> str:
-    """Post a message from a class group exactly as it is.
+def source_chat_link(ref: str) -> str:
+    """Link to the source chat itself (not one message)."""
+    ref = str(ref or "").strip()
+    if ref.startswith("@") and len(ref) > 2:
+        return f"https://t.me/{ref[1:]}"
+    if ref.lstrip("-").isdigit():
+        cid = ref.replace("-100", "", 1).lstrip("-")
+        return f"https://t.me/c/{cid}"
+    if ref and not ref.isdigit():
+        return f"https://t.me/{ref.lstrip('@')}"
+    return ""
 
-    1. forward it (keeps media, caption, layout — server-side, no download)
-    2. if the source forbids forwarding, a card with the original link
+
+def source_footer(title: str, link: str = "", ref: str = "") -> str:
+    """Visible provenance: which channel/group this came from + original post."""
+    out = f"🤖 via @{BOT_USERNAME}\n📡 Source: {title}"
+    chat = source_chat_link(ref)
+    if chat and chat != link:
+        out += f"\n🔗 Channel: {chat}"
+    if link:
+        out += f"\n🔗 Original post: {link}"
+    return out
+
+
+MEDIA_METHOD = {
+    "photo": ("sendPhoto", "photo"),
+    "video": ("sendVideo", "video"),
+    "audio": ("sendAudio", "audio"),
+    "voice": ("sendVoice", "voice"),
+    "animation": ("sendAnimation", "animation"),
+    "sticker": ("sendSticker", "sticker"),
+    "video_note": ("sendVideoNote", "video_note"),
+    "document": ("sendDocument", "document"),
+}
+
+
+def media_kind(msg) -> str | None:
+    """Classify attached media so it is never silently dropped."""
+    media = getattr(msg, "media", None)
+    if media is None:
+        return None
+    name = type(media).__name__
+    if name == "MessageMediaWebPage" or name == "MessageMediaEmpty":
+        return None
+    if name == "MessageMediaPhoto":
+        return "photo"
+    if name == "MessageMediaDocument":
+        try:
+            if msg.sticker:
+                return "sticker"
+            if msg.gif:
+                return "animation"
+            if msg.voice:
+                return "voice"
+            if msg.video_note:
+                return "video_note"
+            if msg.video:
+                return "video"
+            if msg.audio:
+                return "audio"
+        except Exception:
+            pass
+        return "document"
+    if name == "MessageMediaPoll":
+        return "poll"
+    return None
+
+
+def bot_upload(method: str, fields: dict, path: str, field: str,
+               tries: int = 2) -> dict:
+    """POST multipart/form-data to the Bot API (no requests dependency)."""
+    token = bot_token()
+    if not token:
+        raise RuntimeError("BOT_TOKEN is not set")
+    url = f"https://api.telegram.org/bot{token}/{method}"
+    boundary = "----SyncMirror" + uuid.uuid4().hex
+    filename = os.path.basename(path)
+    ctype = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+    head = bytearray()
+    for k, v in fields.items():
+        head += (f"--{boundary}\r\nContent-Disposition: form-data; "
+                 f'name="{k}"\r\n\r\n{v}\r\n').encode("utf-8")
+    head += (f"--{boundary}\r\nContent-Disposition: form-data; "
+             f'name="{field}"; filename="{filename}"\r\n'
+             f"Content-Type: {ctype}\r\n\r\n").encode("utf-8")
+    tail = f"\r\n--{boundary}--\r\n".encode("utf-8")
+    body = bytes(head)
+    with open(path, "rb") as f:
+        body += f.read()
+    body += tail
+    last = None
+    for n in range(tries):
+        try:
+            req = urllib.request.Request(
+                url, data=body,
+                headers={"Content-Type":
+                         f"multipart/form-data; boundary={boundary}"})
+            with urllib.request.urlopen(req, timeout=180) as r:
+                out = json.load(r)
+            if not out.get("ok"):
+                raise RuntimeError(out.get("description") or f"{method} failed")
+            return out["result"]
+        except urllib.error.HTTPError as e:
+            try:
+                detail = json.loads(e.read().decode("utf-8", "ignore")).get(
+                    "description") or str(e)
+            except Exception:
+                detail = str(e)
+            last = RuntimeError(f"{method}: {detail}")
+            if n + 1 < tries:
+                time.sleep(3 * (n + 1))
+        except Exception as e:
+            last = e
+            if n + 1 < tries:
+                time.sleep(3 * (n + 1))
+    raise last
+
+
+async def relay_upload_copy(worker, msg, relay_ent, chat_id: int,
+                           body: str, footer: str,
+                           topic: int | None) -> str:
+    """Download a blocked attachment, re-upload it to the relay channel, then
+    let the bot copy it onward. Works for files larger than the bot's 50 MB
+    upload limit, because the bot only copies from the relay."""
+    tmpdir = tempfile.mkdtemp(prefix="syncmirror_")
+    path = None
+    relay_msg_id = None
+    try:
+        path = await asyncio.wait_for(
+            msg.download_media(file=os.path.join(tmpdir, "media")), 600)
+        if not path or not os.path.exists(path):
+            raise RuntimeError("download returned no file")
+        sent = await asyncio.wait_for(
+            worker.send_file(relay_ent, path, caption="",
+                             force_document=False, silent=True), 900)
+        rid = sent.id if not isinstance(sent, list) else sent[0].id
+        relay_msg_id = rid
+        caption = ((body[:820] + "\n\n") if body else "") + footer
+        thread = {"message_thread_id": int(topic)} if topic else {}
+        try:
+            await bot_call("copyMessage", {
+                "chat_id": chat_id, "from_chat_id": bot_chat_id(relay_ent),
+                "message_id": rid, "caption": caption, **thread})
+        except Exception:
+            await bot_call("copyMessage", {
+                "chat_id": chat_id, "from_chat_id": bot_chat_id(relay_ent),
+                "message_id": rid, **thread})
+            await bot_call("sendMessage", {
+                "chat_id": chat_id, "text": footer,
+                "disable_web_page_preview": True, **thread})
+        return "bot-relay-upload"
+    finally:
+        if relay_msg_id is not None and relay_ent is not None:
+            try:
+                await worker.delete_messages(relay_ent, relay_msg_id)
+            except Exception:
+                pass
+        try:
+            if path and os.path.exists(path):
+                os.unlink(path)
+            os.rmdir(tmpdir)
+        except Exception:
+            pass
+
+
+async def upload_media_as_bot(worker, msg, kind: str, chat_id: int,
+                              body: str, footer: str,
+                              topic: int | None) -> str:
+    """Download the attachment and re-upload it as the bot.
+
+    Used when the source channel forbids forwarding/copying. The file is
+    removed immediately afterwards; real media is preserved, never replaced
+    by a text-only note.
+    """
+    method, field = MEDIA_METHOD[kind]
+    tmpdir = tempfile.mkdtemp(prefix="syncmirror_")
+    path = None
+    try:
+        path = await asyncio.wait_for(
+            msg.download_media(file=os.path.join(tmpdir, "media")), 180)
+        if not path or not os.path.exists(path):
+            raise RuntimeError("download returned no file")
+        if os.path.getsize(path) > 49 * 1024 * 1024:
+            raise RuntimeError("attachment exceeds the 50 MB bot upload limit")
+        caption = ((body[:780] + "\n\n") if body else "") + footer
+        fields = {"chat_id": str(chat_id), "caption": bot_html(caption),
+                  "parse_mode": "HTML"}
+        if topic:
+            fields["message_thread_id"] = str(int(topic))
+        if kind == "video":
+            fields["supports_streaming"] = "true"
+        if kind in ("sticker", "video_note"):
+            fields.pop("caption", None)
+            fields.pop("parse_mode", None)
+            await asyncio.to_thread(bot_upload, method, fields, path, field)
+            await bot_call("sendMessage", {
+                "chat_id": chat_id, "text": bot_html(footer),
+                "parse_mode": "HTML", "disable_web_page_preview": True,
+                **({"message_thread_id": int(topic)} if topic else {})})
+            return "bot-upload+note"
+        await asyncio.to_thread(bot_upload, method, fields, path, field)
+        return "bot-upload"
+    finally:
+        try:
+            if path and os.path.exists(path):
+                os.unlink(path)
+            os.rmdir(tmpdir)
+        except Exception:
+            pass
+
+
+async def post_by_bot(worker, ent, msg, ref: str, title: str,
+                      topic: int | None) -> str:
+    """Send the original into a topic as the bot itself.
+
+    Text is re-sent by the bot. Media is forwarded by the account into a
+    private relay channel, copied onward by the bot (so the sender is
+    @SyncMirrorBot), then removed from the relay. The caption keeps the
+    original text and names the source channel with a link to the original.
     """
     dest = await target(worker)
     if dest is None:
         raise RuntimeError("no destination set")
-    try:
-        await forward_as(worker, dest, msg, ent, topic)
-        return "forward"
-    except Exception as e:
-        first = e
-    link = post_link(msg, ref if ref.startswith("@") else title)
-    bits = [kind_of(msg)]
-    size = media_size(msg)
-    if size:
-        bits.append(human(size))
-    head = (msg.raw_text or "").strip().splitlines()
-    rows = [f"**{ui.clip(head[0], 90)}**" if head else "*(media post)*",
-            " · ".join(bits)]
-    if link:
-        rows.append(f"🔗 {link}")
-    text = ui.card(f"📚 **{ui.clip(title, 40)}**", rows,
-                   "forwarding is blocked here — open the original above")
-    await worker.send_message(dest, text, reply_to=topic, link_preview=False)
-    return f"card ({type(first).__name__})"
+    chat_id = bot_chat_id(dest)
+    link = post_link(msg, ref)
+    footer = source_footer(title, link, ref)
+    thread = {"message_thread_id": int(topic)} if topic else {}
+    kind = media_kind(msg)
+    body = (msg.raw_text or "").strip()
+    if kind and kind != "poll":
+        relay_ent = None
+        try:
+            relay_ent = await ensure_relay(worker)
+            relay = await worker.forward_messages(relay_ent, msg.id,
+                                                  from_peer=ent)
+            rid = relay.id if not isinstance(relay, list) else relay[0].id
+            relay_api_id = bot_chat_id(relay_ent)
+            caption = ((body[:820] + "\n\n") if body else "") + footer
+            try:
+                await bot_call("copyMessage", {
+                    "chat_id": chat_id, "from_chat_id": relay_api_id,
+                    "message_id": rid, "caption": caption, **thread})
+            except Exception:
+                try:
+                    await bot_call("copyMessage", {
+                        "chat_id": chat_id, "from_chat_id": relay_api_id,
+                        "message_id": rid, **thread})
+                except Exception:
+                    await bot_call("forwardMessage", {
+                        "chat_id": chat_id, "from_chat_id": relay_api_id,
+                        "message_id": rid, **thread})
+                await bot_call("sendMessage", {
+                    "chat_id": chat_id, "text": footer,
+                    "disable_web_page_preview": True, **thread})
+            return "bot-copy"
+        except Exception as e:
+            log(f"relay unavailable: {type(e).__name__}: {e}")
+        finally:
+            if relay_ent is not None:
+                try:
+                    await worker.delete_messages(relay_ent, rid)
+                except Exception:
+                    pass
+        # Second path: re-upload through the relay channel. Handles protected
+        # chats and files larger than the bot's own upload limit.
+        if relay_ent is not None:
+            try:
+                return await relay_upload_copy(worker, msg, relay_ent,
+                                               chat_id, body, footer, topic)
+            except Exception as e:
+                log(f"relay upload failed: {type(e).__name__}: {e}")
+        # Third path: let the bot upload the file itself (<= 50 MB).
+        try:
+            return await upload_media_as_bot(worker, msg, kind, chat_id,
+                                             body, footer, topic)
+        except Exception as e:
+            log(f"media upload failed: {type(e).__name__}: {e}")
+    elif kind == "poll":
+        # Bot API cannot recreate polls; keep the text and link the original.
+        body = (body + "\n\n(Poll — open the original post to vote.)").strip()
+    body = (msg.raw_text or "").strip()
+    text = ((body[:3500] + "\n\n") if body else "") + footer
+    await bot_call("sendMessage", {
+        "chat_id": chat_id, "text": text,
+        "disable_web_page_preview": True, **thread})
+    return "bot-text"
 
 
 def recent_title_dup(title: str, hours: int = 72) -> bool:
@@ -618,46 +1047,6 @@ def recent_title_dup(title: str, hours: int = 72) -> bool:
         if norm(old or "")[:60] == nt:
             return True
     return False
-
-
-async def post_curated(worker, ent, msg, ref: str, title: str, info: dict,
-                       link: str, topic: int | None) -> str:
-    """Curated feed post: forward the original first, card only as a fallback.
-
-    The forward keeps the real channel header and the original media, so the
-    owner can always see where a post came from. When a channel forbids
-    forwarding, the fallback card names the source and prints the post link.
-    """
-    dest = await target(worker)
-    if dest is None:
-        raise RuntimeError("no destination set")
-    try:
-        await forward_as(worker, dest, msg, ent, topic)
-        return "forward"
-    except Exception as e:
-        first = e
-    cat = info.get("category", "other")
-    facts = detect_facts(msg.raw_text or "")
-    rows = [f"**{ui.clip(info.get('title') or 'Post', 70)}**"]
-    summary = (info.get("summary") or "").strip()
-    if summary:
-        rows.append(summary[:600])
-    line = [CAT_LABEL.get(cat, cat)] + facts
-    tags = [t for t in info.get("tags") or [] if t]
-    if tags:
-        line.append(" ".join("#" + re.sub(r"\W+", "_", t.lower())
-                             for t in tags[:4]))
-    rows.append(" · ".join(line))
-    when = msg.date.astimezone().strftime("%d %b %H:%M") if msg.date else ""
-    rows.append(f"📥 `{title}`" + (f" · {when}" if when else ""))
-    if link:
-        rows.append(f"🔗 {link}")
-    text = ui.card("📬 **New match**", rows,
-                   "forwarding is blocked here — open the original above")
-    buttons = [[Button.url("🔗 Open original", link)]] if link else None
-    await worker.send_message(dest, text, buttons=buttons, reply_to=topic,
-                              link_preview=False)
-    return f"card ({type(first).__name__})"
 
 
 async def collect_once(bot, worker, limit_per_source: int = 40) -> dict:
@@ -691,7 +1080,9 @@ async def collect_once(bot, worker, limit_per_source: int = 40) -> dict:
             stats["errors"].append(f"{ref}: {type(e).__name__}")
             log(f"resolve {ref} failed: {type(e).__name__}: {e}")
             continue
-        title = getattr(ent, "username", None) or str(getattr(ent, "id", ref))
+        title = (getattr(ent, "title", None)
+                 or getattr(ent, "username", None)
+                 or str(getattr(ent, "id", ref)))
         try:
             msgs = await asyncio.wait_for(
                 worker.get_messages(ent, limit=limit_per_source,
@@ -712,8 +1103,8 @@ async def collect_once(bot, worker, limit_per_source: int = 40) -> dict:
                     continue
                 reply_to = fixed_topic or (topics or {}).get("class")
                 try:
-                    how = await repost_all(bot, worker, ent, msg, ref, title,
-                                           reply_to)
+                    how = await post_by_bot(worker, ent, msg, ref, title,
+                                             reply_to)
                     mark_seen(keys)
                     stats["forwarded"] += 1
                     if how == "forward" or how == "bot-forward":
@@ -759,8 +1150,8 @@ async def collect_once(bot, worker, limit_per_source: int = 40) -> dict:
             link = post_link(msg, ref)
             reply_to = fixed_topic or topic_for(cat)
             try:
-                how = await post_curated(worker, ent, msg, ref, title, info,
-                                         link, reply_to)
+                how = await post_by_bot(worker, ent, msg, ref, title,
+                                         reply_to)
                 db().execute(
                     "insert into matches(cat,title,summary,source,link,ts) "
                     "values (?,?,?,?,?,?)",
@@ -786,6 +1177,542 @@ async def collect_once(bot, worker, limit_per_source: int = 40) -> dict:
         f"forwarded={stats['forwarded']} dup={stats['dup']} "
         f"skipped={stats['skipped']} errors={stats['errors'][:3]}")
     return stats
+
+
+# ------------------------------------------------------- discovery engine ---
+# Free public APIs keep every topic stocked without manual prompting. Every
+# fetch is best-effort: a dead network means "nothing new today", never a
+# crash. Items are deduped by URL and headline, capped per category and per
+# day, and posted as @SyncMirrorBot.
+
+DISCOVERY_UA = "SyncMirrorBot/1.0 (+https://t.me/SyncMirrorBot)"
+AI_WORDS = ("ai", "llm", "machine learning", "deep learning", "neural",
+            "transformer", "gpt", "diffusion", "nlp", "computer vision",
+            "pytorch", "tensorflow", "data science", "agent")
+LEARN_WORDS = ("tutorial", "guide", "learn", "course", "beginner",
+               "introduction", "explained", "handbook", "roadmap",
+               "how to", "cheat sheet", "crash course")
+CS_WORDS = ("software", "developer", "engineer", "data", "python", "backend",
+            "frontend", "web", "devops", "cloud", "machine learning", "ml",
+            "artificial intelligence", "ai", "qa", "mobile", "android",
+            "full stack", "fullstack", "react", "node", "java", "golang",
+            "security", "database", "sql", "analyst", "programmer",
+            "computer science", "informatics", "test automation", "sre",
+            "platform", "api", "javascript", "typescript", "rust", "c++")
+NON_CS_WORDS = ("heating", "mechanical", "electrical", "civil engineer",
+                "construction", "nurse", "physician", "sales", "marketing",
+                "recruiter", "accountant", "bookkeep", "office assistant",
+                "content reviewer", "customer support", "warehouse", "driver",
+                "teacher", "tutor", "chef", "cleaner", "legal", "tax",
+                "kundenbetreuung", "kundenberatung", "vertrieb", "pflege",
+                "fahrer", "lager", "verkauf", "buchhaltung", "empfang",
+                "assistenz", "drohnen", "trainingsmanagement", "support",
+                "customer care", "call center", "rezeption", "sachbearbeit")
+STRONG_CS_TITLES = ("software", "developer", "entwickler", "programmer",
+                    "programmierer", "data engineer", "data scientist",
+                    "data analyst", "python", "backend", "frontend", "web",
+                    "devops", "cloud", "machine learning", "ml engineer",
+                    " ai ", "qa engineer", "test automation", "mobile",
+                    "android", "ios", "full stack", "fullstack", "react",
+                    "node", "java", "golang", "rust", "security engineer",
+                    "database", "sql", "informatik", "computer science",
+                    "sre", "platform engineer")
+TECH_CATEGORIES = ("software-dev", "data", "devops", "qa", "product",
+                   "design", "science", "engineering")
+
+
+def _is_cs_role(title: str, tags: str = "", strict: bool = False) -> bool:
+    low_title = f" {title.lower()} "
+    if any(w in low_title for w in NON_CS_WORDS):
+        return False
+    if strict:
+        return any(w in low_title for w in STRONG_CS_TITLES)
+    text = f"{low_title}{(tags or '').lower()} "
+    return any(w in text for w in CS_WORDS)
+
+
+def _http(url: str, timeout: float = 12, headers: dict | None = None) -> bytes:
+    req = urllib.request.Request(
+        url, headers={"User-Agent": DISCOVERY_UA, "Accept": "*/*",
+                      **(headers or {})})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read()
+
+
+def _json(url: str, timeout: float = 12) -> dict:
+    return json.loads(_http(url, timeout).decode("utf-8", "ignore"))
+
+
+def _plain(text: str, limit: int = 260) -> str:
+    t = re.sub(r"<[^>]+>", " ", text or "")
+    t = html_lib.unescape(t)
+    t = re.sub(r"\s+", " ", t).strip()
+    return t[:limit]
+
+
+def _categorise(text: str, default: str) -> str:
+    low = f" {text.lower()} "
+    if any(w in low for w in AI_WORDS):
+        return "ai"
+    if any(w in low for w in LEARN_WORDS):
+        return "learn"
+    return default
+
+
+def _job_item(title, company, location, url, desc, source, score=4,
+              job_type="", tags=""):
+    text = f"{title} {job_type} {tags}"
+    return {
+        "cat": "internship" if re.search(r"\bintern|trainee|graduate program",
+                                         text, re.I) else "jobs",
+        "title": _plain(title, 120),
+        "company": _plain(company, 60),
+        "location": _plain(location or "Remote", 48),
+        "summary": _plain(desc, 240),
+        "link": url,
+        "source": source,
+        "score": score,
+    }
+
+
+def fetch_remotive() -> list[dict]:
+    data = _json("https://remotive.com/api/remote-jobs?limit=30")
+    out = []
+    for j in (data.get("jobs") or [])[:30]:
+        title = (j.get("title") or "").strip()
+        url = (j.get("url") or "").strip()
+        if not title or not url:
+            continue
+        category = str(j.get("category") or "").lower()
+        tags = str(j.get("tags") or "")
+        if (category not in TECH_CATEGORIES
+                and not _is_cs_role(title, tags, strict=True)):
+            continue
+        if category in ("marketing", "sales", "customer-support",
+                        "writing", "human-resources", "finance-legal"):
+            continue
+        out.append(_job_item(
+            title, j.get("company_name"), j.get("candidate_required_location"),
+            url, j.get("description"), "Remotive",
+            score=6 if "remote" in str(j.get("candidate_required_location", "")).lower() else 4,
+            job_type=j.get("job_type") or "", tags=f"{category} {tags}"))
+    return out
+
+
+def fetch_arbeitnow() -> list[dict]:
+    data = _json("https://www.arbeitnow.com/api/job-board-api")
+    out = []
+    for j in (data.get("data") or [])[:40]:
+        title = (j.get("title") or "").strip()
+        url = (j.get("url") or "").strip()
+        if not title or not url:
+            continue
+        tags = " ".join(j.get("tags") or [])
+        if not _is_cs_role(title, tags, strict=True):
+            continue                 # keep the topic to computer-science work
+        loc = j.get("location") or ("Remote" if j.get("remote") else "")
+        out.append(_job_item(
+            title, j.get("company_name"), loc, url, j.get("description"),
+            "Arbeitnow", score=5 if j.get("remote") else 3,
+            job_type=" ".join(j.get("job_types") or []), tags=tags))
+    return out
+
+
+def fetch_github() -> list[dict]:
+    since = (dt.date.today() - dt.timedelta(days=21)).isoformat()
+    out = []
+    queries = [("topic:machine-learning", "ai", "GitHub · ML"),
+               ("topic:python", "learn", "GitHub · Python")]
+    for topic, default_cat, label in queries:
+        q = urllib.parse.quote(
+            f"stars:200..20000 forks:>20 pushed:>{since} {topic}")
+        data = _json("https://api.github.com/search/repositories"
+                     f"?q={q}&sort=stars&order=desc&per_page=8")
+        for r in (data.get("items") or [])[:8]:
+            title = (r.get("full_name") or "").strip()
+            url = (r.get("html_url") or "").strip()
+            desc = _plain(r.get("description"), 220)
+            if (not title or not url or len(desc) < 25
+                    or int(r.get("forks_count") or 0) < 20):
+                continue
+            out.append({
+                "cat": default_cat,
+                "title": title,
+                "summary": desc + f" · ⭐ {int(r.get('stargazers_count') or 0):,}",
+                "link": url,
+                "source": label,
+                "score": min(12.0, float(r.get("stargazers_count") or 0) / 150),
+            })
+    return out
+
+
+def fetch_hn() -> list[dict]:
+    data = _json("https://hn.algolia.com/api/v1/search"
+                 "?tags=front_page&hitsPerPage=25")
+    out = []
+    for h in (data.get("hits") or []):
+        title = (h.get("title") or "").strip()
+        if not title:
+            continue
+        points = int(h.get("points") or 0)
+        if points < 20:
+            continue
+        url = (h.get("url") or
+               f"https://news.ycombinator.com/item?id={h.get('objectID')}")
+        cat = _categorise(title, "other")
+        if cat == "other" and not _is_cs_role(title):
+            continue                 # skip consumer fluff on the front page
+        out.append({
+            "cat": cat,
+            "title": _plain(title, 120),
+            "summary": f"💬 {points:,} points · {int(h.get('num_comments') or 0):,} comments",
+            "link": url,
+            "source": "Hacker News",
+            "score": min(10.0, points / 30),
+        })
+    return out
+
+
+def fetch_arxiv() -> list[dict]:
+    q = urllib.parse.urlencode({
+        "search_query": "cat:cs.AI OR cat:cs.LG OR cat:cs.CL",
+        "sortBy": "submittedDate", "sortOrder": "descending",
+        "max_results": "8"})
+    raw = _http("http://export.arxiv.org/api/query?" + q, 15)
+    root = ET.fromstring(raw)
+    ns = {"a": "http://www.w3.org/2005/Atom"}
+    titles = set()
+    out = []
+    for entry in root.findall("a:entry", ns):
+        title = _plain(entry.findtext("a:title", "", ns), 130)
+        link = (entry.findtext("a:id", "", ns) or "").strip()
+        if not title or not link or norm(title) in titles:
+            continue
+        titles.add(norm(title))
+        authors = [a.findtext("a:name", "", ns)
+                   for a in entry.findall("a:author", ns)][:2]
+        summary = _plain(entry.findtext("a:summary", "", ns), 240)
+        out.append({
+            "cat": "ai",
+            "title": title,
+            "summary": summary,
+            "meta": "👤 " + ", ".join(a for a in authors if a),
+            "link": link,
+            "source": "arXiv",
+            "score": 9,
+        })
+    return out
+
+
+def fetch_devto() -> list[dict]:
+    data = _json("https://dev.to/api/articles?per_page=20&top=7")
+    out = []
+    for a in (data or [])[:20]:
+        title = (a.get("title") or "").strip()
+        url = (a.get("url") or "").strip()
+        if not title or not url:
+            continue
+        tags = a.get("tag_list") or []
+        tag_txt = ", ".join(tags[:3]) if isinstance(tags, list) else str(tags)
+        cat = "ai" if any(w in f" {title.lower()} " for w in AI_WORDS) else "learn"
+        out.append({
+            "cat": cat,
+            "title": _plain(title, 120),
+            "summary": _plain(a.get("description"), 240)
+                       + f" · ❤️ {int(a.get('positive_reactions_count') or 0):,}",
+            "meta": "🏷 " + tag_txt if tag_txt else "",
+            "link": url,
+            "source": "Dev.to",
+            "score": min(9.0, float(a.get("positive_reactions_count") or 0) / 40),
+        })
+    return out
+
+
+def fetch_campus_news() -> list[dict]:
+    url = ("https://news.google.com/rss/search?"
+           "q=%22Addis+Ababa+University%22&hl=en-US&gl=US&ceid=US:en")
+    root = ET.fromstring(_http(url, 12))
+    out = []
+    for item in root.iter("item"):
+        title = (item.findtext("title") or "").strip()
+        link = (item.findtext("link") or "").strip()
+        low = title.lower()
+        if not title or not link:
+            continue
+        if not any(w in low for w in ("addis ababa university", "aau",
+                                      "student", "campus", "exam",
+                                      "registration", "semester", "graduat")):
+            continue
+        out.append({
+            "cat": "campus",
+            "title": _plain(title, 130),
+            "summary": "Campus news affecting Addis Ababa University students.",
+            "link": link,
+            "source": "Google News · AAU",
+            "score": 6,
+        })
+        if len(out) >= 3:
+            break
+    return out
+
+
+DISCOVER_FETCHERS = [
+    ("Remotive", fetch_remotive),
+    ("Arbeitnow", fetch_arbeitnow),
+    ("GitHub", fetch_github),
+    ("Hacker News", fetch_hn),
+    ("arXiv", fetch_arxiv),
+    ("Dev.to", fetch_devto),
+    ("Campus", fetch_campus_news),
+]
+
+
+def _discover_rank(it: dict) -> float:
+    s = float(it.get("score") or 0)
+    text = f"{it.get('title', '')} {it.get('summary', '')} {it.get('meta', '')}".lower()
+    cat = it.get("cat")
+    if cat in ("jobs", "internship"):
+        if any(k in text for k in ("junior", "entry", "graduate", "intern",
+                                   "trainee", "no experience", "0-2 year")):
+            s += 12
+        if any(k in text for k in ("senior", "staff", "principal",
+                                   "lead engineer", "5+ year", "7+ year",
+                                   "10+ year", "director")):
+            s -= 30
+        if "remote" in text:
+            s += 4
+        if any(k in text for k in CS_WORDS):
+            s += 5
+    if cat == "campus":
+        s += 2
+    return s
+
+
+def _url_key(link: str) -> str:
+    try:
+        pr = urllib.parse.urlsplit((link or "").strip())
+        host = (pr.netloc or "").lower().removeprefix("www.")
+        path = pr.path.rstrip("/")
+        return f"{host}{path}"
+    except Exception:
+        return (link or "").strip()
+
+
+def discover_card(it: dict) -> str:
+    cat = it.get("cat") or "other"
+    icon = {"jobs": "💼", "internship": "🎓", "ai": "🤖", "learn": "📖",
+            "other": "📎", "campus": "🏫", "recommend": "🧠"}.get(cat, "📌")
+    rows = [f"**{ui.clip(it.get('title') or 'Untitled', 130)}**"]
+    bits = []
+    if it.get("company"):
+        bits.append(f"🏢 {ui.clip(it['company'], 48)}")
+    if it.get("location"):
+        bits.append(f"📍 {ui.clip(it['location'], 40)}")
+    if it.get("meta"):
+        bits.append(ui.clip(it["meta"], 60))
+    if bits:
+        rows.append(" · ".join(bits))
+    if it.get("summary"):
+        rows.append(ui.clip(it["summary"], 340))
+    src = it.get("source") or "web"
+    home = source_home(src)
+    if home:
+        rows.append(f"📡 Source: [{ui.clip(src, 40)}]({home})")
+    if it.get("link"):
+        rows.append(f"🔗 Original: {it['link']}")
+    note = f"🔎 Check the original before applying · found by @{BOT_USERNAME}"
+    return ui.card(f"{icon} **New in {CAT_LABEL.get(cat, cat)}**", rows, note)
+
+
+SOURCE_HOME = {
+    "Remotive": "https://remotive.com",
+    "Arbeitnow": "https://www.arbeitnow.com",
+    "GitHub · ML": "https://github.com/topics/machine-learning",
+    "GitHub · Python": "https://github.com/topics/python",
+    "Hacker News": "https://news.ycombinator.com",
+    "arXiv": "https://arxiv.org/list/cs.AI/recent",
+    "Dev.to": "https://dev.to",
+    "Google News · AAU": "https://news.google.com",
+}
+
+
+def source_home(name: str) -> str:
+    if name in SOURCE_HOME:
+        return SOURCE_HOME[name]
+    key = next((k for k in SOURCE_HOME if name.startswith(k)), None)
+    return SOURCE_HOME.get(key, "") if key else ""
+
+
+DISCOVER_CAPS = {"jobs": 3, "internship": 2, "ai": 3, "learn": 2,
+                 "other": 1, "campus": 1}
+
+
+async def discover_once(worker, force: bool = False, report=None) -> dict:
+    """Fetch, rank, dedupe and post fresh material into the right topics."""
+    stats = {"found": 0, "posted": 0, "by": {}, "errors": []}
+    if worker is None or not SET.get("discover_enabled", True):
+        return stats
+    today = dt.date.today().isoformat()
+    last = float(meta_get("discover_last_ts") or 0)
+    gap = float(SET.get("discover_min_gap_hours") or 3) * 3600
+    if not force and time.time() - last < gap:
+        stats["note"] = "checked recently"
+        return stats
+    day_key = f"discover_{today}"
+    used = int(meta_get(day_key) or 0)
+    daily_cap = int(SET.get("discover_daily_cap") or 16)
+    run_cap = int(SET.get("discover_max_per_run") or 8)
+    if used >= daily_cap:
+        stats["note"] = "daily cap reached"
+        return stats
+
+    async def _one(fn):
+        try:
+            return await asyncio.wait_for(asyncio.to_thread(fn), 22)
+        except Exception as e:
+            return e
+
+    raw = await asyncio.gather(*(_one(fn) for _name, fn in DISCOVER_FETCHERS))
+    items = []
+    for (name, _fn), res in zip(DISCOVER_FETCHERS, raw):
+        if isinstance(res, Exception):
+            stats["errors"].append(f"{name}: {type(res).__name__}")
+            continue
+        for it in res or []:
+            it.setdefault("source", name)
+            if it.get("title") and it.get("link"):
+                items.append(it)
+    stats["found"] = len(items)
+
+    ranked = sorted(items, key=_discover_rank, reverse=True)
+    dup_urls = set()
+    counts: dict[str, int] = {}
+    posted = 0
+    for it in ranked:
+        if posted >= run_cap or used + posted >= daily_cap:
+            break
+        cat = it.get("cat") or "other"
+        cap = DISCOVER_CAPS.get(cat, 1)
+        if counts.get(cat, 0) >= cap:
+            continue
+        topic = topic_for(cat)
+        if not topic:
+            continue
+        uk = _url_key(it["link"])
+        if uk in dup_urls:
+            continue
+        dup_urls.add(uk)
+        keys = [hash_text("url:" + uk),
+                hash_text("dtitle:" + norm(it.get("title") or "")[:80])]
+        if seen(keys) or recent_title_dup(it.get("title") or "", hours=24 * 5):
+            continue
+        try:
+            await bot_send_card(discover_card(it), topic, worker)
+        except Exception as e:
+            stats["errors"].append(f"{cat}: {type(e).__name__}: {e}")
+            continue
+        mark_seen(keys)
+        db().execute(
+            "insert into matches(cat,title,summary,source,link,ts) "
+            "values (?,?,?,?,?,?)",
+            (cat, it.get("title") or "", it.get("summary") or "",
+             it.get("source") or "", it["link"], time.time()))
+        db().commit()
+        log_activity("discover", f"{it.get('source')} · {cat}",
+                     it.get("title") or "", it["link"])
+        counts[cat] = counts.get(cat, 0) + 1
+        posted += 1
+        if report:
+            try:
+                await report(discover_card(it))
+            except Exception:
+                pass
+        await asyncio.sleep(1.5)
+
+    meta_set("discover_last_ts", time.time())
+    meta_set(day_key, used + posted)
+    meta_set("discover_last_report", json.dumps(
+        {"date": today, "found": len(items), "posted": posted,
+         "by": counts, "errors": stats["errors"][:4]}))
+    stats.update(posted=posted, by=counts)
+    log(f"discover: found={len(items)} posted={posted} by={counts} "
+        f"errors={stats['errors'][:3]}")
+    return stats
+
+
+def discover_summary_text(stats: dict | None = None) -> str:
+    if stats is None:
+        try:
+            stats = json.loads(meta_get("discover_last_report") or "{}")
+        except Exception:
+            stats = {}
+    by = stats.get("by") or {}
+    rows = []
+    if stats.get("posted"):
+        rows.append(f"✅ **{stats['posted']} new item(s)** posted as "
+                    f"@{BOT_USERNAME}.")
+        for cat, n in by.items():
+            rows.append(f"{CAT_LABEL.get(cat, cat)} · {n}")
+    else:
+        rows.append("No new items this time — everything found was already "
+                    "shared or did not fit a topic.")
+    if stats.get("found"):
+        rows.append(f"🔎 Scanned **{stats['found']}** candidates from free "
+                    "public sources.")
+    if stats.get("errors"):
+        rows.append("⚠️ Unavailable: " + ", ".join(stats["errors"][:3]))
+    return ui.card("🔎 **Discovery**", rows,
+                   "Runs automatically twice a day · `/discover` for a manual scan")
+
+
+async def discover_report(bot, worker, uid: int, force: bool = True) -> None:
+    """Run discovery and report the outcome in DM."""
+    try:
+        await bot.send_message(uid, "🔎 Scanning jobs, GitHub, Hacker News, "
+                                    "arXiv, Dev.to and campus news…")
+    except Exception:
+        pass
+    stats = await discover_once(worker, force=force)
+    try:
+        await bot.send_message(uid, discover_summary_text(stats))
+    except Exception as e:
+        log(f"discover report: {type(e).__name__}: {e}")
+
+
+async def post_checkin(worker, bot=None) -> None:
+    """One daily DM with the day's agenda and one-tap actions."""
+    if not SET.get("checkin_enabled", True) or not OWNERS or bot is None:
+        return
+    owner = OWNERS[0]
+    try:
+        sched = schedule_card(dt.date.today())
+        sched_lines = [ln for ln in sched.splitlines()
+                       if ln.strip() and ln.strip() != "──────────────────"]
+        rows = sched_lines[:4] or ["Nothing scheduled today."]
+        ms = recent_matches(24, 4)
+        if ms:
+            rows.append("**Fresh for you**")
+            for c, t, su, src, l, ts in ms[:3]:
+                shown = f"[{ui.clip(t, 58)}]({l})" if l else ui.clip(t, 58)
+                rows.append(f"• {CAT_LABEL.get(c, c)} · {shown}")
+        pending = db().execute("select count(*) from drafts where status='open'"
+                               ).fetchone()[0]
+        if pending:
+            rows.append(f"🕓 {pending} drafted repl{'y' if pending == 1 else 'ies'} waiting.")
+        rows.append("Tap below — nothing else needs doing today.")
+        card = ui.card("☀️ **Today at a glance**", rows,
+                       "Sent by @SyncMirrorBot · your feed keeps running on its own")
+        buttons = [
+            [Button.inline("🗓 Schedule", b"menu:schedule"),
+             Button.inline("📥 Drafts", b"menu:drafts")],
+            [Button.inline("🔎 Discover now", b"as:discover"),
+             Button.inline("📊 Status", b"menu:status")],
+        ]
+        await bot.send_message(owner, card, buttons=buttons)
+        meta_set("checkin_date", dt.date.today().isoformat())
+        log("daily check-in sent")
+    except Exception as e:
+        log(f"checkin failed: {type(e).__name__}: {e}")
 
 
 async def poll_loop(bot, get_worker) -> None:
@@ -1018,10 +1945,8 @@ async def post_inbox(worker, _id: int) -> None:
         dest = await target(worker)
         if dest is None:
             return
-        m = await worker.send_message(dest, inbox_text(_id),
-                                      reply_to=topic_for("inbox"),
-                                      link_preview=False)
-        db().execute("update drafts set inbox_msg_id=? where id=?", (m.id, _id))
+        mid = await bot_send_card(inbox_text(_id), topic_for("inbox"), worker)
+        db().execute("update drafts set inbox_msg_id=? where id=?", (mid, _id))
         db().commit()
     except Exception as e:
         log(f"inbox post failed: {type(e).__name__}: {e}")
@@ -1035,11 +1960,19 @@ async def update_inbox(worker, _id: int) -> None:
         dest = await target(worker)
         if dest is None:
             return
-        await worker.edit_message(dest, row[0], inbox_text(_id),
-                                  link_preview=False)
+        await bot_edit_card(row[0], inbox_text(_id), worker)
     except Exception as e:
-        if type(e).__name__ != "MessageNotModifiedError":
-            log(f"inbox edit failed: {type(e).__name__}: {e}")
+        if "not modified" in str(e).lower():
+            return
+        # a card from before this change was sent by the user account
+        log(f"inbox edit failed: {type(e).__name__}: {e}")
+        try:
+            await worker.delete_messages(dest, int(row[0]))
+        except Exception:
+            pass
+        mid = await bot_send_card(inbox_text(_id), topic_for("inbox"), worker)
+        db().execute("update drafts set inbox_msg_id=? where id=?", (mid, _id))
+        db().commit()
 
 
 async def backfill_activity() -> None:
@@ -1098,21 +2031,33 @@ async def refresh_summary(worker) -> None:
         dest = await target(worker)
         if dest is None:
             return
-        mid = meta_get("inbox_summary_id")
         text = inbox_summary_text()
+        mid = meta_get("inbox_summary_id")
         if mid and str(mid) not in ("None", "0", ""):
-            try:
-                await worker.edit_message(dest, int(mid), text, link_preview=False)
-                return
-            except Exception as e:
-                if type(e).__name__ == "MessageNotModifiedError":
-                    return                       # already up to date
-                log(f"summary edit failed: {type(e).__name__}: {e}")
-        m = await worker.send_message(dest, text, reply_to=topic_for("inbox"),
-                                      link_preview=False)
-        meta_set("inbox_summary_id", m.id)
+            if meta_get("inbox_summary_owner") == "bot":
+                try:
+                    await bot_edit_card(int(mid), text, worker)
+                    return
+                except Exception as e:
+                    if "not modified" in str(e).lower():
+                        return
+                    log(f"summary edit failed: {type(e).__name__}: {e}")
+            else:
+                # legacy card sent by the account: replace it with a bot card
+                try:
+                    await worker.unpin_message(dest, int(mid))
+                except Exception:
+                    pass
+                try:
+                    await worker.delete_messages(dest, int(mid))
+                except Exception:
+                    pass
+                meta_set("inbox_summary_id", "")
+        mid = await bot_send_card(text, topic_for("inbox"), worker)
+        meta_set("inbox_summary_id", mid)
+        meta_set("inbox_summary_owner", "bot")
         try:
-            await worker.pin_message(dest, m.id)
+            await bot_pin_card(mid, worker)
         except Exception:
             pass
     except Exception as e:
@@ -1172,20 +2117,31 @@ def prefs_card() -> str:
 def sources_card() -> str:
     rows = db().execute("select ref, last_id, title, mode, topic from sources "
                         "order by added").fetchall()
-    if not rows:
-        return ui.card("📚 **Sources**", ["Nothing yet."],
-                       "`/sources add @channel` · `/sources add -100… all` for a "
-                       "class group that should post everything.")
     out = []
-    for ref, last_id, title, mode, topic in rows:
-        mode = mode or "curated"
-        where = f"topic {topic}" if topic else ("class topic" if mode == "all"
-                                                else "auto topic")
-        out.append(f"• `{ref}` · {mode} · {where}"
-                   + (f" · up to `{last_id}`" if last_id else " · new"))
-    return ui.card("📚 **Sources**", out,
-                   "`add <ref> [all|curated] [topic]` · `remove <ref>` · "
-                   "`mode <ref> all|curated`")
+    shown = rows[:22]
+    if rows:
+        out.append(f"**Telegram channels & groups** · {len(rows)} followed")
+        for ref, last_id, title, mode, topic in shown:
+            mode = mode or "curated"
+            where = (f"topic {topic}" if topic
+                     else ("class topic" if mode == "all" else "auto topic"))
+            link = source_chat_link(ref)
+            label = getattr(title, "__str__", lambda: "")() if title else ""
+            short = ui.clip(label or ref, 26)
+            name = f"[{short}]({link})" if link else f"`{short}`"
+            out.append(f"• {name} · {mode} · {where}")
+        if len(rows) > len(shown):
+            out.append(f"• …and {len(rows) - len(shown)} more sources")
+    else:
+        out.append("No Telegram sources yet.")
+    out.append("**Automatic discovery**")
+    for name, home in SOURCE_HOME.items():
+        out.append(f"• [{name}]({home})")
+    text = ui.card("📚 **Sources of information**", out,
+                   "Every post names its source and links the original.")
+    if len(text) > 3900:
+        text = text[:3880] + "\n…"
+    return text
 
 
 def digest_text() -> str:
@@ -1261,6 +2217,23 @@ async def command(event, cmd: str, args: list[str]) -> bool:
                 await event.respond("Turn the feed on first: `/feed on`")
                 return True
         await event.respond(status_card(), buttons=kb_status())
+        return True
+
+    if cmd in ("/discover", "/scan"):
+        worker = WORKER[0]
+        if worker is None:
+            await event.respond("No linked account yet — the feed needs one.")
+            return True
+        asyncio.create_task(discover_report(bot, worker, uid, force=True))
+        await event.respond("🔎 Looking for fresh material now — I will report "
+                            "here and post the best items as @"
+                            f"{BOT_USERNAME}.")
+        return True
+
+    if cmd == "/checkin":
+        await post_checkin(WORKER[0], bot)
+        await event.respond("☀️ Sent your check-in to your DM with the bot."
+                            if WORKER[0] else "No linked account yet.")
         return True
 
     if cmd == "/sources":
@@ -1573,17 +2546,29 @@ async def refresh_week(worker) -> None:
         text = weekly_text()
         mid = meta_get("week_card_id")
         if mid and str(mid) not in ("None", "", "0"):
-            try:
-                await worker.edit_message(dest, int(mid), text, link_preview=False)
-                return
-            except Exception as e:
-                if type(e).__name__ == "MessageNotModifiedError":
+            if meta_get("week_card_owner") == "bot":
+                try:
+                    await bot_edit_card(int(mid), text, worker)
                     return
-        m = await worker.send_message(dest, text, reply_to=topic_for("class"),
-                                      link_preview=False)
-        meta_set("week_card_id", m.id)
+                except Exception as e:
+                    if "not modified" in str(e).lower():
+                        return
+                    log(f"week card edit failed: {type(e).__name__}: {e}")
+            else:
+                try:
+                    await worker.unpin_message(dest, int(mid))
+                except Exception:
+                    pass
+                try:
+                    await worker.delete_messages(dest, int(mid))
+                except Exception:
+                    pass
+                meta_set("week_card_id", "")
+        mid = await bot_send_card(text, topic_for("class"), worker)
+        meta_set("week_card_id", mid)
+        meta_set("week_card_owner", "bot")
         try:
-            await worker.pin_message(dest, m.id)
+            await bot_pin_card(mid, worker)
         except Exception:
             pass
     except Exception as e:
@@ -1756,8 +2741,7 @@ async def agenda_scan(worker, text: str, source: str, msg_id: int,
         text = ui.card("🔔 **Schedule update**", rows,
                        ui.clip(out.get("summary") or "", 160))
         try:
-            await worker.send_message(dest, text, reply_to=topic_for("class"),
-                                      link_preview=False)
+            await bot_send_card(text, topic_for("class"), worker)
         except Exception as e:
             log(f"agenda notice: {type(e).__name__}: {e}")
         await refresh_week(worker)
@@ -1817,13 +2801,44 @@ async def morning_brief(worker, bot=None, owner=None) -> None:
                     for k, c, t, d, tm, n in upcoming[:4])
     if out.get("deadline"):
         rows.append(f"⏰ {ui.clip(out['deadline'], 120)}")
+
+    # Deterministic additions: never let the brief miss a cancellation or a
+    # real next step, even when the language model is offline.
+    today_iso = dt.date.today().isoformat()
+    cancels = db().execute(
+        "select title, note from agenda where kind='cancel' and date=? "
+        "and status='active'", (today_iso,)).fetchall()
+    for t, n in cancels:
+        rows.append(f"🚫 **Cancelled today** — {ui.clip(t or '', 80)}"
+                    + (f" · {ui.clip(n, 80)}" if n else ""))
+    fresh = db().execute(
+        "select cat, title, link from matches where ts >= ? "
+        "order by ts desc limit 3",
+        (dt.datetime.combine(dt.date.today(), dt.time.min).timestamp(),)
+    ).fetchall()
+    if fresh:
+        rows.append("**Fresh finds**")
+        for c, t, l in fresh:
+            shown = (f"[{ui.clip(t, 64)}]({l})" if l else ui.clip(t, 64))
+            rows.append(f"• {CAT_LABEL.get(c, c)} · {shown}")
+    if cancels:
+        action = ("No class today — spend 20 minutes on one opportunity "
+                  "from the feed.")
+    elif upcoming:
+        k, c, t, d, tm, n = upcoming[0]
+        action = f"Next up: {d} {tm} · {(t or c or '').strip()}".strip(" ·")
+    elif open_drafts:
+        action = (f"Review {open_drafts} drafted repl"
+                  f"{'y' if open_drafts == 1 else 'ies'} in 📥 Drafts.")
+    else:
+        action = "Nothing urgent — read one 📖 learn item or apply to a job."
+    rows.append(f"👉 {action}")
     if not rows:
         rows.append("Nothing urgent today — a good day to study or apply.")
     card = ui.card(f"☀️ **{ui.clip(out.get('headline') or 'Good morning', 70)}**",
                    rows, "Daily brief · `/digest` for stats · ask me anything")
     try:
-        await worker.send_message(dest, card, reply_to=topic_for("recommend"),
-                                  link_preview=False)
+        await bot_send_card(card, topic_for("recommend"), worker)
     except Exception as e:
         log(f"morning post: {type(e).__name__}: {e}")
     if bot is not None and owner:
@@ -1883,8 +2898,7 @@ async def evening_brief(worker, bot=None, owner=None) -> None:
     card = ui.card(f"🌙 **{ui.clip(out.get('headline') or 'Evening wrap-up', 60)}**",
                    rows, "Daily summary · see you in the morning")
     try:
-        await worker.send_message(dest, card, reply_to=topic_for("evening"),
-                                  link_preview=False)
+        await bot_send_card(card, topic_for("evening"), worker)
     except Exception as e:
         log(f"evening post: {type(e).__name__}: {e}")
     if bot is not None and owner:
@@ -1923,9 +2937,9 @@ async def summarise_day(day_iso: str, force: bool = False) -> str:
     user = (f"Date: {day_iso} ({d:%A})\nCounts: {json.dumps(counts)}\n"
             "Events, oldest first:\n" + "\n".join(lines[:120]))
     fallback = "\n".join(f"• {ln}" for ln in lines[:10])
-    summary = await llm_text(
+    summary = (await llm_text(
         [{"role": "system", "content": system},
-         {"role": "user", "content": user}], fallback).strip()[:2200]
+         {"role": "user", "content": user}], fallback)).strip()[:2200]
     if summary:
         db().execute(
             "insert or replace into daily(day, summary, stats, ts) "
@@ -1953,6 +2967,18 @@ async def daily_loop(get_worker) -> None:
                     await morning_brief(worker, BOT_REF[0],
                                         OWNERS[0] if OWNERS else None)
                     meta_set("brief_date", today)
+                for slot in (SET.get("discover_hours") or [8, 17]):
+                    slot = int(slot)
+                    skey = f"discover_slot_{today}_{slot}"
+                    if now.hour >= slot and meta_get(skey) != "1":
+                        try:
+                            await discover_once(worker)
+                        except Exception as e:
+                            log(f"discover slot: {type(e).__name__}: {e}")
+                        meta_set(skey, "1")
+                if (SET.get("checkin_enabled", True) and now.hour >= mhour
+                        and meta_get("checkin_date") != today):
+                    await post_checkin(worker, BOT_REF[0])
                 if now.hour >= ehour and meta_get("evening_date") != today:
                     await evening_brief(worker, BOT_REF[0],
                                         OWNERS[0] if OWNERS else None)
@@ -1999,6 +3025,128 @@ async def llm_text(messages: list, fallback: str) -> str:
     return fallback
 
 
+def opportunity_card(cats=("jobs", "internship"), hours: int = 24 * 7,
+                     limit: int = 6) -> str:
+    marks = ",".join("?" * len(cats))
+    rows = db().execute(
+        f"select cat,title,source,link,summary,ts from matches "
+        f"where cat in ({marks}) and ts >= ? order by ts desc limit ?",
+        (*cats, time.time() - hours * 3600, limit)).fetchall()
+    if not rows:
+        return ui.card("💼 **Jobs & internships**", [
+            "Nothing new this week yet.",
+            "Tap 🔎 **Discover now** — I will scan Remotive, Arbeitnow, GitHub, "
+            "arXiv and more, then post the best finds as @SyncMirrorBot.",
+        ], "Every item shows its source and a direct link.")
+    out = []
+    for cat, title, source, link, summary, ts in rows:
+        when = dt.datetime.fromtimestamp(ts).strftime("%d %b")
+        out.append(f"{CAT_LABEL.get(cat, cat)} · `{when}`\n"
+                   f"**{ui.clip(title, 92)}**\n"
+                   f"📡 {ui.clip(source or 'web', 44)}\n"
+                   f"🔗 {link}")
+    return ui.card("💼 **Jobs & internships**", out,
+                   "Tap a link to read and apply · `/discover` scans again")
+
+
+def recent_kind_card(kind: str, heading: str, icon: str) -> str:
+    rows = db().execute(
+        "select source, title, text, link, ts from activity where kind=? "
+        "order by ts desc limit 5", (kind,)).fetchall()
+    if not rows:
+        return ui.card(f"{icon} **{heading}**", [
+            "Nothing recorded yet.",
+            "The feed will add new posts as they arrive."],
+            "`/feed now` reads the sources immediately.")
+    out = []
+    for source, title, text, link, ts in rows:
+        when = dt.datetime.fromtimestamp(ts).strftime("%d %b %H:%M")
+        label = (title or "").strip()
+        if not label or label.isdigit():
+            label = (text or "").strip() or source or "New post"
+        out.append(f"`{when}` · {ui.clip(source or '', 30)}\n"
+                   f"**{ui.clip(label, 92)}**"
+                   + (f"\n🔗 {link}" if link else ""))
+    return ui.card(f"{icon} **{heading}**", out,
+                   "Newest first · source link included")
+
+
+def latest_finds_card() -> str:
+    ms = recent_matches(72, 8)
+    if not ms:
+        return ui.card("🔎 **Latest finds**", [
+            "Nothing new in the last three days.",
+            "Tap 🔎 **Discover now** for a fresh scan."],
+            "Sources: Remotive · Arbeitnow · GitHub · Hacker News · arXiv · Dev.to")
+    out = []
+    for cat, title, summary, source, link, ts in ms:
+        when = dt.datetime.fromtimestamp(ts).strftime("%d %b")
+        out.append(f"{CAT_LABEL.get(cat, cat)} · `{when}`\n"
+                   f"**{ui.clip(title, 90)}**\n"
+                   f"📡 {ui.clip(source or 'web', 40)} · 🔗 {link}")
+    return ui.card("🔎 **Latest finds**", out,
+                   "Everything is deduplicated · `/discover` for more")
+
+
+def agenda_search_card(term: str) -> str:
+    today = dt.date.today().isoformat()
+    like = f"%{term.lower()}%"
+    rows = db().execute(
+        "select kind, course, title, date, time, note from agenda "
+        "where status='active' and date >= ? and ("
+        "lower(coalesce(title,'')) like ? or "
+        "lower(coalesce(course,'')) like ? or lower(kind) like ?) "
+        "order by date, coalesce(time,'') limit 8",
+        (today, like, like, like)).fetchall()
+    if not rows:
+        return ui.card(f"🔎 **{term.title()}**", [
+            f"No {term} is recorded from your class channels yet.",
+            "The schedule updates automatically when a notice arrives."],
+            "Ask me again later, or `/today` for the day's activity.")
+    out = []
+    for kind, course, title, date, tm, note in rows:
+        d = dt.date.fromisoformat(date)
+        out.append(f"**{d:%a %d %b}** · {ui.clip(tm or 'time TBA', 16)}\n"
+                   f"{ui.clip(title or course or kind, 90)}"
+                   + (f"\n{ui.clip(note, 110)}" if note else ""))
+    return ui.card(f"🔎 **{term.title()}**", out,
+                   "Read from your real class posts — never guessed")
+
+
+def day_plan_card() -> str:
+    rows = []
+    sched = schedule_card(dt.date.today())
+    for ln in sched.splitlines():
+        if ln.strip() and set(ln.strip()) - set("─"):
+            rows.append(ln)
+    fresh = recent_matches(24, 3)
+    if fresh:
+        rows.append("**Fresh for you**")
+        for c, t, su, src, l, ts in fresh:
+            shown = f"[{ui.clip(t, 58)}]({l})" if l else ui.clip(t, 58)
+            rows.append(f"• {CAT_LABEL.get(c, c)} · {shown}")
+    pending = db().execute("select count(*) from drafts where status='open'"
+                           ).fetchone()[0]
+    if pending:
+        rows.append(f"🕓 {pending} drafted repl"
+                    f"{'y' if pending == 1 else 'ies'} waiting in 📥 Drafts.")
+    cancels = db().execute(
+        "select title from agenda where kind='cancel' and date=? "
+        "and status='active'", (dt.date.today().isoformat(),)).fetchone()
+    if cancels:
+        action = "No class today — use 20 minutes to apply to one find."
+    else:
+        upcoming = agenda_between(2)
+        if upcoming:
+            k, c, t, d, tm, n = upcoming[0]
+            action = f"Next up: {d} {tm} · {(t or c or '').strip()}".strip(" ·")
+        else:
+            action = "Nothing urgent — read one 📖 learn item or apply to a job."
+    rows.append(f"👉 {action}")
+    return ui.card("☀️ **Your day**", rows,
+                   "Built from your real schedule and feed · ask me for details")
+
+
 def chat_context() -> str:
     parts = []
     prof = (SET.get("profile") or "").strip()
@@ -2016,12 +3164,14 @@ def chat_context() -> str:
     if notices:
         parts.append("Cancellation notices (class is off/changed):\n" + "\n".join(
             f"- {d}: {t} — {n or ''}".strip() for d, t, n in notices))
-    ms = db().execute("select cat, title, source, ts from matches "
+    ms = db().execute("select cat, title, source, link, ts from matches "
                       "where ts >= ? order by ts desc limit 10",
                       (time.time() - 3 * 86400,)).fetchall()
     if ms:
-        parts.append("Recent feed matches:\n" + "\n".join(
-            f"- [{c}] {t} ({s})" for c, t, s, ts in ms))
+        parts.append("Recent feed matches (each with its source link):\n"
+                     + "\n".join(
+                         f"- [{c}] {t} — {s} — {l or 'no link'}"
+                         for c, t, s, l, ts in ms))
     mem = memory_context(12)
     if mem:
         parts.append("Things he told you to remember:\n" + mem)
@@ -2431,6 +3581,61 @@ async def chat(worker, uid: int, text: str, event) -> None:
                             buttons=[[Button.inline("📅 Today", b"hist:0"),
                                       Button.inline("📅 Yesterday", b"hist:1")]])
         return
+    # deterministic, link-first answers for the questions asked most often
+    if (re.search(r"\b(jobs?|vacanc\w*|hiring|internships?|intern)\b", low)
+            and re.search(r"\b(any|show|list|find|what|new|latest|available|"
+                          r"give|need|got|have)\b", low)):
+        only_intern = ("intern" in low and "job" not in low)
+        cats = ("internship",) if only_intern else ("jobs", "internship")
+        await event.respond(
+            opportunity_card(cats),
+            buttons=[[Button.inline("🔎 Discover now", b"as:discover"),
+                      Button.inline("📚 Sources", b"as:sources")],
+                     [Button.inline("🏠 Menu", b"menu:home")]])
+        return
+    if (low in ("sources", "source", "show sources", "source list",
+                "where do you get information", "where do you get info")
+            or re.search(r"\b(where (do|did) (you|this|that) (get|find|come)|"
+                         r"where does (this|that) come from|"
+                         r"where is (this|that) from|"
+                         r"which (channel|group|site|source|website)|"
+                         r"source of (this|that|the information)|"
+                         r"who (told|sent) you (this|that))\b", low)
+            or ("source" in low and re.search(
+                r"\b(where|from|link|channel|group|origin)\b", low))):
+        await event.respond(
+            sources_card(),
+            buttons=[[Button.inline("🔎 Discover now", b"as:discover")],
+                     [Button.inline("🏠 Menu", b"menu:home")]])
+        return
+    if re.search(r"\b(what should i do|plan my day|my day|agenda|"
+                 r"what'?s next|next up|today'?s plan)\b", low):
+        await event.respond(
+            day_plan_card(),
+            buttons=[[Button.inline("🗓 Full schedule", b"menu:schedule"),
+                      Button.inline("🔎 Discover", b"as:discover")],
+                     [Button.inline("🏠 Menu", b"menu:home")]])
+        return
+    if re.search(r"\b(what'?s new|what did you find|latest finds|new finds|"
+                 r"anything new|show me the feed)\b", low):
+        await event.respond(
+            latest_finds_card(),
+            buttons=[[Button.inline("🔎 Discover now", b"as:discover"),
+                      Button.inline("🏠 Menu", b"menu:home")]])
+        return
+    if re.search(r"\b(movies?|films?|series)\b", low) and re.search(
+            r"\b(any|new|latest|show|what|list)\b", low):
+        await event.respond(
+            recent_kind_card("media", "Movies & series", "🎬"),
+            buttons=[[Button.inline("🏠 Menu", b"menu:home")]])
+        return
+    if re.search(r"\b(islamic|hadith|quran|qur'an|deen)\b", low) and re.search(
+            r"\b(any|new|latest|show|what|list|remind)\b", low):
+        await event.respond(
+            recent_kind_card("islamic", "Islamic posts", "🕌"),
+            buttons=[[Button.inline("🏠 Menu", b"menu:home")]])
+        return
+
     # schedule questions are answered from the agenda table, never guessed
     has_day = bool(re.search(
         r"\b(today|tonight|tomorrow|tmrw|yesterday|this week|next week|"
@@ -2445,6 +3650,14 @@ async def chat(worker, uid: int, text: str, event) -> None:
             or (is_exam and has_day)):
         day = parse_day(low)
         await event.respond(schedule_card(day, focus_class=is_class))
+        return
+    if (re.search(r"\b(exam|midterm|quiz|test|assignment|deadline)\b", low)
+            and not has_day):
+        term = "deadline" if "deadline" in low else (
+            "assignment" if "assignment" in low else "exam")
+        await event.respond(agenda_search_card(term),
+                            buttons=[[Button.inline("🗓 Schedule", b"menu:schedule")],
+                                     [Button.inline("🏠 Menu", b"menu:home")]])
         return
     if re.match(r"^(clear|reset)\s+(chat|history|conversation)$", low):
         await event.respond(
@@ -2667,6 +3880,15 @@ async def handle_cb(event, bot, worker, owner_id: int) -> None:
     if act == "digest":
         await event.answer()
         await event.respond(digest_text())
+        return
+    if act == "discover":
+        await event.answer("Scanning now…")
+        asyncio.create_task(discover_report(bot, worker, owner_id, force=True))
+        return
+    if act == "sources":
+        await event.answer()
+        await event.edit(sources_card(),
+                         buttons=[[Button.inline("⬅️ Back", b"menu:home")]])
         return
     if act == "off":
         SET["dm_enabled"] = False

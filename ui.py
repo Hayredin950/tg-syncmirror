@@ -85,19 +85,23 @@ def card(title: str, rows: list[str], note: str = "") -> str:
 # ------------------------------------------------------------------ screens ---
 
 def welcome(engine_line: str = "", default: str = "", busy: bool = False) -> str:
-    state = "🟡 working on a job" if busy else "🟢 ready"
+    state = "🟡 working" if busy else "🟢 online"
     head = f"✨ **SyncMirror**  ·  {state}"
     rows = [
-        field("📥", "Mirror", "any range, same order, same captions"),
-        field("⚡", "Speed", "server-side copy — nothing is downloaded"),
+        field("📥", "Mirror", "any range · same order · same captions"),
+        field("⚡", "Speed", "server-side copy when Telegram allows it"),
         field("🧭", "Destination", default or "tap Settings to choose"),
     ]
     if engine_line:
         rows.append(field("🔑", "Engine", engine_line))
+    rows.append(" ")
+    rows.append("🔎 **Auto-feed** · jobs · internships · AI · learn · campus")
+    rows.append("🧠 **Assistant** · answers · DM drafts · daily briefs")
     return card(head, rows,
-                "**Quick start** — paste two links in one message:\n"
+                "**Quick start** — paste both links in one message:\n"
                 "`first-link  last-link  [destination]`\n"
-                "Example: `t.me/chan/100 t.me/chan/120 @mychat`")
+                "Example: `t.me/chan/100 t.me/chan/120 @mychat`\n"
+                "Everything else runs on its own.")
 
 
 def kb_main(busy: bool = False):
@@ -105,15 +109,15 @@ def kb_main(busy: bool = False):
     if busy:
         rows.append([Button.inline("📊 Live job", b"menu:status")])
     rows += [
-        [Button.inline("⚡ New mirror", b"menu:new"),
-         Button.inline("📊 Status", b"menu:status")],
+        [Button.inline("⚡ Mirror", b"menu:new"),
+         Button.inline("🔎 Discover", b"as:discover")],
         [Button.inline("🧠 Ask", b"menu:ask"),
          Button.inline("📥 Drafts", b"menu:drafts")],
         [Button.inline("🗓 Schedule", b"menu:schedule"),
          Button.inline("🗂 History", b"menu:history")],
-        [Button.inline("🗂 Recent jobs", b"menu:jobs"),
-         Button.inline("🧠 Assistant", b"menu:assistant")],
-        [Button.inline("⚙️ Settings", b"menu:settings"),
+        [Button.inline("📊 Status", b"menu:status"),
+         Button.inline("⚙️ Settings", b"menu:settings")],
+        [Button.inline("✨ Assistant", b"menu:assistant"),
          Button.inline("❓ Help", b"menu:help")],
     ]
     return rows
@@ -135,9 +139,9 @@ def help_card() -> str:
         "⏸ pause · ▶️ resume · 🛑 stop. A stopped job can be continued from "
         "the last delivered post — no duplicates.\n\n"
         "**What gets copied**\n"
-        "Strict order, albums kept together, captions untouched. Protected "
-        "channels are relayed server-side, never downloaded. A post that "
-        "cannot be copied is skipped and listed; nothing is rolled back.\n\n"
+        "Strict order, albums kept together, captions untouched. Media is "
+        "never dropped: normal sources copy server-side; protected sources "
+        "are re-uploaded with the original caption and source links.\n\n"
         "**Your journal**\n"
         "I remember what happened in your Telegram today, yesterday and the "
         "day before. `/today` · `/yesterday` · `/history`, or just ask "
@@ -149,9 +153,14 @@ def help_card() -> str:
         "Open 🧠 **Assistant** or type anything in this chat. "
         "`/remember <fact>` · `/memory` · `/forget <text>` · `/style` · "
         "`/reset`\n\n"
+        "**Discovery**\n"
+        "Twice a day I scan free public sources — Remotive, Arbeitnow, GitHub, "
+        "Hacker News, arXiv, Dev.to and campus news — and post the best finds "
+        "into 💼 jobs, 🎓 internships, 🤖 AI, 📖 learn, 📎 other and 🏫 campus "
+        "as @SyncMirrorBot. `/discover` scans now.\n\n"
         "**Commands**\n"
-        "`/menu` · `/start` · `/status` · `/settings` · `/jobs` · `/cancel` · "
-        "`/help`"
+        "`/menu` · `/start` · `/status` · `/settings` · `/jobs` · `/discover` · "
+        "`/checkin` · `/cancel` · `/help`"
     )
 
 

@@ -106,7 +106,8 @@ def friendly_target(val: str) -> str:
 
 
 def welcome_text() -> str:
-    default = friendly_target(CFG.get("target") if CFG else "")
+    default = (assistant.target_label()
+               or friendly_target(CFG.get("target") if CFG else ""))
     engine_line = ("your account · private chats OK" if WORKER is not None
                    else "bot only · public chats")
     return ui.welcome(engine_line, default, BUSY)
@@ -1844,6 +1845,8 @@ def main() -> None:
         media = event.message.media
         if media and not isinstance(media, MessageMediaWebPage):
             return  # mirrored content arriving in this chat, not a command
+        if getattr(event.message, "fwd_from", None):
+            return  # relay traffic from the feed, not a command
         text = (event.raw_text or "").strip()
         print(f"[{dt.datetime.now():%H:%M:%S}] in {uid} chat={event.chat_id} "
               f"msg={mid}: {text[:110]!r} "
@@ -1906,7 +1909,8 @@ def main() -> None:
             return
         if cmd in ("/ai", "/assistant", "/feed", "/sources", "/prefs", "/digest",
                    "/style", "/memory", "/remember", "/forget", "/reset",
-                   "/drafts", "/today", "/yesterday", "/history", "/schedule"):
+                   "/drafts", "/today", "/yesterday", "/history", "/schedule",
+                   "/discover", "/scan", "/checkin"):
             if await assistant.command(event, cmd, text.split()[1:]):
                 return
         if cmd == "/menu":
