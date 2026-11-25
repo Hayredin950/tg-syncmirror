@@ -493,6 +493,8 @@ async def backfill_peer_profiles(worker, days: int = 90) -> dict:
                 ent = getattr(d, "entity", None)
                 if ent is None or getattr(ent, "bot", False):
                     continue
+                if int(getattr(ent, "id", 0)) in (777000, 1087968824):
+                    continue             # Telegram service / anonymous admin
                 if getattr(ent, "deleted", False):
                     continue
                 when = getattr(d, "date", None)
@@ -605,6 +607,34 @@ def short_duration(seconds: float) -> str:
 
 # --------------------------------------------------------------------- llm ---
 
+def _pair_order(models: list[str], keys: list[str]) -> list[tuple[str, str]]:
+    """Try the model/key that worked last time first, then the rest."""
+    pairs = [(m, k) for m in models for k in keys]
+    try:
+        good = meta_get("llm_good") or ""
+    except Exception:
+        good = ""
+    if "|" in good:
+        good_model, idx = good.rsplit("|", 1)
+        try:
+            gi = int(idx)
+        except (TypeError, ValueError):
+            gi = -1
+        if 0 <= gi < len(keys):
+            key = keys[gi]
+            first = [(m, key) for m in models]
+            rest = [p for p in pairs if p[1] != key]
+            pairs = first + rest
+    return pairs
+
+
+def _remember_good(model: str, keys: list[str], key: str) -> None:
+    try:
+        meta_set("llm_good", f"{model}|{keys.index(key)}")
+    except Exception:
+        pass
+
+
 def _llm_keys() -> list[str]:
     """Every Gemini key we can rotate through: primary, extras, numbered."""
     raw = []
@@ -683,9 +713,9 @@ async def llm_json(system: str, user: str, fallback: dict, *,
     models = _model_chain()
     keys = _llm_keys() or [""]
     # try the primary model on every key before moving to the next model
-    pairs = [(m, k) for m in models for k in keys]
+    pairs = _pair_order(models, keys)
     # With many keys, try every key on the first models before moving on.
-    attempts = min(len(pairs), max(8, len(keys) + 2))
+    attempts = min(len(pairs), max(10, 2 * len(keys)))
     last = None
     for attempt in range(attempts):
         if deadline and time.time() >= deadline:
@@ -705,6 +735,7 @@ async def llm_json(system: str, user: str, fallback: dict, *,
             if not isinstance(data, dict) or not isinstance(
                     data.get("reply"), str):
                 raise ValueError("no reply field")
+            _remember_good(model, keys, key)
             return data
         except Exception as e:
             last = e
@@ -5635,7 +5666,7 @@ async def llm_text(messages: list, fallback: str) -> str:
         return fallback
     models = _model_chain()
     keys = _llm_keys() or [""]
-    pairs = [(m, k) for m in models for k in keys]
+    pairs = _pair_order(models, keys)
     last = None
     for attempt, (model, key) in enumerate(pairs):
         payload = {"model": model, "temperature": 0.4,
@@ -5645,6 +5676,7 @@ async def llm_text(messages: list, fallback: str) -> str:
             message = (out.get("choices") or [{}])[0].get("message") or {}
             text = (message.get("content") or "").strip()
             if text:
+                _remember_good(model, keys, key)
                 return text
         except Exception as e:
             last = e
