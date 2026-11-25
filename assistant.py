@@ -475,6 +475,9 @@ def peer_behavior(peer) -> str:
     return _behavior_summary(texts, name or str(peer))
 
 
+_PROFILE_SCAN_LOCK = asyncio.Lock()
+
+
 async def backfill_peer_profiles(worker, days: int = 90) -> dict:
     """Study the manner of every person in the owner's private chats."""
     stats = {"dialogs": 0, "profiled": 0, "updated": 0, "errors": []}
@@ -483,19 +486,20 @@ async def backfill_peer_profiles(worker, days: int = 90) -> dict:
     cutoff = time.time() - max(1, days) * 86400
     peers: list[int] = []
     try:
-        async for d in worker.iter_dialogs():
-            if not getattr(d, "is_user", False):
-                continue
-            ent = getattr(d, "entity", None)
-            if ent is None or getattr(ent, "bot", False):
-                continue
-            if getattr(ent, "deleted", False):
-                continue
-            when = getattr(d, "date", None)
-            if when and when.timestamp() < cutoff:
-                continue
-            peers.append(int(ent.id))
-            stats["dialogs"] += 1
+        async with _PROFILE_SCAN_LOCK:
+            async for d in worker.iter_dialogs():
+                if not getattr(d, "is_user", False):
+                    continue
+                ent = getattr(d, "entity", None)
+                if ent is None or getattr(ent, "bot", False):
+                    continue
+                if getattr(ent, "deleted", False):
+                    continue
+                when = getattr(d, "date", None)
+                if when and when.timestamp() < cutoff:
+                    continue
+                peers.append(int(ent.id))
+                stats["dialogs"] += 1
     except Exception as e:
         stats["errors"].append(f"dialogs: {type(e).__name__}: {e}")
     for peer in peers:
@@ -546,8 +550,9 @@ async def refresh_peer_profile(worker, peer, force: bool = False) -> None:
         # the peer may not be cached yet; one dialog scan fixes that
         try:
             async def scan():
-                async for _d in worker.iter_dialogs():
-                    pass
+                async with _PROFILE_SCAN_LOCK:
+                    async for _d in worker.iter_dialogs():
+                        pass
             await asyncio.wait_for(scan(), 20)
             ent = await asyncio.wait_for(worker.get_entity(int(peer)), 10)
         except Exception:
