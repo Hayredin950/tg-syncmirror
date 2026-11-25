@@ -77,6 +77,7 @@ syncmirror login --status
 /feed now            read the sources once, right now
 /sources add @chan   watch a channel or group (also a t.me link, -100… id, or `dm`)
 /sources remove @chan | /sources list
+/topics              every topic, what keeps it alive, and when it last posted
 /prefs               show the keyword profile per category
 /prefs add ml rag, embeddings      (remove works the same way)
 /digest              what happened in the last 24 h
@@ -123,9 +124,10 @@ sources and posts what is genuinely useful, always as **@SyncMirrorBot**:
 |---|---|
 | 💼 jobs | Remotive, Arbeitnow (junior / entry / remote roles) |
 | 🎓 internships | the same boards, filtered for intern / trainee / graduate |
-| 🤖 AI · ML · DL | arXiv (cs.AI, cs.LG, cs.CL), GitHub ML projects, Hacker News |
-| 📖 learn | Dev.to, GitHub Python projects, Hacker News tutorials |
-| 📎 other | high-signal Hacker News technology stories |
+| 🤖 AI · ML · DL | arXiv (cs.AI, cs.LG, cs.CL), GitHub ML projects, Dev.to |
+| 📖 learn | GitHub Python projects, Dev.to tutorials |
+| 📰 tech | technology headlines, Dev.to engineering posts |
+| 📎 other | Dev.to developer articles and extras |
 | 🏫 campus | Google News for Addis Ababa University |
 
 Every item is deduplicated by URL and headline, capped per category and per
@@ -274,6 +276,7 @@ start - Home menu and buttons
 menu - Home menu and buttons
 discover - Scan public sources now
 scan - Scan public sources now
+topics - Topic health and what keeps each topic alive
 checkin - Send today's check-in
 mirror - Start a new mirror job
 ask - Ask the assistant a question

@@ -1,0 +1,139 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <radialGradient id="bg" cx="50%" cy="42%" r="72%">
+      <stop offset="0%" stop-color="#101d3f"/>
+      <stop offset="46%" stop-color="#081127"/>
+      <stop offset="100%" stop-color="#02050d"/>
+    </radialGradient>
+    <linearGradient id="sync" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#5ef3ff"/>
+      <stop offset="48%" stop-color="#7aa7ff"/>
+      <stop offset="100%" stop-color="#b06bff"/>
+    </linearGradient>
+    <linearGradient id="sync2" x1="100%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#ff8adf"/>
+      <stop offset="55%" stop-color="#9b7bff"/>
+      <stop offset="100%" stop-color="#4de8ff"/>
+    </linearGradient>
+    <radialGradient id="orb" cx="38%" cy="30%" r="78%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.20"/>
+      <stop offset="38%" stop-color="#8fd8ff" stop-opacity="0.10"/>
+      <stop offset="72%" stop-color="#2a3f86" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#060b1c" stop-opacity="0.42"/>
+    </radialGradient>
+    <linearGradient id="card" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.13"/>
+      <stop offset="100%" stop-color="#8ecbff" stop-opacity="0.03"/>
+    </linearGradient>
+    <linearGradient id="line" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#7ff4ff"/>
+      <stop offset="100%" stop-color="#b47bff"/>
+    </linearGradient>
+    <radialGradient id="glowC" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#45e9ff" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#45e9ff" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowV" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#a25cff" stop-opacity="0.5"/>
+      <stop offset="100%" stop-color="#a25cff" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="vignette" cx="50%" cy="50%" r="50%">
+      <stop offset="62%" stop-color="#000000" stop-opacity="0"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.55"/>
+    </radialGradient>
+    <filter id="blurL" x="-60%" y="-60%" width="220%" height="220%">
+      <feGaussianBlur stdDeviation="55"/>
+    </filter>
+    <filter id="blurM" x="-60%" y="-60%" width="220%" height="220%">
+      <feGaussianBlur stdDeviation="18"/>
+    </filter>
+    <filter id="soft" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="6"/>
+    </filter>
+    <pattern id="dots" width="46" height="46" patternUnits="userSpaceOnUse">
+      <circle cx="3" cy="3" r="2.1" fill="#9fc7ff" opacity="0.10"/>
+    </pattern>
+  </defs>
+
+  <!-- background -->
+  <rect width="1024" height="1024" fill="url(#bg)"/>
+  <rect width="1024" height="1024" fill="url(#dots)"/>
+
+  <!-- ambient light -->
+  <circle cx="300" cy="286" r="270" fill="url(#glowC)" filter="url(#blurL)"/>
+  <circle cx="748" cy="742" r="300" fill="url(#glowV)" filter="url(#blurL)"/>
+  <circle cx="512" cy="512" r="330" fill="none" stroke="#7fb7ff" stroke-opacity="0.10" stroke-width="2"/>
+  <circle cx="512" cy="512" r="392" fill="none" stroke="#b07bff" stroke-opacity="0.07" stroke-width="2"/>
+
+  <!-- floating feed cards -->
+  <g opacity="0.85">
+    <g transform="translate(196 214) rotate(-14)">
+      <rect width="178" height="112" rx="26" fill="url(#card)" stroke="#cfe6ff" stroke-opacity="0.22"/>
+      <circle cx="30" cy="34" r="9" fill="#6ff2ff" opacity="0.9"/>
+      <rect x="50" y="27" width="96" height="13" rx="6.5" fill="#ffffff" opacity="0.55"/>
+      <rect x="50" y="52" width="72" height="10" rx="5" fill="#9fd4ff" opacity="0.4"/>
+      <rect x="24" y="80" width="124" height="9" rx="4.5" fill="#ffffff" opacity="0.22"/>
+    </g>
+    <g transform="translate(646 706) rotate(10)">
+      <rect width="190" height="122" rx="28" fill="url(#card)" stroke="#e1d2ff" stroke-opacity="0.2"/>
+      <rect x="24" y="24" width="58" height="58" rx="16" fill="#8b6bff" opacity="0.35"/>
+      <rect x="98" y="30" width="68" height="12" rx="6" fill="#ffffff" opacity="0.5"/>
+      <rect x="98" y="54" width="46" height="10" rx="5" fill="#9fd4ff" opacity="0.4"/>
+      <rect x="24" y="96" width="140" height="9" rx="4.5" fill="#ffffff" opacity="0.2"/>
+    </g>
+    <g transform="translate(742 300) rotate(16)" opacity="0.7">
+      <rect width="118" height="76" rx="20" fill="url(#card)" stroke="#cfe6ff" stroke-opacity="0.18"/>
+      <rect x="18" y="20" width="58" height="10" rx="5" fill="#ffffff" opacity="0.45"/>
+      <rect x="18" y="42" width="82" height="9" rx="4.5" fill="#8fd8ff" opacity="0.35"/>
+    </g>
+    <g transform="translate(190 706) rotate(-9)" opacity="0.6">
+      <rect width="132" height="82" rx="22" fill="url(#card)" stroke="#d9c7ff" stroke-opacity="0.16"/>
+      <circle cx="30" cy="32" r="8" fill="#b47bff" opacity="0.8"/>
+      <rect x="48" y="26" width="62" height="11" rx="5.5" fill="#ffffff" opacity="0.42"/>
+      <rect x="20" y="56" width="92" height="9" rx="4.5" fill="#ffffff" opacity="0.2"/>
+    </g>
+  </g>
+
+  <!-- soft shadow under the emblem -->
+  <ellipse cx="512" cy="700" rx="230" ry="72" fill="#000000" opacity="0.35" filter="url(#blurM)"/>
+
+  <!-- inner glass orb -->
+  <circle cx="512" cy="512" r="168" fill="url(#orb)" stroke="#dff2ff" stroke-opacity="0.18" stroke-width="2"/>
+  <circle cx="512" cy="512" r="150" fill="none" stroke="url(#line)" stroke-opacity="0.22" stroke-width="1.5"/>
+
+  <!-- feed motif inside the orb -->
+  <g>
+    <circle cx="436" cy="466" r="10" fill="#7ff4ff"/>
+    <circle cx="436" cy="466" r="22" fill="url(#glowC)"/>
+    <rect x="462" y="452" width="118" height="20" rx="10" fill="#ffffff" opacity="0.88"/>
+    <rect x="462" y="488" width="86" height="16" rx="8" fill="#8ef4ff" opacity="0.9"/>
+    <rect x="462" y="518" width="106" height="16" rx="8" fill="#b98bff" opacity="0.8"/>
+    <rect x="428" y="560" width="168" height="2" rx="1" fill="#ffffff" opacity="0.16"/>
+    <rect x="600" y="544" width="26" height="26" rx="13" fill="url(#line)" opacity="0.85"/>
+    <path d="M607 557 l6 6 l10 -12" fill="none" stroke="#081127" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+
+  <!-- outer sync ring with two arrows -->
+  <circle cx="512" cy="512" r="256" fill="none" stroke="url(#sync)" stroke-width="34"
+          stroke-linecap="round" stroke-dasharray="690 95" opacity="0.30" filter="url(#blurM)"/>
+  <circle cx="512" cy="512" r="256" fill="none" stroke="url(#sync)" stroke-width="28"
+          stroke-linecap="round" stroke-dasharray="690 95"/>
+  <circle cx="512" cy="512" r="256" fill="none" stroke="url(#sync2)" stroke-width="28"
+          stroke-linecap="round" stroke-dasharray="690 95" stroke-dashoffset="-785" opacity="0.9"/>
+  <path d="M -20 -18 L 20 0 L -20 18 Z" fill="url(#sync)"
+        transform="translate(266 560) rotate(-101)"/>
+  <path d="M -20 -18 L 20 0 L -20 18 Z" fill="url(#sync2)"
+        transform="translate(758 464) rotate(79)"/>
+
+  <!-- sparkles -->
+  <g fill="#eaf7ff">
+    <path d="M 786 236 l 5 15 l 15 5 l -15 5 l -5 15 l -5 -15 l -15 -5 l 15 -5 Z" opacity="0.9"/>
+    <path d="M 232 792 l 4 12 l 12 4 l -12 4 l -4 12 l -4 -12 l -12 -4 l 12 -4 Z" opacity="0.7"/>
+    <path d="M 836 648 l 3 9 l 9 3 l -9 3 l -3 9 l -3 -9 l -9 -3 l 9 -3 Z" opacity="0.6"/>
+    <circle cx="300" cy="330" r="4" opacity="0.8"/>
+    <circle cx="742" cy="748" r="3" opacity="0.7"/>
+  </g>
+
+  <!-- vignette -->
+  <rect width="1024" height="1024" fill="url(#vignette)"/>
+</svg>

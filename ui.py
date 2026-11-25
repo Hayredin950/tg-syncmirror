@@ -116,9 +116,10 @@ def kb_main(busy: bool = False):
         [Button.inline("🗓 Schedule", b"menu:schedule"),
          Button.inline("🗂 History", b"menu:history")],
         [Button.inline("📊 Status", b"menu:status"),
-         Button.inline("⚙️ Settings", b"menu:settings")],
+         Button.inline("🗂 Topics", b"as:health")],
         [Button.inline("✨ Assistant", b"menu:assistant"),
-         Button.inline("❓ Help", b"menu:help")],
+         Button.inline("⚙️ Settings", b"menu:settings")],
+        [Button.inline("❓ Help", b"menu:help")],
     ]
     return rows
 
@@ -155,12 +156,13 @@ def help_card() -> str:
         "`/reset`\n\n"
         "**Discovery**\n"
         "Twice a day I scan free public sources — Remotive, Arbeitnow, GitHub, "
-        "Hacker News, arXiv, Dev.to and campus news — and post the best finds "
-        "into 💼 jobs, 🎓 internships, 🤖 AI, 📖 learn, 📎 other and 🏫 campus "
-        "as @SyncMirrorBot. `/discover` scans now.\n\n"
+        "arXiv, Dev.to, technology headlines and campus news — and post the "
+        "best finds into 💼 jobs, 🎓 internships, 🤖 AI, 📖 learn, 📰 tech, "
+        "📎 other and 🏫 campus. `/discover` scans now. `/topics` shows how "
+        "each topic stays alive.\n\n"
         "**Commands**\n"
-        "`/menu` · `/start` · `/status` · `/settings` · `/jobs` · `/discover` · "
-        "`/checkin` · `/cancel` · `/help`"
+        "`/menu` · `/start` · `/status` · `/settings` · `/topics` · `/jobs` · "
+        "`/discover` · `/checkin` · `/cancel` · `/help`"
     )
 
 

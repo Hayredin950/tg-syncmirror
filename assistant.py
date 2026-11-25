@@ -54,7 +54,7 @@ DB_FILE = HERE / "assistant.db"
 
 CATS = ["jobs", "internship", "scholarship", "ml", "ai", "dl", "media", "other"]
 TOPICS = CATS + ["class", "learn", "islamic", "campus", "inbox",
-                 "recommend", "evening"]
+                 "recommend", "evening", "tech"]
 CAT_LABEL = {
     "jobs": "💼 jobs",
     "internship": "🎓 internships & scholarships",
@@ -66,6 +66,7 @@ CAT_LABEL = {
     "other": "📎 other",
     "class": "📚 class",
     "learn": "📖 learn",
+    "tech": "📰 tech news",
     "islamic": "🕌 islamic",
     "campus": "🏫 campus",
     "inbox": "📥 inbox",
@@ -118,6 +119,7 @@ DEFAULT_SETTINGS = {
     "discover_min_gap_hours": 3,
     "discover_hours": [8, 17],
     "checkin_enabled": True,     # daily DM with one-tap actions
+    "notify_new": True,          # DM a short notice when new posts land
 }
 
 SET: dict = {}
@@ -166,6 +168,26 @@ def save() -> None:
         print(f"[ai] settings save failed: {type(e).__name__}: {e}", flush=True)
 
 
+def _seed_topic_health(conn) -> None:
+    """Backfill topic activity from what the feed already did before tracking."""
+    best: dict[str, tuple] = {}
+    for cat, ts, source in conn.execute(
+            "select cat, ts, source from matches where ts is not null "
+            "order by ts"):
+        best[cat] = (float(ts), source)
+    for kind, ts, source in conn.execute(
+            "select kind, ts, source from activity where ts is not null "
+            "order by ts"):
+        if kind not in TOPICS:
+            continue                     # skip dm/schedule/sent bookkeeping
+        best[kind] = (float(ts), source)
+    for cat, (ts, source) in best.items():
+        conn.execute(
+            "insert or replace into topic_health"
+            "(cat,last_ts,last_source,last_kind,posts) values (?,?,?,?,?)",
+            (cat, ts, (source or "history")[:80], "history", 1))
+
+
 def db() -> sqlite3.Connection:
     global _STORE
     if _STORE is None:
@@ -199,6 +221,9 @@ def db() -> sqlite3.Connection:
         create table if not exists daily(
             day text primary key, summary text, stats text, ts real);
         create table if not exists topics(cat text primary key, topic_id integer);
+        create table if not exists topic_health(
+            cat text primary key, last_ts real, last_source text,
+            last_kind text, posts integer default 0);
         create table if not exists meta(k text primary key, v text);
         """)
         cols = {r[1] for r in _STORE.execute("pragma table_info(sources)")}
@@ -208,6 +233,11 @@ def db() -> sqlite3.Connection:
         for col, decl in (("mode", "text default 'curated'"), ("topic", "integer")):
             if col not in cols:
                 _STORE.execute(f"alter table sources add column {col} {decl}")
+        if _STORE.execute("select v from meta where k='topic_health_seeded'"
+                          ).fetchone() is None:
+            _seed_topic_health(_STORE)
+            _STORE.execute("insert or replace into meta(k,v) "
+                           "values ('topic_health_seeded','1')")
         _STORE.commit()
     return _STORE
 
@@ -656,7 +686,8 @@ def bot_html(text: str) -> str:
     return t
 
 
-async def bot_send_card(text: str, topic: int | None, worker=None) -> int:
+async def bot_send_card(text: str, topic: int | None, worker=None,
+                        source: str = "assistant") -> int:
     """Send a card into a topic as the bot; returns the message id."""
     dest = await target(worker or WORKER[0])
     if dest is None:
@@ -666,6 +697,7 @@ async def bot_send_card(text: str, topic: int | None, worker=None) -> int:
     if topic:
         payload["message_thread_id"] = int(topic)
     res = await bot_call("sendMessage", payload)
+    note_topic_id(topic, source, "card")
     return int(res["message_id"])
 
 
@@ -763,7 +795,7 @@ def source_chat_link(ref: str) -> str:
 
 def source_footer(title: str, link: str = "", ref: str = "") -> str:
     """Visible provenance: which channel/group this came from + original post."""
-    out = f"🤖 via @{BOT_USERNAME}\n📡 Source: {title}"
+    out = f"📡 Source: {title}"
     chat = source_chat_link(ref)
     if chat and chat != link:
         out += f"\n🔗 Channel: {chat}"
@@ -959,8 +991,8 @@ async def upload_media_as_bot(worker, msg, kind: str, chat_id: int,
             pass
 
 
-async def post_by_bot(worker, ent, msg, ref: str, title: str,
-                      topic: int | None) -> str:
+async def _post_by_bot(worker, ent, msg, ref: str, title: str,
+                       topic: int | None) -> str:
     """Send the original into a topic as the bot itself.
 
     Text is re-sent by the bot. Media is forwarded by the account into a
@@ -1036,6 +1068,17 @@ async def post_by_bot(worker, ent, msg, ref: str, title: str,
     return "bot-text"
 
 
+async def post_by_bot(worker, ent, msg, ref: str, title: str,
+                      topic: int | None) -> str:
+    """Post through the bot and record which topic received it."""
+    how = await _post_by_bot(worker, ent, msg, ref, title, topic)
+    try:
+        note_topic_id(topic, title or ref, kind_of(msg) or how)
+    except Exception:
+        pass
+    return how
+
+
 def recent_title_dup(title: str, hours: int = 72) -> bool:
     """True if the same headline was already posted recently."""
     nt = norm(title or "")[:60]
@@ -1052,7 +1095,7 @@ def recent_title_dup(title: str, hours: int = 72) -> bool:
 async def collect_once(bot, worker, limit_per_source: int = 40) -> dict:
     """Read new posts from every source, classify, dedupe, and post."""
     stats = {"sources": 0, "read": 0, "posted": 0, "forwarded": 0,
-             "skipped": 0, "dup": 0, "errors": []}
+             "skipped": 0, "dup": 0, "errors": [], "new": []}
     log(f"collect started ({len(SET.get('sources') or [])} sources)")
     if not SET.get("collect_enabled"):
         return stats
@@ -1072,7 +1115,7 @@ async def collect_once(bot, worker, limit_per_source: int = 40) -> dict:
         stats["sources"] += 1
         if budget <= 0:
             break
-        if ref == "dm":
+        if ref == "dm" or source_blocked(ref):
             continue
         try:
             ent = await asyncio.wait_for(resolve_source(worker, ref), 40)
@@ -1091,8 +1134,11 @@ async def collect_once(bot, worker, limit_per_source: int = 40) -> dict:
             stats["errors"].append(f"{ref}: {type(e).__name__}")
             log(f"read {ref} failed: {type(e).__name__}: {e}")
             continue
-        msgs = [m for m in msgs if vfy.deliverable(m) and (m.raw_text or "").strip()]
+        msgs = [m for m in msgs
+                if vfy.deliverable(m)
+                and ((m.raw_text or "").strip() or m.media)]
         msgs.sort(key=lambda m: m.id)
+        new_last = int(last_id or 0)
         for msg in msgs:
             stats["read"] += 1
             keys = fingerprint_keys(msg)
@@ -1100,18 +1146,23 @@ async def collect_once(bot, worker, limit_per_source: int = 40) -> dict:
                 if seen(keys):
                     stats["dup"] += 1
                     mark_seen(keys)
+                    new_last = msg.id
                     continue
                 reply_to = fixed_topic or (topics or {}).get("class")
                 try:
                     how = await post_by_bot(worker, ent, msg, ref, title,
                                              reply_to)
                     mark_seen(keys)
+                    new_last = msg.id
                     stats["forwarded"] += 1
                     if how == "forward" or how == "bot-forward":
                         stats["posted"] += 1
                     kind = ("islamic" if reply_to == (topics or {}).get("islamic")
                             else "media" if reply_to == (topics or {}).get("media")
+                            else "tech" if reply_to == (topics or {}).get("tech")
                             else "class")
+                    stats["new"].append(
+                        (kind, ui.clip(msg.raw_text or kind_of(msg) or kind, 70)))
                     log_activity(kind, title, msg.raw_text or kind_of(msg), title)
                     try:
                         await agenda_scan(
@@ -1122,15 +1173,18 @@ async def collect_once(bot, worker, limit_per_source: int = 40) -> dict:
                     await asyncio.sleep(1.5)
                 except Exception as e:
                     stats["errors"].append(f"{ref}/{msg.id}: {type(e).__name__}: {e}")
+                    break                    # keep the pointer here, retry next pass
                 continue
             if seen(keys):
                 stats["dup"] += 1
                 mark_seen(keys)
+                new_last = msg.id
                 continue
             body = " ".join(clean_lines(msg.raw_text or ""))
             if len(body) < 25:                # 'For you / Following' style noise
                 mark_seen(keys)
                 stats["skipped"] += 1
+                new_last = msg.id
                 continue
             cat, score, _ = keyword_cat(msg.raw_text or "")
             info = await analyse(msg.raw_text or "")
@@ -1139,13 +1193,16 @@ async def collect_once(bot, worker, limit_per_source: int = 40) -> dict:
             mark_seen(keys)
             if not keep:
                 stats["skipped"] += 1
+                new_last = msg.id
                 continue
             cat = info.get("category") or cat
             if cat == "media" and ref not in media_sources:
                 stats["skipped"] += 1
+                new_last = msg.id
                 continue          # only the movie channels he picked, nothing else
             if recent_title_dup(info.get("title") or ""):
                 stats["dup"] += 1
+                new_last = msg.id
                 continue
             link = post_link(msg, ref)
             reply_to = fixed_topic or topic_for(cat)
@@ -1162,16 +1219,21 @@ async def collect_once(bot, worker, limit_per_source: int = 40) -> dict:
                              info.get("summary") or body,
                              info.get("title") or "")
                 stats["posted"] += 1
+                new_last = msg.id
+                stats["new"].append(
+                    (cat, info.get("title") or body[:70]))
                 if how.startswith("forward"):
                     stats["forwarded"] += 1
                 budget -= 1
                 await asyncio.sleep(2.0)
             except Exception as e:
                 stats["errors"].append(f"post: {type(e).__name__}: {e}")
+                break
             if budget <= 0:
                 break
-        if msgs:
-            db().execute("update sources set last_id=? where ref=?", (msgs[-1].id, ref))
+        if new_last > int(last_id or 0):
+            db().execute("update sources set last_id=? where ref=?",
+                         (new_last, ref))
             db().commit()
     log(f"collect done: read={stats['read']} posted={stats['posted']} "
         f"forwarded={stats['forwarded']} dup={stats['dup']} "
@@ -1186,6 +1248,12 @@ async def collect_once(bot, worker, limit_per_source: int = 40) -> dict:
 # day, and posted as @SyncMirrorBot.
 
 DISCOVERY_UA = "SyncMirrorBot/1.0 (+https://t.me/SyncMirrorBot)"
+TECH_WORDS = ("tech", "software", "app", "apple", "google", "microsoft",
+              "openai", "meta", "amazon", "nvidia", "startup", "chip",
+              "android", "iphone", "linux", "browser", "cloud", "security",
+              "hack", "data", "robot", "semiconductor", "quantum", "privacy",
+              "open source", "github", "mozilla", "tesla", "spacex", "cpu",
+              "gpu", "internet", "web", "engineer", "developer", "programming")
 AI_WORDS = ("ai", "llm", "machine learning", "deep learning", "neural",
             "transformer", "gpt", "diffusion", "nlp", "computer vision",
             "pytorch", "tensorflow", "data science", "agent")
@@ -1346,30 +1414,39 @@ def fetch_github() -> list[dict]:
     return out
 
 
-def fetch_hn() -> list[dict]:
-    data = _json("https://hn.algolia.com/api/v1/search"
-                 "?tags=front_page&hitsPerPage=25")
+def fetch_tech_news() -> list[dict]:
+    """General technology headlines (no Hacker News, no link-only channels)."""
+    url = ("https://news.google.com/rss/search?"
+           "q=technology+OR+software+OR+%22artificial+intelligence%22+OR+"
+           "cybersecurity&hl=en-US&gl=US&ceid=US:en")
+    root = ET.fromstring(_http(url, 12))
     out = []
-    for h in (data.get("hits") or []):
-        title = (h.get("title") or "").strip()
-        if not title:
+    seen_titles = set()
+    for item in root.iter("item"):
+        title = _plain(item.findtext("title") or "", 130)
+        link = (item.findtext("link") or "").strip()
+        if not title or not link or norm(title) in seen_titles:
             continue
-        points = int(h.get("points") or 0)
-        if points < 20:
+        low = title.lower()
+        if not any(w in low for w in (
+                "tech", "software", "ai", "artificial intelligence", "app",
+                "google", "apple", "microsoft", "openai", "meta", "nvidia",
+                "chip", "cloud", "security", "cyber", "data", "robot",
+                "startup", "android", "iphone", "linux", "browser", "gpu")):
             continue
-        url = (h.get("url") or
-               f"https://news.ycombinator.com/item?id={h.get('objectID')}")
-        cat = _categorise(title, "other")
-        if cat == "other" and not _is_cs_role(title):
-            continue                 # skip consumer fluff on the front page
+        seen_titles.add(norm(title))
+        pub = _plain(item.findtext("source") or "Google News", 40)
         out.append({
-            "cat": cat,
-            "title": _plain(title, 120),
-            "summary": f"💬 {points:,} points · {int(h.get('num_comments') or 0):,} comments",
-            "link": url,
-            "source": "Hacker News",
-            "score": min(10.0, points / 30),
+            "cat": "tech",
+            "title": title,
+            "summary": "Technology headline — open the original for the full story.",
+            "meta": f"📰 {pub}",
+            "link": link,
+            "source": "Google News · Tech",
+            "score": 6,
         })
+        if len(out) >= 6:
+            break
     return out
 
 
@@ -1414,7 +1491,7 @@ def fetch_devto() -> list[dict]:
             continue
         tags = a.get("tag_list") or []
         tag_txt = ", ".join(tags[:3]) if isinstance(tags, list) else str(tags)
-        cat = "ai" if any(w in f" {title.lower()} " for w in AI_WORDS) else "learn"
+        cat = "ai" if any(w in f" {title.lower()} " for w in AI_WORDS) else "other"
         out.append({
             "cat": cat,
             "title": _plain(title, 120),
@@ -1460,9 +1537,9 @@ DISCOVER_FETCHERS = [
     ("Remotive", fetch_remotive),
     ("Arbeitnow", fetch_arbeitnow),
     ("GitHub", fetch_github),
-    ("Hacker News", fetch_hn),
     ("arXiv", fetch_arxiv),
     ("Dev.to", fetch_devto),
+    ("Tech news", fetch_tech_news),
     ("Campus", fetch_campus_news),
 ]
 
@@ -1520,7 +1597,7 @@ def discover_card(it: dict) -> str:
         rows.append(f"📡 Source: [{ui.clip(src, 40)}]({home})")
     if it.get("link"):
         rows.append(f"🔗 Original: {it['link']}")
-    note = f"🔎 Check the original before applying · found by @{BOT_USERNAME}"
+    note = "🔎 Check the original before applying"
     return ui.card(f"{icon} **New in {CAT_LABEL.get(cat, cat)}**", rows, note)
 
 
@@ -1529,7 +1606,7 @@ SOURCE_HOME = {
     "Arbeitnow": "https://www.arbeitnow.com",
     "GitHub · ML": "https://github.com/topics/machine-learning",
     "GitHub · Python": "https://github.com/topics/python",
-    "Hacker News": "https://news.ycombinator.com",
+    "Google News · Tech": "https://news.google.com",
     "arXiv": "https://arxiv.org/list/cs.AI/recent",
     "Dev.to": "https://dev.to",
     "Google News · AAU": "https://news.google.com",
@@ -1544,7 +1621,7 @@ def source_home(name: str) -> str:
 
 
 DISCOVER_CAPS = {"jobs": 3, "internship": 2, "ai": 3, "learn": 2,
-                 "other": 1, "campus": 1}
+                 "tech": 2, "other": 1, "campus": 1}
 
 
 async def discover_once(worker, force: bool = False, report=None) -> dict:
@@ -1607,7 +1684,8 @@ async def discover_once(worker, force: bool = False, report=None) -> dict:
         if seen(keys) or recent_title_dup(it.get("title") or "", hours=24 * 5):
             continue
         try:
-            await bot_send_card(discover_card(it), topic, worker)
+            await bot_send_card(discover_card(it), topic, worker,
+                                source=it.get("source") or "discovery")
         except Exception as e:
             stats["errors"].append(f"{cat}: {type(e).__name__}: {e}")
             continue
@@ -1668,8 +1746,8 @@ def discover_summary_text(stats: dict | None = None) -> str:
 async def discover_report(bot, worker, uid: int, force: bool = True) -> None:
     """Run discovery and report the outcome in DM."""
     try:
-        await bot.send_message(uid, "🔎 Scanning jobs, GitHub, Hacker News, "
-                                    "arXiv, Dev.to and campus news…")
+        await bot.send_message(uid, "🔎 Scanning jobs, GitHub, arXiv, "
+                                    "Dev.to, tech headlines and campus news…")
     except Exception:
         pass
     stats = await discover_once(worker, force=force)
@@ -1701,7 +1779,7 @@ async def post_checkin(worker, bot=None) -> None:
             rows.append(f"🕓 {pending} drafted repl{'y' if pending == 1 else 'ies'} waiting.")
         rows.append("Tap below — nothing else needs doing today.")
         card = ui.card("☀️ **Today at a glance**", rows,
-                       "Sent by @SyncMirrorBot · your feed keeps running on its own")
+                       "Your feed keeps running on its own")
         buttons = [
             [Button.inline("🗓 Schedule", b"menu:schedule"),
              Button.inline("📥 Drafts", b"menu:drafts")],
@@ -1715,19 +1793,45 @@ async def post_checkin(worker, bot=None) -> None:
         log(f"checkin failed: {type(e).__name__}: {e}")
 
 
+async def notify_new(stats: dict) -> None:
+    """One compact DM whenever a collect pass brings new posts."""
+    new = stats.get("new") or []
+    if not new or not SET.get("notify_new", True):
+        return
+    owner = OWNERS[0] if OWNERS else None
+    if not owner:
+        return
+    shown = new[:6]
+    rows = [f"📡 **{len(new)} new post{'s' if len(new) != 1 else ''}** "
+            "landed in your feed."]
+    for cat, title in shown:
+        rows.append(f"• {CAT_LABEL.get(cat, cat)} · {ui.clip(title, 64)}")
+    if len(new) > len(shown):
+        rows.append(f"• …and {len(new) - len(shown)} more")
+    card = ui.card("🔔 **New in your feed**", rows,
+                   f"[Open 📡 My Feed]({SET.get('target_chat') or ''})")
+    try:
+        await bot_call("sendMessage", {
+            "chat_id": owner, "text": bot_html(card), "parse_mode": "HTML",
+            "disable_web_page_preview": True})
+    except Exception as e:
+        log(f"notify failed: {type(e).__name__}: {e}")
+
+
 async def poll_loop(bot, get_worker) -> None:
     while True:
-        await asyncio.sleep(max(60, int(SET.get("poll_secs") or 300)))
         worker = get_worker()
-        if worker is None or not SET.get("collect_enabled"):
-            continue
-        try:
-            stats = await collect_once(bot, worker)
-            if stats["posted"] or stats["errors"]:
-                log(f"collect: {stats['posted']} posted, {stats['skipped']} skipped, "
-                    f"{stats['dup']} dup, errors={stats['errors'][:3]}")
-        except Exception as e:
-            log(f"collect failed: {type(e).__name__}: {e}")
+        if worker is not None and SET.get("collect_enabled"):
+            try:
+                stats = await collect_once(bot, worker)
+                if stats["posted"] or stats["errors"]:
+                    log(f"collect: {stats['posted']} posted, "
+                        f"{stats['skipped']} skipped, {stats['dup']} dup, "
+                        f"errors={stats['errors'][:3]}")
+                await notify_new(stats)
+            except Exception as e:
+                log(f"collect failed: {type(e).__name__}: {e}")
+        await asyncio.sleep(max(60, int(SET.get("poll_secs") or 300)))
 
 
 # --------------------------------------------------------------- dm drafts ---
@@ -1884,8 +1988,273 @@ def resolve_alias(cat: str) -> str:
     return cat
 
 
+BLOCKED_SOURCES = {"@github_repos", "github_repos", "t.me/github_repos",
+                   "https://t.me/github_repos"}
+
+
+def source_blocked(ref: str) -> bool:
+    return (ref or "").strip().lower().rstrip("/") in BLOCKED_SOURCES
+
+
 def topic_for(cat: str):
     return (SET.get("topics") or {}).get(resolve_alias(cat))
+
+
+# Every topic has an explicit job. Channel-fed topics are kept alive by the
+# collector; discovery-fed topics refill themselves; the briefs run on a clock.
+# `goal` is how many hours a topic may stay quiet before the assistant steps in.
+TOPIC_PLAYBOOK = {
+    "jobs":       ("🤖 discovery", "Remotive · Arbeitnow", 48),
+    "internship": ("🤖 discovery", "Remotive · Arbeitnow intern roles", 72),
+    "ai":         ("📡 channels + discovery", "AI channels · arXiv · GitHub ML", 36),
+    "learn":      ("📡 channels + discovery", "course channels · GitHub · Dev.to", 48),
+    "tech":       ("📡 channels + discovery", "@aipost · @tikrd_news · Dev.to · Google News", 24),
+    "other":      ("🤖 discovery", "Dev.to · Google News extras", 96),
+    "class":      ("📡 channels", "class channels · schedule cards", 24),
+    "campus":     ("📡 channels + discovery", "AAU channels · campus news", 48),
+    "media":      ("📡 channels", "movie channels, media preserved", 24),
+    "islamic":    ("📡 channels", "chosen Islamic channels", 36),
+    "recommend":  ("🗓 scheduled", "morning brief", 26),
+    "evening":    ("🗓 scheduled", "evening wrap-up", 26),
+    "inbox":      ("📥 DM mirror", "incoming DMs · drafts only", 168),
+}
+TOPIC_DISCOVERY = {"jobs": ("jobs",), "internship": ("internship",),
+                   "ai": ("ai",), "learn": ("learn",), "tech": ("tech",),
+                   "other": ("other",), "campus": ("campus",)}
+
+
+def topic_cat_for_id(topic_id):
+    """Reverse map a forum topic id to its category."""
+    try:
+        tid = int(topic_id)
+    except (TypeError, ValueError):
+        return None
+    for cat, val in (SET.get("topics") or {}).items():
+        try:
+            if int(val) == tid:
+                return cat
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def note_topic(cat: str, source: str = "", kind: str = "") -> None:
+    """Record that a topic just received a post, for the health screen."""
+    if not cat:
+        return
+    try:
+        db().execute(
+            "insert into topic_health(cat,last_ts,last_source,last_kind,posts) "
+            "values (?,?,?,?,1) on conflict(cat) do update set "
+            "last_ts=excluded.last_ts, last_source=excluded.last_source, "
+            "last_kind=excluded.last_kind, posts=posts+1",
+            (cat, time.time(), (source or "")[:80], (kind or "")[:24]))
+        db().commit()
+    except Exception as e:
+        log(f"topic health: {type(e).__name__}: {e}")
+
+
+def note_topic_id(topic_id, source: str = "", kind: str = "") -> None:
+    cat = topic_cat_for_id(topic_id)
+    if cat:
+        note_topic(cat, source, kind)
+
+
+def topic_health(cat: str):
+    try:
+        return db().execute(
+            "select last_ts,last_source,last_kind,posts from topic_health "
+            "where cat=?", (cat,)).fetchone()
+    except Exception:
+        return None
+
+
+def _ago(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    if seconds < 90:
+        return "just now"
+    if seconds < 3600:
+        return f"{seconds // 60} min ago"
+    if seconds < 86400:
+        return f"{seconds // 3600} h ago"
+    return f"{seconds // 86400} d ago"
+
+
+def topics_card() -> str:
+    """One screen showing every topic, its behaviour, and its last activity."""
+    topics = SET.get("topics") or {}
+    counts = dict(db().execute(
+        "select topic, count(*) from sources where topic is not null "
+        "group by topic"))
+    now = time.time()
+    rows = []
+    live = ready = 0
+    for cat in TOPICS:
+        if resolve_alias(cat) != cat:
+            continue                       # merged into another topic
+        tid = topics.get(cat)
+        play, detail, goal = TOPIC_PLAYBOOK.get(
+            cat, ("—", "not wired", 72))
+        h = topic_health(cat)
+        last_ts, src, _kind, posts = h if h else (0, "", "", 0)
+        nsrc = counts.get(tid, 0) if tid else 0
+        wired = bool(tid and (nsrc or cat in TOPIC_DISCOVERY or cat in
+                              ("recommend", "evening", "inbox")))
+        if not tid:
+            state = "🔴 no topic"
+        elif last_ts and now - last_ts <= goal * 3600:
+            state = "🟢 active"
+            live += 1
+        elif last_ts:
+            state = "🟡 quiet"
+        elif wired:
+            state = "🟡 listening" if nsrc else "🟡 ready"
+            ready += 1
+        else:
+            state = "🔴 unwired"
+        when = (_ago(now - last_ts) if last_ts else
+                ("no post tracked yet" if nsrc else
+                 ("next autofill" if wired else "not wired")))
+        line = (f"{state} **{CAT_LABEL.get(cat, cat)}** · `{tid or '—'}`\n"
+                f"{play} · {detail}\n"
+                f"last: {when}")
+        if last_ts and src:
+            line += f" · {ui.clip(src, 34)}"
+        if nsrc:
+            line += f" · {nsrc} source{'s' if nsrc != 1 else ''}"
+        rows.append(line)
+    head = (f"{live} active · {ready} ready · "
+            f"{len([c for c in TOPICS if resolve_alias(c) == c])} wired")
+    rows.insert(0, f"**{head}**")
+    text = ui.card("🗂 **Topics**", rows,
+                   "Each topic has one job · quiet topics refill themselves · "
+                   "`/topics` refreshes this screen")
+    if len(text) > 3900:
+        text = text[:3880] + "\n…"
+    return text
+
+
+async def refresh_topics(worker, cats, limit_per_cat: int = 1) -> dict:
+    """Post one fresh, sourced item into each quiet discovery-fed topic."""
+    stats = {"posted": 0, "by": {}, "errors": []}
+    wanted = {c for c in cats if c in TOPIC_DISCOVERY and topic_for(c)}
+    if worker is None or not wanted:
+        return stats
+
+    async def _one(fn):
+        try:
+            return await asyncio.wait_for(asyncio.to_thread(fn), 22)
+        except Exception as e:
+            return e
+
+    raw = await asyncio.gather(*(_one(fn) for _name, fn in DISCOVER_FETCHERS))
+    items = []
+    for (name, _fn), res in zip(DISCOVER_FETCHERS, raw):
+        if isinstance(res, Exception):
+            stats["errors"].append(f"{name}: {type(res).__name__}")
+            continue
+        for it in res or []:
+            it.setdefault("source", name)
+            if it.get("title") and it.get("link"):
+                items.append(it)
+
+    counts: dict[str, int] = {}
+    for it in sorted(items, key=_discover_rank, reverse=True):
+        cat = it.get("cat") or "other"
+        if cat not in wanted:
+            continue
+        if counts.get(cat, 0) >= limit_per_cat:
+            continue
+        topic = topic_for(cat)
+        if not topic:
+            continue
+        uk = _url_key(it["link"])
+        keys = [hash_text("url:" + uk),
+                hash_text("dtitle:" + norm(it.get("title") or "")[:80])]
+        if seen(keys) or recent_title_dup(it.get("title") or "", hours=24 * 5):
+            continue
+        try:
+            await bot_send_card(discover_card(it), topic, worker,
+                                source=it.get("source") or "discovery")
+        except Exception as e:
+            stats["errors"].append(f"{cat}: {type(e).__name__}: {e}")
+            continue
+        mark_seen(keys)
+        db().execute(
+            "insert into matches(cat,title,summary,source,link,ts) "
+            "values (?,?,?,?,?,?)",
+            (cat, it.get("title") or "", it.get("summary") or "",
+             it.get("source") or "", it["link"], time.time()))
+        db().commit()
+        log_activity("discover", f"{it.get('source')} · {cat}",
+                     it.get("title") or "", it["link"])
+        counts[cat] = counts.get(cat, 0) + 1
+        stats["posted"] += 1
+        await asyncio.sleep(1.2)
+    stats["by"] = counts
+    if counts:
+        log(f"topic refresh: {counts}")
+    return stats
+
+
+async def topic_care(worker, bot=None, owner=None) -> dict:
+    """Keep every topic alive: refill quiet ones, never invent content.
+
+    Channel-fed topics are covered by `collect_once`; here the assistant fills
+    the discovery-fed topics, and posts the scheduled briefs when their topic
+    is stale (e.g. after a long outage).
+    """
+    stats = {"filled": {}, "errors": []}
+    if worker is None:
+        return stats
+    now = time.time()
+    hour_key = dt.datetime.now().strftime("%Y-%m-%d-%H")
+    if meta_get("topic_care_stamp") == hour_key:
+        return stats
+
+    stale = []
+    for cat in TOPIC_DISCOVERY:
+        if not topic_for(cat):
+            continue
+        h = topic_health(cat)
+        last = h[0] if h else 0
+        goal = TOPIC_PLAYBOOK.get(cat, ("", "", 72))[2]
+        if now - float(last or 0) <= goal * 3600:
+            continue
+        day = dt.date.today().isoformat()
+        used = int(meta_get(f"topicfill_{day}_{cat}") or 0)
+        if used >= 2:                     # never flood one topic in a day
+            continue
+        stale.append(cat)
+    if stale:
+        res = await refresh_topics(worker, stale[:3])
+        stats["filled"] = res.get("by") or {}
+        stats["errors"] += res.get("errors") or []
+        for cat, n in stats["filled"].items():
+            day = dt.date.today().isoformat()
+            key = f"topicfill_{day}_{cat}"
+            meta_set(key, int(meta_get(key) or 0) + int(n))
+
+    # Scheduled topics: fill them if a restart skipped the clock.
+    if "recommend" in TOPICS and topic_for("recommend"):
+        h = topic_health("recommend")
+        if (now - float((h[0] if h else 0) or 0) > 30 * 3600
+                and dt.datetime.now().hour >= int(SET.get("morning_hour") or 7)):
+            try:
+                await morning_brief(worker, bot, owner)
+            except Exception as e:
+                stats["errors"].append(f"recommend: {type(e).__name__}")
+    if "evening" in TOPICS and topic_for("evening"):
+        h = topic_health("evening")
+        if (now - float((h[0] if h else 0) or 0) > 30 * 3600
+                and dt.datetime.now().hour >= int(SET.get("evening_hour") or 21)):
+            try:
+                await evening_brief(worker, bot, owner)
+            except Exception as e:
+                stats["errors"].append(f"evening: {type(e).__name__}")
+
+    meta_set("topic_care_stamp", hour_key)
+    return stats
 
 
 STATUS_ICON = {"open": "🕓 waiting", "sent": "✅ replied",
@@ -2219,6 +2588,10 @@ async def command(event, cmd: str, args: list[str]) -> bool:
         await event.respond(status_card(), buttons=kb_status())
         return True
 
+    if cmd == "/topics":
+        await event.respond(topics_card())
+        return True
+
     if cmd in ("/discover", "/scan"):
         worker = WORKER[0]
         if worker is None:
@@ -2245,6 +2618,9 @@ async def command(event, cmd: str, args: list[str]) -> bool:
         mode = next((m for m in rest if m in ("all", "curated")), None)
         topic = next((int(x) for x in rest if x.isdigit()), None)
         if action == "add" and ref:
+            if source_blocked(ref):
+                await event.respond("🚫 That source is excluded by your settings.")
+                return True
             db().execute("insert or ignore into sources(ref, added) values (?,?)",
                          (ref, time.time()))
             if mode:
@@ -2976,6 +3352,13 @@ async def daily_loop(get_worker) -> None:
                         except Exception as e:
                             log(f"discover slot: {type(e).__name__}: {e}")
                         meta_set(skey, "1")
+                try:
+                    care = await topic_care(worker, BOT_REF[0],
+                                            OWNERS[0] if OWNERS else None)
+                    if care.get("filled"):
+                        log(f"topic care: filled {care['filled']}")
+                except Exception as e:
+                    log(f"topic care: {type(e).__name__}: {e}")
                 if (SET.get("checkin_enabled", True) and now.hour >= mhour
                         and meta_get("checkin_date") != today):
                     await post_checkin(worker, BOT_REF[0])
@@ -3036,7 +3419,7 @@ def opportunity_card(cats=("jobs", "internship"), hours: int = 24 * 7,
         return ui.card("💼 **Jobs & internships**", [
             "Nothing new this week yet.",
             "Tap 🔎 **Discover now** — I will scan Remotive, Arbeitnow, GitHub, "
-            "arXiv and more, then post the best finds as @SyncMirrorBot.",
+            "arXiv and more, then post the best finds here.",
         ], "Every item shows its source and a direct link.")
     out = []
     for cat, title, source, link, summary, ts in rows:
@@ -3077,7 +3460,7 @@ def latest_finds_card() -> str:
         return ui.card("🔎 **Latest finds**", [
             "Nothing new in the last three days.",
             "Tap 🔎 **Discover now** for a fresh scan."],
-            "Sources: Remotive · Arbeitnow · GitHub · Hacker News · arXiv · Dev.to")
+            "Sources: Remotive · Arbeitnow · GitHub · arXiv · Dev.to · tech news")
     out = []
     for cat, title, summary, source, link, ts in ms:
         when = dt.datetime.fromtimestamp(ts).strftime("%d %b")
@@ -3868,6 +4251,13 @@ async def handle_cb(event, bot, worker, owner_id: int) -> None:
         await event.edit(status_card(), buttons=kb_status())
         if SET["collect_enabled"] and worker is not None:
             asyncio.create_task(run_now(bot, worker, owner_id))
+        return
+    if act == "health":
+        await event.answer()
+        await event.edit(topics_card(),
+                         buttons=[[Button.inline("🔎 Discover now", b"as:discover"),
+                                   Button.inline("📚 Sources", b"as:sources")],
+                                  [Button.inline("⬅️ Menu", b"menu:home")]])
         return
     if act == "topics":
         await event.answer("Creating topics…")
