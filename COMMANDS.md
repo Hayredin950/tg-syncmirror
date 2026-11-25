@@ -101,7 +101,7 @@ syncmirror login --status
 /history             the last five days at a glance
 /ask <question>      ask anything (same as typing it in the chat)
 /style               your learned voice: profile and real reply examples
-/style learn         re-read your recent private chats and refresh your voice
+/style learn         re-read your private chats + class groups and refresh your voice
 /style reset         forget the learned voice and start over
 /style settings      answer length + emoji preference (also /voice)
 /memory              facts you asked me to remember

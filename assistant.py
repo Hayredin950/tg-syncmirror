@@ -209,6 +209,8 @@ def db() -> sqlite3.Connection:
     if _STORE is None:
         _STORE = sqlite3.connect(DB_FILE, check_same_thread=False)
         _STORE.execute("pragma journal_mode=wal")
+        _STORE.execute("pragma busy_timeout=8000")
+        _STORE.execute("pragma synchronous=normal")
         _STORE.executescript("""
         create table if not exists seen(hash text primary key, ts real);
         create table if not exists sources(
@@ -2307,11 +2309,10 @@ async def make_reply(text: str, mode: str = "draft", peer=None) -> dict:
             "react": "", "why": "template (no LLM key)"}
 
     sched = _schedule_answer(text)
-    if sched:
-        return {"reply": sched, "react": "", "why": "weekly schedule"}
-
+    fallback = {"reply": sched or base["reply"], "react": "",
+                "why": "weekly schedule" if sched else base["why"]}
     if not llm_ready():
-        return base
+        return fallback
     if mode == "auto_agent":
         persona = (
             "You are the owner's assistant, but you text exactly like a real "
@@ -2339,10 +2340,20 @@ async def make_reply(text: str, mode: str = "draft", peer=None) -> dict:
         "'How can I help you?', no 'Let's keep things respectful', no apologies "
         "for tone, no moralising. If they are rude, weird, sarcastic or "
         "joking, react the way a real friend would — blunt, dry, annoyed, "
-        "amused, dismissive — and mirror their level of profanity. For "
-        "example, to 'fuck you' a human might send '?? what did i do' or "
-        "'lol ok', not an apology. Short reactions are good; a one-word reply "
-        "is fine when that is what he would send. "
+        "amused, dismissive — and mirror their level of profanity. Answer "
+        "their exact claim, not with a generic comeback: to 'I'm your boss' "
+        "say 'you're not my boss lol' or 'boss of what?'; to 'don't you know "
+        "who you're talking to' say 'who? should i know you?' or 'tf you think "
+        "you are'; to 'you are junk' say 'you're the junk' or 'says who'. "
+        "Avoid 'says you', 'look who's talking' and 'lol ok' unless nothing "
+        "else fits. For "
+        "example, to 'fk u' a human might send 'wtf is wrong with u' or "
+        "'shut up lol', not an apology and not a fake 'fk u too'. Never "
+        "answer an insult with 'ok', 'lol ok', 'k' or silence — turn it back "
+        "naturally ('says you', 'look who's talking', 'you're the idiot'). "
+        "Vary your wording; do not reuse the same comeback every time. "
+        "Short reactions are good; a one-word reply is fine when that is what "
+        "he would send. "
         "His Amharic is written in Latin letters. Write mostly English and "
         "sprinkle only one or two Amharic words that appear in his examples "
         "(eshi, awo, aydelem, beka, nw, neber, yanten, ante, minim, yelem); "
@@ -2368,12 +2379,15 @@ async def make_reply(text: str, mode: str = "draft", peer=None) -> dict:
         user += f"Relevant memory (last 8 days):\n{memory[:1800]}\n\n"
     if history:
         user += f"Recent conversation with this person:\n{history}\n\n"
+    if sched:
+        user += ("Authoritative schedule (use these facts, phrase it "
+                 f"naturally, do not invent times):\n{sched}\n\n")
     user += f"Incoming message:\n{text[:1500]}"
     out = await llm_json(
-        system, user, base,
+        system, user, fallback,
         fast=(mode in ("auto", "auto_agent")),
         max_tokens=260,
-        temperature=0.45,
+        temperature=0.55 if mode in ("auto", "auto_agent") else 0.45,
     )
     react = (out.get("react") or "").strip()
     if react not in REACTION_SET:
@@ -2383,8 +2397,39 @@ async def make_reply(text: str, mode: str = "draft", peer=None) -> dict:
               "wow", "damn", "same", "fr", "true"}
     if react and reply.lower().strip(" .!") in filler:
         reply = ""                       # the reaction alone says it
+    weak = GENERIC_REPLIES
+    rude = re.search(
+        r"(?i)\b(f+u+c*k+|f+k+|fck|shit|bitch|asshole|idiot|dummy|"
+        r"stupid|junk|moron|dumb|retard|boss)\b", text)
+    if rude and (not reply or reply.lower().strip(" .!") in weak):
+        fix_system = (
+            "You are the owner, a real person, not an assistant. The other "
+            "person is insulting you or acting superior. Answer their exact "
+            "words, not with a generic comeback. Good shapes: to 'I'm your "
+            "boss' -> 'you're not my boss lol' or 'boss of what?'; to "
+            "'don't you know who you're talking to' -> 'who? should i know "
+            "you?' or 'tf you think you are'; to 'fk u' -> 'wtf did i do' or "
+            "'chill'; to 'you are junk' -> 'you're the junk' or 'says who'. "
+            "Never use: 'ok', 'lol ok', 'says you', 'look who's talking', "
+            "'shut up lol', 'wtf is wrong with u'. Never apologize. No "
+            "emojis. Reply with JSON only: "
+            '{"reply": "...", "react": "", "why": "one short line"}.'
+        )
+        fix_user = (
+            f"They wrote:\n{text[:800]}\n\n"
+            f"Your first reply was weak: {reply!r}\n"
+            "Write a real answer to what they said."
+        )
+        fix = await llm_json(
+            fix_system, fix_user,
+            {"reply": reply, "react": react, "why": "corrective retry"},
+            fast=True, max_tokens=160, temperature=0.7,
+        )
+        better = strip_emoji((fix.get("reply") or "").strip())[:600]
+        if better and better.lower().strip(" .!") not in weak:
+            reply, react = better, ""
     if not reply and (not react or mode not in ("auto", "auto_agent")):
-        reply = base["reply"]
+        reply = sched or base["reply"]
     return {"reply": reply, "react": react,
             "why": (out.get("why") or "drafted reply")[:200]}
 
@@ -4107,9 +4152,10 @@ async def command(event, cmd: str, args: list[str]) -> bool:
                 await event.respond("No linked account yet — I need your "
                                     "session to read your chats.")
                 return True
-            asyncio.create_task(learn_style(WORKER[0]))
-            await event.respond("🗣 Reading your recent private chats and "
-                                "learning your voice. I will report here.")
+            asyncio.create_task(learn_all_style(WORKER[0]))
+            await event.respond("🗣 Reading your private chats and class "
+                                "groups, learning how you and your people "
+                                "talk. I will report here.")
             return True
         if sub in ("reset", "forget", "clear"):
             db().execute("delete from style_pairs")
@@ -4797,7 +4843,7 @@ async def daily_loop(get_worker) -> None:
                     meta_set("brief_date", today)
                 if meta_get("style_learn_date") != today:
                     try:
-                        await learn_style(worker)
+                        await learn_all_style(worker)
                     except Exception as e:
                         log(f"style daily: {type(e).__name__}: {e}")
                 for slot in (SET.get("discover_hours") or [8, 17]):
@@ -5087,6 +5133,33 @@ _STYLE_WORDS = re.compile(
     r"sub|dub|series|movie|film)\b")
 
 
+_RUDE_RE = re.compile(
+    r"(?i)\b(f+u+c*k+|f+k+|fck|shit|idiot|dummy|stupid|junk|moron|dumb|"
+    r"retard|stfu|shut up|boss|bitch|asshole|pervert)\b")
+
+
+GENERIC_REPLIES = {
+    "ok", "lol ok", "k", "okay", "sure", "lol", "haha", "np", "lmao",
+    "true", "same", "says you", "look who's talking", "you're the idiot",
+    "shut up lol", "wtf is wrong with u", "what's your problem man",
+    "tf did i do",
+}
+
+
+_AMH_LATIN = re.compile(
+    r"(?i)\b(eshi|awo|aydelem|aydelehum|beka|nw|neber|new|yene|ante|"
+    r"anteh|minim|yanten|yelem|alagegnewm|teh|seto|felge|reschew|"
+    r"lekelhalew|eyew|eski|endezi|keza|yegna|negn|melkam|dehna|"
+    r"tadesse|mekonnen|teyakews|mnshe|shikor|wedi|wusha|gommen|"
+    r"ibakih|yikirta|enkuan|des|bil|albe|yemil|yemilew)\b")
+
+
+_CODEY = re.compile(
+    r"(?i)(^|\s)(cd|npm|npx|pnpm|yarn|git|docker|sudo|python3?|pip3?|node|"
+    r"curl|ssh|prisma|tsx|vite|wrangler|systemctl|apt|brew)\s|"
+    r"--[a-z]|&&|\|\||\.env\b|/api/|\b\w+=\S+|=>|[{};]")
+
+
 def _style_ok(text: str, max_words: int = 60, min_words: int = 2) -> bool:
     """True only for a real, personal message the owner would write."""
     t = " ".join((text or "").split())
@@ -5095,6 +5168,8 @@ def _style_ok(text: str, max_words: int = 60, min_words: int = 2) -> bool:
     if len(t.split()) > max_words:
         return False
     if _STYLE_JUNK.search(t) or _STYLE_WORDS.search(t):
+        return False
+    if _CODEY.search(t):
         return False
     if t.count("_") >= 4 or t.count(".") >= 6:
         return False
@@ -5139,13 +5214,7 @@ def style_profile_text(outgoing: list[str]) -> str:
         return ", ".join(f"“{k}”" for k, _ in counter.most_common(n)
                          if len(k) <= limit) or "—"
 
-    amh_latin = re.compile(
-        r"(?i)\b(eshi|awo|aydelem|aydelehum|beka|nw|neber|new|yene|ante|"
-        r"anteh|minim|yanten|yelem|alagegnewm|teh|seto|felge|reschew|"
-        r"lekelhalew|eyew|eski|endezi|keza|yegna|negn|melkam|dehna|"
-        r"tadesse|mekonnen|teyakews|mnshe|shikor|wedi|wusha|gommen|"
-        r"ibakih|yikirta|enkuan|des|bil|albe|yemil|yemilew)\b")
-    amh_latin_hits = len(amh_latin.findall(joined))
+    amh_latin_hits = len(_AMH_LATIN.findall(joined))
     emoji_share = len(emojis) / max(1, len(texts))
     if emoji_share >= 0.5:
         emoji_line = "often"
@@ -5169,6 +5238,41 @@ def style_profile_text(outgoing: list[str]) -> str:
         f"Frequent phrases: {_top(phrases, 8, 34)}.",
         f"Tone: {style_directive()}",
     ])[:1400]
+
+
+def group_profile_text(texts: list[str]) -> str:
+    """How people in his class groups talk, for tone only."""
+    texts = [t.strip() for t in texts if _group_style_ok(t)]
+    if len(texts) < 8:
+        return ""
+    joined = "\n".join(texts)
+    lens = [len(t.split()) for t in texts]
+    avg = sum(lens) / len(lens)
+    emoji_re = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF]")
+    emojis = collections.Counter(emoji_re.findall(joined))
+    amh = len(_AMH_LATIN.findall(joined))
+    phrases = collections.Counter()
+    for t in texts:
+        words = re.findall(r"[a-zA-Z']+", t.lower())
+        for i in range(len(words) - 2):
+            phrases[" ".join(words[i:i + 3])] += 1
+    top = ", ".join(f"\u201c{k}\u201d" for k, _ in phrases.most_common(10)
+                    if len(k) <= 34) or "\u2014"
+    emoji_share = len(emojis) / max(1, len(texts))
+    emoji_line = ("often" if emoji_share >= 0.4 else
+                  "sometimes" if emoji_share >= 0.15 else "rarely")
+    if emojis:
+        emoji_line += " (" + " ".join(e for e, _ in emojis.most_common(6)) + ")"
+    return "\n".join([
+        f"Class-group talk: about {avg:.0f} words "
+        f"(range {min(lens)}\u2013{max(lens)}).",
+        f"Uses emojis {emoji_line}.",
+        "Language: English"
+        + (" mixed with Amharic in Latin script"
+           if amh >= 3 else "") + ".",
+        f"Frequent phrases: {top}.",
+        "Vibe: casual, joking, direct, mixes English and Amharic, no formality.",
+    ])[:1200]
 
 
 async def learn_style(worker, max_peers: int = 60,
@@ -5257,6 +5361,103 @@ async def learn_style(worker, max_peers: int = 60,
     return stats
 
 
+GROUP_STYLE_CHATS = (-1002943630631, -1002090868522, -1002079846817)
+
+_ANNOUNCE = re.compile(
+    r"(?i)^(from\s+\w+:|reminder:|to all\b|department wants|please share|"
+    r"announcement\b|kindly share|dear\b|those that|if there.s anyone|"
+    r"notice\b|update\b|#|\*|\u2757|\u26a0|\U0001F6A8)")
+_CLASSY = re.compile(
+    r"(?i)\b(deadline|resubmit|google classroom|netacad|attendance|"
+    r"registered|registration|department|announcement|submission|"
+    r"assignment|dorm|portal|tin|semester|course|section\s+\d|"
+    r"group work|project topics)\b")
+
+
+def _group_style_ok(text: str) -> bool:
+    t = " ".join((text or "").split())
+    if not _style_ok(t, 25, 2):
+        return False
+    if _ANNOUNCE.search(t):
+        return False
+    if _CLASSY.search(t) and len(t.split()) > 6:
+        return False
+    if t.count("@") >= 2 or t.count("#") >= 1:
+        return False
+    ethiopic = len(re.findall(r"[\u1200-\u137F]", t))
+    if ethiopic > max(2, len(t) * 0.15):
+        return False
+    return True
+
+
+async def learn_group_style(worker, chat_ids=None, per_chat: int = 4000,
+                            max_pairs_per_chat: int = 500) -> dict:
+    """Read each class group end to end and learn how people talk there."""
+    stats = {"chats": 0, "messages": 0, "kept": 0, "pairs": 0, "errors": []}
+    if worker is None:
+        return stats
+    all_texts: list[str] = []
+    for cid in (chat_ids or GROUP_STYLE_CHATS):
+        try:
+            ent = await worker.get_entity(cid)
+        except Exception as e:
+            stats["errors"].append(f"{cid}: {type(e).__name__}")
+            continue
+        msgs = []
+        try:
+            async for m in worker.iter_messages(ent, limit=per_chat):
+                if (m.raw_text or "").strip():
+                    msgs.append(m)
+        except Exception as e:
+            stats["errors"].append(f"{cid} read: {type(e).__name__}")
+            if not msgs:
+                continue
+        msgs.sort(key=lambda m: m.id)      # oldest first
+        stats["chats"] += 1
+        chat_pairs = 0
+        prev = None
+        for m in msgs:
+            stats["messages"] += 1
+            if getattr(m, "fwd_from", None):
+                prev = None
+                continue
+            text = (m.raw_text or "").strip()
+            if not _group_style_ok(text):
+                continue
+            stats["kept"] += 1
+            all_texts.append(text)
+            sender = getattr(m, "sender_id", None) or getattr(m, "from_id", None)
+            if prev and prev[0] != sender:
+                a = getattr(prev[1], "date", None)
+                b = getattr(m, "date", None)
+                if (a is None or b is None
+                        or (b - a).total_seconds() <= 1800):
+                    if style_pair_add(f"group:{cid}", prev[2], text,
+                                      b.timestamp() if b else time.time()):
+                        stats["pairs"] += 1
+                        chat_pairs += 1
+                        if chat_pairs >= max_pairs_per_chat:
+                            prev = (sender, m, text)
+                            continue
+            prev = (sender, m, text)
+        await asyncio.sleep(0.3)
+    profile = group_profile_text(all_texts)
+    if profile:
+        meta_set("group_profile", profile)
+    meta_set("group_style_stats", json.dumps(stats, ensure_ascii=False))
+    meta_set("group_style_date", dt.date.today().isoformat())
+    log(f"group style learned: chats={stats['chats']} "
+        f"msgs={stats['messages']} kept={stats['kept']} pairs={stats['pairs']}")
+    return stats
+
+
+async def learn_all_style(worker) -> dict:
+    """Owner DMs first, then the class groups, so the voice keeps both."""
+    dm = await learn_style(worker)
+    groups = await learn_group_style(worker)
+    return {"dm": dm, "groups": groups}
+
+
 async def style_bootstrap(get_worker) -> None:
     """Learn the owner's voice once a day, in the background, without blocking."""
     await asyncio.sleep(20)
@@ -5267,7 +5468,7 @@ async def style_bootstrap(get_worker) -> None:
         today = dt.date.today().isoformat()
         if meta_get("style_learn_date") == today:
             return
-        await learn_style(worker)
+        await learn_all_style(worker)
     except Exception as e:
         log(f"style bootstrap: {type(e).__name__}: {e}")
 
@@ -5279,10 +5480,14 @@ def style_examples(query: str, limit: int = 4) -> list:
     if not rows:
         return []
     qt = _style_tokens(query)
+    rude_q = bool(_RUDE_RE.search(query or ""))
     scored = []
     for incoming, reply in rows:
         score = (len(qt & _style_tokens(incoming)) * 2
                  + len(qt & _style_tokens(reply)))
+        if rude_q and (_RUDE_RE.search(incoming or "")
+                       or _RUDE_RE.search(reply or "")):
+            score += 50                 # show real banter for a rude message
         scored.append((score, incoming, reply))
     scored.sort(key=lambda x: x[0], reverse=True)
     picked = [x[1:] for x in scored if x[0] > 0][:limit]
@@ -5293,14 +5498,20 @@ def style_examples(query: str, limit: int = 4) -> list:
 
 def style_context(query: str, limit: int = 4) -> str:
     profile = (meta_get("style_profile") or "").strip()
+    group = (meta_get("group_profile") or "").strip()
     pairs = style_examples(query, limit)
     parts = []
     if profile:
         parts.append("Owner's writing style:\n" + profile)
+    if group:
+        parts.append("How people in his class groups talk (tone only):\n"
+                     + group)
     if pairs:
-        lines = ["Real replies he wrote — imitate only tone, length and "
-                 "language; never copy their content:"]
+        lines = ["Real exchanges from his chats — imitate only tone, length "
+                 "and language; never copy their content:"]
         for incoming, reply in pairs:
+            incoming = re.sub(r"@\w+", "@…", incoming or "")
+            reply = re.sub(r"@\w+", "@…", reply or "")
             lines.append(f"• They wrote: {ui.clip(incoming, 220)}\n"
                          f"  He replied: {ui.clip(reply, 260)}")
         parts.append("\n".join(lines))
@@ -5312,23 +5523,32 @@ def peer_history(peer) -> str:
         return ""
     rows = db().execute(
         "select incoming,reply,status from drafts where peer=? "
-        "and reply!='' order by ts desc limit 4", (str(peer),)).fetchall()
+        "and reply!='' order by ts desc limit 8", (str(peer),)).fetchall()
     lines = []
     for incoming, reply, status in reversed(rows):
+        if reply.lower().strip(" .!") in GENERIC_REPLIES:
+            continue                 # do not teach the model its own filler
         lines.append(f"Them: {ui.clip(incoming, 240)}\n"
                      f"Him: {ui.clip(reply, 280)}")
-    return "\n".join(lines)[:1200]
+    return "\n".join(lines[-4:])[:1200]
 
 
 def voice_card() -> str:
     profile = (meta_get("style_profile") or "").strip()
-    pairs = db().execute("select count(*) from style_pairs").fetchone()[0]
+    dm_pairs = db().execute(
+        "select count(*) from style_pairs where peer not like 'group:%'"
+    ).fetchone()[0]
+    group_pairs = db().execute(
+        "select count(*) from style_pairs where peer like 'group:%'"
+    ).fetchone()[0]
     learned = meta_get("style_learn_date") or "not yet"
     lines = [profile or ("Not learned yet. I will read your recent private "
-                         "chats and copy your voice."),
-             f"**{pairs}** real reply example(s) · last learned: {learned}"]
+                         "chats and class groups and copy your voice."),
+             f"**{dm_pairs}** real DM repl{'y' if dm_pairs == 1 else 'ies'} · "
+             f"**{group_pairs}** group exchange(s) · last learned: {learned}"]
     return ui.card("🗣 **Your voice**", lines,
-                   "`/style learn` refreshes · `/style reset` forgets")
+                   "`/style learn` refreshes DMs + class groups · "
+                   "`/style reset` forgets")
 
 
 def memory_add(text: str) -> bool:
