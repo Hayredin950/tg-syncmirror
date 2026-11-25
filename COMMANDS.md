@@ -84,6 +84,7 @@ syncmirror login --status
 /feed topic ml 123   manual topic id for a category
 /feed every 300      poll interval in seconds
 /feed now            read the sources once, right now
+/feed field on|off   keep job/internship posts to software, AI and ML roles
 /sources add @chan   watch a channel or group (also a t.me link, -100… id, or `dm`)
 /sources remove @chan | /sources list
 /topics              every topic, what keeps it alive, and when it last posted
@@ -94,11 +95,15 @@ syncmirror login --status
 /checkin             send today's agenda + one-tap actions to your DM
 
 /drafts              every waiting DM draft, tap one to review and send
+/waiting             who wrote and has not been answered yet (alias /unanswered)
 /today               journal of what happened in your Telegram today
 /yesterday           journal of yesterday
 /history             the last five days at a glance
 /ask <question>      ask anything (same as typing it in the chat)
-/style               answer length + emoji preference
+/style               your learned voice: profile and real reply examples
+/style learn         re-read your recent private chats and refresh your voice
+/style reset         forget the learned voice and start over
+/style settings      answer length + emoji preference (also /voice)
 /memory              facts you asked me to remember
 /remember <fact>     keep a fact for future answers and drafts
 /forget <text>       remove a fact (`/forget all` clears them)

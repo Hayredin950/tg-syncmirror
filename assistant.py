@@ -24,6 +24,7 @@ LLM:       LLM_API_KEY / LLM_BASE_URL / LLM_MODEL in .env (optional)
 from __future__ import annotations
 
 import asyncio
+import collections
 import datetime as dt
 import hashlib
 import html as html_lib
@@ -76,9 +77,15 @@ CAT_LABEL = {
 
 DEFAULT_PREFS = {
     "jobs": ["job", "vacancy", "vacancies", "position", "hiring", "we are hiring",
-             "salary", "full-time", "part-time", "remote", "onsite", "apply"],
+             "salary", "full-time", "part-time", "remote", "onsite", "apply",
+             "developer", "engineer", "web developer", "frontend", "backend",
+             "full stack", "mobile developer", "flutter", "android", "ios",
+             "ai engineer", "ml engineer", "data scientist", "data engineer",
+             "devops", "cybersecurity", "qa engineer", "software developer"],
     "internship": ["intern", "internship", "interns", "graduate program",
-                   "trainee", "summer program"],
+                   "trainee", "summer program", "software intern",
+                   "developer intern", "web intern", "mobile intern",
+                   "flutter intern", "qa intern", "devops intern"],
     "ml": ["machine learning", "ml engineer", "data science", "data scientist",
            "scikit", "xgboost", "feature engineering"],
     "ai": ["artificial intelligence", " ai ", "llm", "gpt", "agent", "prompt",
@@ -93,11 +100,13 @@ DEFAULT_SETTINGS = {
     "dm_enabled": False,
     "dm_mode": "draft",          # off | draft | auto_agent | auto | notify
     "dm_signature": "— By @SyncMirrorBot · he replies when he is available",
-    "cooldown_min": 10,          # per person (auto-reply pacing)
+    "cooldown_min": 0,           # per person; 0 = answer every burst
     "daily_cap": 25,             # drafts/replies per day
     "burst_seconds": 25,         # wait this long after the last message
     "burst_max_wait": 120,       # never hold a burst longer than this
     "burst_max_msgs": 15,        # messages merged into one reply
+    "auto_burst_seconds": 4,     # auto-replies wait only this long for a burst
+    "auto_burst_max_wait": 12,   # ...and never hold one longer than this
     "flush_concurrency": 3,      # bursts answered in parallel across people
     "catchup_max_posts": 20,     # posts recovered after a long offline gap
     "collect_enabled": False,
@@ -109,6 +118,7 @@ DEFAULT_SETTINGS = {
     "sources": [],               # ["@chan", "-100…", "dm"]
     "prefs": dict(DEFAULT_PREFS),
     "min_score": 1,
+    "tech_only_jobs": True,      # jobs/internships must be software, AI or ML
     "topic_alias": {"ml": "ai", "dl": "ai", "campus": "class",
                     "scholarship": "internship"},
     "chat_enabled": True,        # answer free-text questions in DM
@@ -221,6 +231,12 @@ def db() -> sqlite3.Connection:
             status text default 'open', ts real, inbox_msg_id integer);
         create table if not exists memory(
             id integer primary key autoincrement, text text unique, ts real);
+        create table if not exists feed_memory(
+            id integer primary key autoincrement, cat text, source text,
+            text text, link text, ts real, hash text unique);
+        create table if not exists style_pairs(
+            id integer primary key autoincrement, peer text, incoming text,
+            reply text, ts real, hash text unique);
         create table if not exists activity(
             id integer primary key autoincrement, ts real, kind text,
             source text, title text, text text, link text);
@@ -234,7 +250,7 @@ def db() -> sqlite3.Connection:
             peer text primary key, mode text, note text, ts real);
         create table if not exists dm_queue(
             id integer primary key autoincrement, peer text, user_name text,
-            kind text, body text, ts real);
+            kind text, body text, ts real, msg_id integer);
         create table if not exists dm_seen(
             peer text, msg_id integer, ts real, primary key(peer, msg_id));
         create table if not exists meta(k text primary key, v text);
@@ -243,6 +259,9 @@ def db() -> sqlite3.Connection:
         dcols = {r[1] for r in _STORE.execute("pragma table_info(drafts)")}
         if "inbox_msg_id" not in dcols:
             _STORE.execute("alter table drafts add column inbox_msg_id integer")
+        qcols = {r[1] for r in _STORE.execute("pragma table_info(dm_queue)")}
+        if "msg_id" not in qcols:
+            _STORE.execute("alter table dm_queue add column msg_id integer")
         for col, decl in (("mode", "text default 'curated'"), ("topic", "integer")):
             if col not in cols:
                 _STORE.execute(f"alter table sources add column {col} {decl}")
@@ -289,7 +308,7 @@ def llm_ready() -> bool:
     return bool(os.environ.get("LLM_API_KEY", "").strip())
 
 
-def _llm_call(payload: dict) -> dict:
+def _llm_call(payload: dict, timeout: float = 45) -> dict:
     base = os.environ.get("LLM_BASE_URL", "https://api.openai.com/v1").rstrip("/")
     key = os.environ.get("LLM_API_KEY", "").strip()
     req = urllib.request.Request(
@@ -298,37 +317,48 @@ def _llm_call(payload: dict) -> dict:
         headers={"Content-Type": "application/json",
                  "Authorization": f"Bearer {key}"},
     )
-    with urllib.request.urlopen(req, timeout=45) as r:
+    with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read().decode())
 
 
-async def llm_json(system: str, user: str, fallback: dict) -> dict:
-    """A JSON answer from the model, or `fallback` when there is no key."""
+async def llm_json(system: str, user: str, fallback: dict, *,
+                   fast: bool = False, max_tokens: int | None = None,
+                   temperature: float = 0.2) -> dict:
+    """A JSON answer from the model, or `fallback` when there is no key.
+
+    `fast=True` is for live auto-replies: one short attempt, one fallback
+    model, no long backoff. A late reply is worse than a simple one.
+    """
     if not llm_ready():
         return fallback
     payload = {
         "model": os.environ.get("LLM_MODEL", "gpt-4o-mini"),
-        "temperature": 0.2,
+        "temperature": temperature,
+        "max_tokens": max_tokens or 700,
         "response_format": {"type": "json_object"},
         "messages": [{"role": "system", "content": system},
                      {"role": "user", "content": user}],
     }
     models = [payload["model"]]
-    for m in ("gemini-flash-lite-latest", "gemini-3.5-flash-lite"):
+    fallbacks = (("gemini-flash-lite-latest", "gemini-3.5-flash-lite") if fast
+                 else ("gemini-flash-lite-latest", "gemini-3.5-flash-lite"))
+    for m in fallbacks:
         if m not in models:
             models.append(m)
+    attempts = 3 if fast else 5
     last = None
-    for attempt in range(5):
+    for attempt in range(attempts):
         payload["model"] = models[min(attempt, len(models) - 1)]
         try:
-            out = await asyncio.to_thread(_llm_call, payload)
+            out = await asyncio.to_thread(
+                _llm_call, payload, 20 if fast else 45)
             text = out["choices"][0]["message"]["content"]
             data = json.loads(text[text.index("{"): text.rindex("}") + 1])
             return data if isinstance(data, dict) else fallback
         except Exception as e:
             last = e
-            if attempt < 4:
-                await asyncio.sleep(1.5 * (attempt + 1))
+            if attempt < attempts - 1:
+                await asyncio.sleep(0.4 if fast else 1.5 * (attempt + 1))
     log(f"llm failed: {type(last).__name__}: {last}")
     return fallback
 
@@ -485,6 +515,7 @@ async def analyse(text: str) -> dict:
     base.update({"category": cat, "score": score, "hint": words})
     if not llm_ready():
         return base
+    profile = (SET.get("profile") or "").strip()
     system = (
         "You classify Telegram posts for a personal feed. Reply with JSON only: "
         '{"keep": true|false, "category": "jobs|internship|scholarship|ml|ai|dl|media|other", '
@@ -492,9 +523,19 @@ async def analyse(text: str) -> dict:
         '"tags": ["max","4"], "score": 0-10}. '
         "keep=false for ads, crypto spam, giveaways, politics, memes or anything "
         "that is not a job, internship, scholarship, course, paper, tool, learning "
-        "resource or entertainment post."
+        "resource or entertainment post. "
+        "The owner is a software engineer, full-stack developer and AI/ML "
+        "enthusiast. For jobs and internships, keep only roles in web, mobile "
+        "app development, software engineering, full-stack, backend, frontend, "
+        "AI, ML, data science/engineering, cloud, DevOps, cybersecurity, QA, "
+        "embedded, or other computer-science / software-engineering fields. "
+        "Set keep=false and score=0 for "
+        "healthcare, nursing, medicine, cashier, front desk, reception, sales, "
+        "marketing, accounting, finance, driving, clerical, hospitality or any "
+        "other unrelated field, even when the post is a real vacancy."
     )
-    user = (f"Preferences: {json.dumps(SET.get('prefs') or DEFAULT_PREFS)}\n"
+    user = ((f"Owner profile:\n{profile[:1200]}\n\n" if profile else "")
+            + f"Preferences: {json.dumps(SET.get('prefs') or DEFAULT_PREFS)}\n"
             f"Keyword hint: {cat} ({score})\n\nPost:\n{text[:3500]}")
     out = await llm_json(system, user, base)
     merged = dict(base)
@@ -1219,10 +1260,28 @@ async def _collect_once(bot, worker, limit_per_source: int = 40,
                     mark_seen(keys)
                     new_last = msg.id
                     continue
+                raw = msg.raw_text or ""
+                guess, _, _ = keyword_cat(raw)
+                if guess not in ("jobs", "internship"):
+                    src_hint = norm(f"{ref} {title}")
+                    if any(w in src_hint for w in
+                           ("job", "vacanc", "hiring", "career", "employ")):
+                        guess = "jobs"
+                if field_reject_reason(raw, guess):
+                    stats["skipped"] += 1
+                    new_last = msg.id
+                    log(f"field filter: non-tech role · {ref}/{msg.id}")
+                    continue
                 reply_to = fixed_topic or (topics or {}).get("class")
                 try:
                     how = await post_by_bot(worker, ent, msg, ref, title,
                                              reply_to)
+                    mem_cat = ("islamic" if reply_to == (topics or {}).get("islamic")
+                               else "media" if reply_to == (topics or {}).get("media")
+                               else "tech" if reply_to == (topics or {}).get("tech")
+                               else "class")
+                    feed_memory_add(mem_cat, title, raw,
+                                    post_link(msg, ref) or "")
                     mark_seen(keys)
                     new_last = msg.id
                     stats["forwarded"] += 1
@@ -1271,6 +1330,12 @@ async def _collect_once(bot, worker, limit_per_source: int = 40,
                 stats["skipped"] += 1
                 new_last = msg.id
                 continue          # only the movie channels he picked, nothing else
+            reason = field_reject_reason(msg.raw_text or "", cat)
+            if reason:
+                stats["skipped"] += 1
+                new_last = msg.id
+                log(f"field filter: {reason} · {ref}/{msg.id}")
+                continue
             if recent_title_dup(info.get("title") or ""):
                 stats["dup"] += 1
                 new_last = msg.id
@@ -1280,6 +1345,7 @@ async def _collect_once(bot, worker, limit_per_source: int = 40,
             try:
                 how = await post_by_bot(worker, ent, msg, ref, title,
                                          reply_to)
+                feed_memory_add(cat, title, body, link or "")
                 db().execute(
                     "insert into matches(cat,title,summary,source,link,ts) "
                     "values (?,?,?,?,?,?)",
@@ -1331,43 +1397,157 @@ AI_WORDS = ("ai", "llm", "machine learning", "deep learning", "neural",
 LEARN_WORDS = ("tutorial", "guide", "learn", "course", "beginner",
                "introduction", "explained", "handbook", "roadmap",
                "how to", "cheat sheet", "crash course")
-CS_WORDS = ("software", "developer", "engineer", "data", "python", "backend",
-            "frontend", "web", "devops", "cloud", "machine learning", "ml",
-            "artificial intelligence", "ai", "qa", "mobile", "android",
-            "full stack", "fullstack", "react", "node", "java", "golang",
-            "security", "database", "sql", "analyst", "programmer",
-            "computer science", "informatics", "test automation", "sre",
-            "platform", "api", "javascript", "typescript", "rust", "c++")
-NON_CS_WORDS = ("heating", "mechanical", "electrical", "civil engineer",
-                "construction", "nurse", "physician", "sales", "marketing",
-                "recruiter", "accountant", "bookkeep", "office assistant",
-                "content reviewer", "customer support", "warehouse", "driver",
-                "teacher", "tutor", "chef", "cleaner", "legal", "tax",
-                "kundenbetreuung", "kundenberatung", "vertrieb", "pflege",
-                "fahrer", "lager", "verkauf", "buchhaltung", "empfang",
-                "assistenz", "drohnen", "trainingsmanagement", "support",
-                "customer care", "call center", "rezeption", "sachbearbeit")
-STRONG_CS_TITLES = ("software", "developer", "entwickler", "programmer",
-                    "programmierer", "data engineer", "data scientist",
-                    "data analyst", "python", "backend", "frontend", "web",
-                    "devops", "cloud", "machine learning", "ml engineer",
-                    " ai ", "qa engineer", "test automation", "mobile",
-                    "android", "ios", "full stack", "fullstack", "react",
-                    "node", "java", "golang", "rust", "security engineer",
-                    "database", "sql", "informatik", "computer science",
-                    "sre", "platform engineer")
+CS_WORDS = (
+    # software / web
+    "software", "developer", "engineer", "programmer", "full stack",
+    "fullstack", "full-stack", "frontend", "front end", "backend", "back end",
+    "web", "website", "web developer", "web engineer", "html", "css",
+    "javascript", "typescript", "react", "react native", "next.js", "vue",
+    "angular", "node", "node.js", "express", "django", "flask", "laravel",
+    "php", "wordpress", "shopify", "ruby", "rails", "api", "rest", "graphql",
+    # mobile
+    "mobile", "mobile app", "app developer", "android", "ios", "flutter",
+    "swift", "kotlin", "dart", "xamarin", "ionic", "react native",
+    # ai / ml / data
+    "machine learning", "ml", "mlops", "deep learning", "neural",
+    "data science", "data scientist", "data engineer", "data analyst",
+    "artificial intelligence", "ai", "nlp", "natural language",
+    "computer vision", "llm", "generative ai", "prompt engineer",
+    "robotics", "pytorch", "tensorflow", "keras", "scikit",
+    # cs / it / infrastructure
+    "computer science", "informatics", "information technology",
+    "it officer", "it support", "it technician", "ict", "helpdesk",
+    "system administrator", "network administrator", "database administrator",
+    "dba", "systems engineer", "network engineer", "cloud", "devops", "sre",
+    "site reliability", "platform engineer", "security engineer",
+    "cybersecurity", "cyber security", "information security",
+    "penetration tester", "qa", "quality assurance", "test automation",
+    "tester", "automation engineer", "embedded", "firmware",
+    "game developer", "unity", "unreal", "blockchain", "web3",
+    "smart contract", "database", "sql", "python", "java", "golang", "rust",
+    "c++", "c#", ".net", "scala", "erp", "sap", "salesforce", "ui/ux",
+    "solutions architect", "software architect", "technical support engineer",
+    "computer operator",
+)
+
+NON_CS_WORDS = (
+    # health / care
+    "nurse", "nursing", "physician", "medical", "medicine", "hospital",
+    "clinic", "health", "patient", "pharmac", "pharmacy", "dentist", "dental",
+    "midwife", "laboratory", "lab technician", "radiolog", "surgeon",
+    "physiotherap", "nutrition", "veterinar", "psycholog", "counsel",
+    # office / service / sales
+    "sales", "marketing", "recruiter", "human resource", "hr officer",
+    "accountant", "accounting", "auditor", "finance", "banking", "teller",
+    "loan officer", "insurance", "bookkeep", "office assistant",
+    "content reviewer", "customer support", "customer service",
+    "customer care", "front desk", "reception", "receptionist", "secretary",
+    "clerk", "admin assistant", "administration assistant", "data entry",
+    "data collector", "enumerator", "call center", "call operator",
+    "warehouse", "store keeper", "storekeeper", "inventory", "procurement",
+    "purchasing", "supply chain", "logistics", "dispatcher", "driver",
+    "travel agent", "tourism", "hotel", "restaurant", "kitchen", "food",
+    "butcher", "baker", "chef", "cook", "waiter", "waitress", "barista",
+    "housekeep", "laundry", "janitor", "cleaner", "gardener", "security guard",
+    "guard", "mechanic", "plumb", "electrician", "welder", "carpenter",
+    "mason", "tailor", "hairdress", "beautician", "real estate", "property",
+    "legal", "lawyer", "paralegal", "compliance", "tax", "customs",
+    "immigration", "social work", "field officer", "program officer",
+    "project officer", "monitoring and evaluation", "m&e", "surveyor",
+    # education / other fields
+    "teacher", "tutor", "lecturer", "trainer", "instructor",
+    # engineering / science outside computing
+    "heating", "mechanical", "electrical", "civil engineer", "construction",
+    "structural", "chemical engineer", "industrial engineer",
+    "agricultural", "environmental", "geolog", "mining", "petroleum",
+    # german postings
+    "kundenbetreuung", "kundenberatung", "vertrieb", "pflege", "fahrer",
+    "lager", "verkauf", "buchhaltung", "empfang", "assistenz", "drohnen",
+    "trainingsmanagement", "support", "rezeption", "sachbearbeit",
+)
+
+STRONG_CS_TITLES = (
+    # software / web
+    "software", "software engineer", "software developer",
+    "software engineering", "developer", "programmer", "web", "website",
+    "web developer", "web engineer", "frontend", "front end", "backend",
+    "back end", "full stack", "fullstack", "full-stack", "javascript",
+    "typescript", "react", "react native", "next.js", "vue", "angular",
+    "node", "node.js", "django", "flask", "laravel", "php", "wordpress",
+    "shopify", "ruby", "rails", "api", "graphql",
+    # mobile
+    "mobile", "mobile app", "app developer", "android", "ios", "flutter",
+    "swift", "kotlin", "dart", "xamarin", "ionic",
+    # ai / ml / data
+    "machine learning", "ml engineer", "mlops", "deep learning",
+    "data engineer", "data scientist", "data analyst", "data science",
+    "ai engineer", "artificial intelligence", " ai ", "nlp",
+    "natural language", "computer vision", "llm", "generative ai",
+    "prompt engineer", "robotics", "pytorch", "tensorflow",
+    # cs / it / infrastructure
+    "computer science", "computer engineer", "informatics",
+    "information technology", "it officer", "it support", "it technician",
+    "ict", "helpdesk", "system administrator", "network administrator",
+    "database administrator", "dba", "systems engineer", "network engineer",
+    "cloud", "devops", "sre", "site reliability", "platform engineer",
+    "security engineer", "cybersecurity", "cyber security",
+    "information security", "penetration tester", "qa", "qa engineer",
+    "quality assurance", "test automation", "tester", "automation engineer",
+    "embedded", "firmware", "game developer", "unity", "unreal",
+    "blockchain", "web3", "smart contract", "database", "sql", "python",
+    "java", "golang", "rust", "c++", "c#", ".net", "scala", "erp", "sap",
+    "salesforce", "ui/ux", "solutions architect", "software architect",
+    "technical support engineer", "computer operator",
+)
+
 TECH_CATEGORIES = ("software-dev", "data", "devops", "qa", "product",
                    "design", "science", "engineering")
 
 
+def _term_hit(low: str, term: str) -> bool:
+    """Word-safe match, so 'trust' is not 'rust' and 'biosphere' is not 'ios'."""
+    t = (term or "").strip().lower()
+    if not t:
+        return False
+    return re.search(r"(?<![a-z0-9+#])" + re.escape(t) + r"(?![a-z0-9+#])",
+                     low) is not None
+
+
 def _is_cs_role(title: str, tags: str = "", strict: bool = False) -> bool:
-    low_title = f" {title.lower()} "
-    if any(w in low_title for w in NON_CS_WORDS):
+    low_title = norm(title)
+    # "Software Engineer at HealthTech" is still a tech role
+    if any(_term_hit(low_title, w) for w in STRONG_CS_TITLES):
+        return True
+    if any(_term_hit(low_title, w) for w in NON_CS_WORDS):
         return False
     if strict:
-        return any(w in low_title for w in STRONG_CS_TITLES)
-    text = f"{low_title}{(tags or '').lower()} "
-    return any(w in text for w in CS_WORDS)
+        return False
+    text = norm(f"{title} {tags or ''}")
+    return any(_term_hit(text, w) for w in CS_WORDS)
+
+
+def field_reject_reason(text: str, cat: str) -> str:
+    """Reject jobs outside the owner's field (software / AI / ML).
+
+    The LLM is helpful but not enough on its own: a hospital cashier advert is
+    still "a job". This gate looks at the role line first, then the body, and
+    requires an actual software/tech signal before a jobs or internship post
+    may reach the feed.
+    """
+    if cat not in ("jobs", "internship") or not SET.get("tech_only_jobs", True):
+        return ""
+    raw = text or ""
+    head = " ".join(clean_lines(raw)[:4])[:260] or raw[:260]
+    if _is_cs_role(head, raw, strict=True):
+        return ""
+    low_head = norm(head)
+    bad = next((w for w in NON_CS_WORDS if _term_hit(low_head, w)), "")
+    if bad:
+        return f"non-tech role ({bad})"
+    low_body = norm(raw)
+    if any(_term_hit(low_body, w) for w in STRONG_CS_TITLES):
+        return ""
+    return "no software/AI role"
 
 
 def _http(url: str, timeout: float = 12, headers: dict | None = None) -> bytes:
@@ -1751,6 +1931,10 @@ async def discover_once(worker, force: bool = False, report=None) -> dict:
         topic = topic_for(cat)
         if not topic:
             continue
+        if field_reject_reason(
+                f"{it.get('title') or ''} {it.get('summary') or ''}",
+                cat):
+            continue
         uk = _url_key(it["link"])
         if uk in dup_urls:
             continue
@@ -1762,6 +1946,9 @@ async def discover_once(worker, force: bool = False, report=None) -> dict:
         try:
             await bot_send_card(discover_card(it), topic, worker,
                                 source=it.get("source") or "discovery")
+            feed_memory_add(cat, it.get("source") or "discovery",
+                            f"{it.get('title') or ''} {it.get('summary') or ''}",
+                            it.get("link") or "")
         except Exception as e:
             stats["errors"].append(f"{cat}: {type(e).__name__}: {e}")
             continue
@@ -1849,10 +2036,14 @@ async def post_checkin(worker, bot=None) -> None:
             for c, t, su, src, l, ts in ms[:3]:
                 shown = f"[{ui.clip(t, 58)}]({l})" if l else ui.clip(t, 58)
                 rows.append(f"• {CAT_LABEL.get(c, c)} · {shown}")
-        pending = db().execute("select count(*) from drafts where status='open'"
-                               ).fetchone()[0]
+        pending = db().execute("select count(*) from drafts where status in "
+                               "('open','noted')").fetchone()[0]
         if pending:
             rows.append(f"🕓 {pending} drafted repl{'y' if pending == 1 else 'ies'} waiting.")
+            now_ts = time.time()
+            for _peer, who, oldest, _n in waiting_peers(3):
+                rows.append(f"• {ui.clip(who or _peer, 24)} · "
+                            f"{_ago(now_ts - float(oldest or now_ts))}")
         rows.append("Tap below — nothing else needs doing today.")
         card = ui.card("☀️ **Today at a glance**", rows,
                        "Your feed keeps running on its own")
@@ -1948,6 +2139,16 @@ def set_peer_mode(peer_id, mode: str, note: str = "") -> None:
             "note=excluded.note, ts=excluded.ts",
             (str(peer_id), mode, (note or "")[:80], time.time()))
     db().commit()
+    # switching a mode is an explicit "answer now" request
+    meta_set(f"auto_ts:{peer_id}", 0)
+    meta_set(f"mode_ts:{peer_id}", time.time())
+
+
+def reset_dm_cooldowns() -> None:
+    """A global mode change clears every auto-reply cooldown."""
+    db().execute("delete from meta where k like 'auto_ts:%'")
+    db().commit()
+    meta_set("dm_mode_ts", time.time())
 
 
 def peer_overrides() -> list:
@@ -2022,35 +2223,170 @@ def draft_buttons(_id: int):
     ]
 
 
-async def make_reply(text: str, mode: str = "draft") -> dict:
-    base = {"reply": "Hi 👋 thanks for your message — I'll get back to you shortly.",
-            "why": "template (no LLM key)"}
+REACTION_SET = {"👍", "❤️", "😂", "🔥", "🎉", "😮", "😢", "👏", "🤔",
+                "💯", "🙏"}
+_EMOJI_RE = re.compile(
+    r"[\U0001F300-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u200D]")
+
+
+def strip_emoji(text: str) -> str:
+    out = _EMOJI_RE.sub("", text or "")
+    return re.sub(r"[ \t]{2,}", " ", out).strip()
+
+
+def _plain_item(kind, course, title, tm, note) -> str:
+    t = (title or "").strip()
+    if kind == "no_class" or "no class" in t.lower():
+        return "no class"
+    label = t or (course or kind or "").strip()
+    if course and course.lower() not in label.lower():
+        label = f"{label} ({course})" if label else course
+    if tm:
+        label = f"{label} at {tm}" if label else tm
+    return label
+
+
+def _schedule_answer(text: str) -> str:
+    """A short, plain answer for schedule questions, or '' when not asked."""
+    low = norm(text)
+    asks_week = bool(re.search(
+        r"\b(schedule|timetable|time table|this week|next week)\b", low))
+    asks_when = bool(re.search(r"\b(when|what time|what day|which day)\b", low))
+    class_word = bool(re.search(
+        r"\b(class|classes|lecture|exam|quiz|midterm|final|test)\b", low))
+    day_word = re.search(r"\b(today|tomorrow|tmrw)\b", low)
+    if not (asks_week or (asks_when and class_word)
+            or (class_word and day_word)):
+        return ""
+    try:
+        rows = agenda_between(8)
+    except Exception:
+        return ""
+    if not rows:
+        return ""
+
+    if asks_week:
+        parts = []
+        for kind, course, title, date, tm, note in rows[:8]:
+            d = dt.date.fromisoformat(date)
+            item = _plain_item(kind, course, title, tm, note)
+            if item:
+                parts.append(f"{d.strftime('%a %d %b')}: {item}")
+        return ("this week — " + "; ".join(parts)) if parts else ""
+
+    if day_word:
+        tomorrow = bool(re.search(r"\b(tomorrow|tmrw)\b", low))
+        day = dt.date.today() + dt.timedelta(days=1 if tomorrow else 0)
+        label = "tomorrow" if tomorrow else "today"
+        items = [_plain_item(k, c, t, tm, n) for k, c, t, d, tm, n in rows
+                 if d == day.isoformat()]
+        if not items:
+            return f"nothing on the schedule {label} bro"
+        return f"{label}: " + "; ".join(x for x in items if x)
+
+    # A specific "when is …" question: pick the matching item(s).
+    qt = {w for w in low.split() if len(w) > 2 and w not in _QUERY_STOP}
+    scored = []
+    for kind, course, title, date, tm, note in rows:
+        hay = norm(" ".join(str(x) for x in (course, title, note, kind) if x))
+        score = len(qt & set(hay.split()))
+        scored.append((score, kind, course, title, date, tm, note))
+    scored.sort(key=lambda x: x[0], reverse=True)
+    picked = [r for r in scored if r[0] > 0][:2] or scored[:1]
+    parts = []
+    for _sc, kind, course, title, date, tm, note in picked:
+        d = dt.date.fromisoformat(date)
+        item = _plain_item(kind, course, title, tm, note)
+        parts.append(f"{item} — {d.strftime('%a %d %b')}")
+    return "; ".join(parts)
+
+
+async def make_reply(text: str, mode: str = "draft", peer=None) -> dict:
+    """Write in the owner's voice, using his examples, week memory and history."""
+    base = {"reply": "one sec, let me check and get back to you",
+            "react": "", "why": "template (no LLM key)"}
+
+    sched = _schedule_answer(text)
+    if sched:
+        return {"reply": sched, "react": "", "why": "weekly schedule"}
+
     if not llm_ready():
         return base
     if mode == "auto_agent":
         persona = (
-            "You reply for the owner of this Telegram account, but the message "
-            "is signed by @SyncMirrorBot, their assistant. Do not pretend to be "
-            "the owner and do not claim to be a human. Be warm, brief and "
-            "honest: say the owner will follow up personally when needed."
+            "You are the owner's assistant, but you text exactly like a real "
+            "person — his friend, not a company. The reply is signed by "
+            "@SyncMirrorBot, so never claim to be the owner if asked directly. "
+            "Otherwise mirror the other person's tone and energy."
         )
     else:
         persona = (
-            "You draft replies for the owner of this Telegram account. Write as "
-            "the owner, first person, warm and brief. Never claim to be an AI."
+            "You are the owner himself, replying from his own account. You are "
+            "a real human, not an assistant. Match his voice exactly: same "
+            "length, slang, greetings, closers, emoji use, punctuation, "
+            "capitalisation and language mix. Never mention "
+            "being an AI, model or bot, and never add a signature."
         )
     system = (
         persona + " Reply with JSON only: "
-        '{"reply": "...", "why": "one short line"}. '
-        "Max 3 sentences, no invented promises, no prices. If the message is a "
-        "question you cannot answer, say you will check and come back."
+        '{"reply": "...", "react": "", "why": "one short line"}. '
+        "Mirror their tone exactly: polite if they are polite, rude if they "
+        "are rude, casual if they are casual. "
+        "Never put emojis in the reply text. If a reaction says it better "
+        "than words, set react to one of 👍 ❤️ 😂 🔥 🎉 😮 😢 👏 🤔 💯 🙏 and "
+        "leave reply empty. Otherwise react is \"\". "
+        "Sound human, never professional. No customer-service lines, no "
+        "'How can I help you?', no 'Let's keep things respectful', no apologies "
+        "for tone, no moralising. If they are rude, weird, sarcastic or "
+        "joking, react the way a real friend would — blunt, dry, annoyed, "
+        "amused, dismissive — and mirror their level of profanity. For "
+        "example, to 'fuck you' a human might send '?? what did i do' or "
+        "'lol ok', not an apology. Short reactions are good; a one-word reply "
+        "is fine when that is what he would send. "
+        "His Amharic is written in Latin letters. Write mostly English and "
+        "sprinkle only one or two Amharic words that appear in his examples "
+        "(eshi, awo, aydelem, beka, nw, neber, yanten, ante, minim, yelem); "
+        "never invent a full Amharic sentence. "
+        "The real replies are tone samples only: never reuse their words or "
+        "content, even when the topic looks similar. Always write a fresh "
+        "answer to the incoming message. "
+        "Max 3 short sentences unless his examples are longer. No invented "
+        "promises, prices or facts. If you cannot answer, say you will check "
+        "and come back. If the message asks about his schedule, classes, exams "
+        "or deadlines, answer from the weekly memory below."
     )
     profile = (SET.get("profile") or "").strip()
-    user = ((f"About the owner:\n{profile[:1600]}\n\n" if profile else "")
-            + f"Incoming message:\n{text[:1500]}")
-    out = await llm_json(system, user, base)
-    reply = (out.get("reply") or base["reply"]).strip()[:1200]
-    return {"reply": reply, "why": (out.get("why") or "drafted reply")[:200]}
+    style = style_context(text, 4)
+    memory = week_context(text)
+    history = peer_history(peer)
+    user = ""
+    if profile:
+        user += f"About the owner:\n{profile[:1200]}\n\n"
+    if style:
+        user += f"{style}\n\n"
+    if memory:
+        user += f"Relevant memory (last 8 days):\n{memory[:1800]}\n\n"
+    if history:
+        user += f"Recent conversation with this person:\n{history}\n\n"
+    user += f"Incoming message:\n{text[:1500]}"
+    out = await llm_json(
+        system, user, base,
+        fast=(mode in ("auto", "auto_agent")),
+        max_tokens=260,
+        temperature=0.45,
+    )
+    react = (out.get("react") or "").strip()
+    if react not in REACTION_SET:
+        react = ""
+    reply = strip_emoji((out.get("reply") or "").strip())[:1200]
+    filler = {"lol", "lol ok", "lmao", "haha", "ok", "okay", "k", "nice",
+              "wow", "damn", "same", "fr", "true"}
+    if react and reply.lower().strip(" .!") in filler:
+        reply = ""                       # the reaction alone says it
+    if not reply and (not react or mode not in ("auto", "auto_agent")):
+        reply = base["reply"]
+    return {"reply": reply, "react": react,
+            "why": (out.get("why") or "drafted reply")[:200]}
 
 
 def auto_receipt(_id: int, mode: str, err: str = "") -> str:
@@ -2174,6 +2510,14 @@ def recent_sent(peer_id) -> float:
     return float(row[0]) if row else 0.0
 
 
+def recent_auto(peer_id) -> float:
+    """Last assistant auto-send, not a draft the owner sent by hand."""
+    try:
+        return float(meta_get(f"auto_ts:{peer_id}") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def _numbered(lines: list[str]) -> str:
     if not lines:
         return ""
@@ -2192,15 +2536,18 @@ def _split_numbered(text: str) -> list[str]:
     return out
 
 
-def _combine(rows) -> tuple[str, str, int]:
+def _combine(rows) -> tuple[str, str, int, int | None]:
     parts = []
     name = ""
-    for _rid, uname, kind, body, ts in rows:
+    last_msg_id = None
+    for _rid, uname, kind, body, ts, msg_id in rows:
         name = name or (uname or "")
+        if msg_id:
+            last_msg_id = int(msg_id)
         body = " ".join((body or "").split())
         line = body if kind == "text" else f"[{kind}] {body}".strip()
         parts.append(line or f"[{kind}]")
-    return _numbered(parts), name, len(parts)
+    return _numbered(parts), name, len(parts), last_msg_id
 
 
 def _merge_incoming(previous: str, new: str) -> str:
@@ -2226,11 +2573,12 @@ def mark_dm_seen(peer, msg_id, ts: float | None = None) -> None:
 
 
 def queue_dm_row(peer, name: str, kind: str, body: str,
-                 ts: float | None = None) -> None:
+                 ts: float | None = None, msg_id: int | None = None) -> None:
     db().execute(
-        "insert into dm_queue(peer,user_name,kind,body,ts) values (?,?,?,?,?)",
+        "insert into dm_queue(peer,user_name,kind,body,ts,msg_id) "
+        "values (?,?,?,?,?,?)",
         (str(peer), name or str(peer), kind, (body or "")[:900],
-         ts or time.time()))
+         ts or time.time(), int(msg_id) if msg_id else None))
     db().commit()
 
 
@@ -2242,7 +2590,7 @@ async def handle_dm(bot, worker, event, owners: list[int]) -> None:
     sender = await event.get_sender()
     if getattr(sender, "bot", False) or getattr(sender, "deleted", False):
         return
-    if not dm_allowed(peer):
+    if not dm_allowed(peer) or peer_mode(peer) == "off":
         return
     kind, body = dm_descriptor(event)
     if kind == "text" and not body:
@@ -2251,7 +2599,7 @@ async def handle_dm(bot, worker, event, owners: list[int]) -> None:
         return
     mark_dm_seen(peer, getattr(event, "id", None))
     name = dm_sender_name(sender) or str(peer)
-    queue_dm_row(peer, name, kind, body)
+    queue_dm_row(peer, name, kind, body, msg_id=getattr(event, "id", None))
     log(f"dm queued: {peer} [{kind}] {len(body)} chars")
     _schedule_flush(bot, worker, owners, peer)
 
@@ -2262,8 +2610,12 @@ def _burst_delay(peer) -> float:
     if not row or not row[1]:
         return 0.0
     first = float(row[0] or time.time())
-    window = max(3.0, float(SET.get("burst_seconds") or 25))
-    max_wait = max(window, float(SET.get("burst_max_wait") or 120))
+    if peer_mode(peer) in ("auto", "auto_agent"):
+        window = max(1.0, float(SET.get("auto_burst_seconds") or 4))
+        max_wait = max(window, float(SET.get("auto_burst_max_wait") or 12))
+    else:
+        window = max(3.0, float(SET.get("burst_seconds") or 25))
+        max_wait = max(window, float(SET.get("burst_max_wait") or 120))
     return max(0.0, min(window, first + max_wait - time.time()))
 
 
@@ -2297,7 +2649,7 @@ def _retry_later(bot, worker, owners, peer, delay: float) -> None:
 
     async def _retry():
         try:
-            await asyncio.sleep(max(5.0, delay))
+            await asyncio.sleep(max(1.0, delay))
             await flush_peer(bot, worker, owners, p)
         except asyncio.CancelledError:
             raise
@@ -2311,6 +2663,20 @@ def _retry_later(bot, worker, owners, peer, delay: float) -> None:
     if old and old is not current and not old.done():
         old.cancel()
     _CAP_RETRY[p] = asyncio.create_task(_retry())
+
+
+def kick_queued(bot, worker, owners, delay: float = 1.0) -> int:
+    """Answer every waiting conversation now (used after a mode change)."""
+    try:
+        peers = [r[0] for r in db().execute(
+            "select distinct peer from dm_queue").fetchall()]
+    except Exception:
+        return 0
+    for peer in peers:
+        _retry_later(bot, worker, owners, peer, delay)
+    if peers:
+        log(f"dm mode change: flushing {len(peers)} queued conversation(s)")
+    return len(peers)
 
 
 async def _send_or_edit(bot, owners, msg_id, text, buttons) -> int | None:
@@ -2379,7 +2745,7 @@ async def _flush_peer_locked(bot, worker, owners, p: str) -> None:
     async with _peer_lock(p):
         limit = max(1, int(SET.get("burst_max_msgs") or 15))
         rows = db().execute(
-            "select id, user_name, kind, body, ts from dm_queue "
+            "select id, user_name, kind, body, ts, msg_id from dm_queue "
             "where peer=? order by id limit ?", (p, limit)).fetchall()
         if not rows:
             return
@@ -2392,16 +2758,22 @@ async def _flush_peer_locked(bot, worker, owners, p: str) -> None:
             await _cap_notice(bot, owners, p, len(rows))
             _retry_later(bot, worker, owners, p, 1800)
             return
-        last_sent = recent_sent(p)
-        if mode in ("auto_agent", "auto") and last_sent:
-            cool = float(SET.get("cooldown_min") or 10) * 60
-            left = cool - (time.time() - last_sent)
-            if left > 0:
-                log(f"dm cooldown: {p} waits {int(left)}s")
-                _retry_later(bot, worker, owners, p, left + 2)
-                return
+        cool = float(SET.get("cooldown_min") or 0) * 60
+        if mode in ("auto_agent", "auto") and cool > 0:
+            last_auto = recent_auto(p)
+            try:
+                mode_ts = max(float(meta_get("dm_mode_ts") or 0),
+                              float(meta_get(f"mode_ts:{p}") or 0))
+            except (TypeError, ValueError):
+                mode_ts = 0.0
+            if last_auto > mode_ts:
+                left = cool - (time.time() - last_auto)
+                if left > 0:
+                    log(f"dm cooldown: {p} waits {int(left)}s")
+                    _retry_later(bot, worker, owners, p, left + 2)
+                    return
 
-        combined, name, count = _combine(rows)
+        combined, name, count, last_msg_id = _combine(rows)
         existing = db().execute(
             "select id, msg_id, inbox_msg_id, incoming, status from drafts "
             "where peer=? and status in ('open','noted') "
@@ -2412,11 +2784,14 @@ async def _flush_peer_locked(bot, worker, owners, p: str) -> None:
             info = {"reply": "", "why": "notify only"}
         else:
             async with _flush_sem():
-                info = await make_reply(context, mode)
+                info = await make_reply(context, mode, p)
         reply = info.get("reply") or ""
+        react = (info.get("react") or "").strip()
+        if react not in REACTION_SET:
+            react = ""
         status = "open"
         if mode == "notify":
-            reply, status = "", "noted"
+            reply, react, status = "", "", "noted"
         elif mode in ("auto_agent", "auto"):
             reply = signed_reply(reply, mode)
 
@@ -2479,7 +2854,23 @@ async def _flush_peer_locked(bot, worker, owners, p: str) -> None:
             new_msg = await _send_or_edit(bot, owners, msg_id, card,
                                           draft_buttons(_id))
         else:
-            err = await send_draft(bot, worker, owners[0], _id)
+            reacted = False
+            if react and last_msg_id:
+                reacted = await react_to(worker, p, last_msg_id, react)
+            if reply:
+                err = await send_draft(bot, worker, owners[0], _id)
+            elif reacted:
+                db().execute(
+                    "update drafts set reply=?, status='sent' where id=?",
+                    (f"(reacted {react})", _id))
+                db().commit()
+                await update_inbox(worker, _id)
+                await refresh_summary(worker)
+                err = ""
+            else:
+                err = "empty reply"
+            if not err:
+                meta_set(f"auto_ts:{p}", time.time())
             card = auto_receipt(_id, mode, err)
             buttons = [[Button.inline("⚙️ This person",
                                       f"as:pmshow:{p}".encode()),
@@ -2614,7 +3005,7 @@ async def dm_backfill(bot, worker, owners: list[int], since: float,
                 continue
             name = (dm_sender_name(ent) or getattr(dialog, "name", "")
                     or str(uid))
-            queue_dm_row(uid, name, kind, body, ts)
+            queue_dm_row(uid, name, kind, body, ts, m.id)
             mark_dm_seen(uid, m.id, ts)
             stats["queued"] += 1
         waiting = db().execute(
@@ -2761,12 +3152,33 @@ async def send_draft(bot, worker, owner_id: int, _id: int) -> str:
     return ""
 
 
+async def react_to(worker, peer, msg_id: int, emoji: str) -> bool:
+    """React to the person's last message instead of sending emoji text."""
+    try:
+        from telethon.tl.functions.messages import SendReactionRequest
+        from telethon.tl.types import ReactionEmoji
+        ref = int(peer) if str(peer).lstrip("-").isdigit() else peer
+        try:
+            ent = await worker.get_entity(ref)
+        except ValueError:
+            await warm_entities(worker)
+            ent = await worker.get_entity(ref)
+        await worker(SendReactionRequest(
+            peer=ent, msg_id=int(msg_id),
+            reaction=[ReactionEmoji(emoticon=emoji)]))
+        log(f"reacted {emoji} to {peer} msg {msg_id}")
+        return True
+    except Exception as e:
+        log(f"reaction failed: {type(e).__name__}: {e}")
+        return False
+
+
 async def rewrite_draft(_id: int) -> str:
     row = db().execute("select incoming, peer from drafts where id=?",
                        (_id,)).fetchone()
     if not row:
         return "missing"
-    info = await make_reply(row[0], peer_mode(row[1]))
+    info = await make_reply(row[0], peer_mode(row[1]), row[1])
     db().execute("update drafts set reply=?, why=?, status='open' where id=?",
                  (info["reply"], info["why"], _id))
     db().commit()
@@ -3410,6 +3822,8 @@ async def command(event, cmd: str, args: list[str]) -> bool:
             if SET["dm_enabled"] and (SET.get("dm_mode") or "draft") == "off":
                 SET["dm_mode"] = "draft"
             save()
+            reset_dm_cooldowns()
+            kick_queued(bot, WORKER[0], OWNERS)
             await event.respond(dm_card(), buttons=dm_buttons())
             return True
         if args and args[0] == "auto":
@@ -3449,6 +3863,15 @@ async def command(event, cmd: str, args: list[str]) -> bool:
         elif sub == "every" and len(args) > 1 and args[1].isdigit():
             SET["poll_secs"] = max(60, int(args[1]))
             save()
+        elif sub == "field":
+            if len(args) > 1 and args[1] in ("on", "off"):
+                SET["tech_only_jobs"] = args[1] == "on"
+                save()
+            on = SET.get("tech_only_jobs", True)
+            await event.respond(
+                "🎯 **Job filter** · " + ("software, AI and ML roles only"
+                                          if on else "all fields allowed"))
+            return True
         elif sub == "now":
             if SET.get("collect_enabled") and worker is not None:
                 asyncio.create_task(run_now(bot, worker, uid))
@@ -3493,6 +3916,8 @@ async def command(event, cmd: str, args: list[str]) -> bool:
             if SET["dm_enabled"] and (SET.get("dm_mode") or "draft") == "off":
                 SET["dm_mode"] = "draft"
             save()
+            reset_dm_cooldowns()
+            kick_queued(bot, WORKER[0], OWNERS)
             await event.respond(dm_card(), buttons=dm_buttons())
             return True
         if sub == "mode":
@@ -3504,6 +3929,8 @@ async def command(event, cmd: str, args: list[str]) -> bool:
                 return True
             SET["dm_mode"] = mode
             save()
+            reset_dm_cooldowns()
+            kick_queued(bot, WORKER[0], OWNERS)
             await event.respond(dm_card(), buttons=dm_buttons())
             return True
         if sub == "sign":
@@ -3542,6 +3969,9 @@ async def command(event, cmd: str, args: list[str]) -> bool:
             else:
                 SET["burst_seconds"] = max(3, value)
             save()
+            if sub == "cooldown":
+                reset_dm_cooldowns()
+                kick_queued(bot, WORKER[0], OWNERS)
             await event.respond(dm_card(), buttons=dm_buttons())
             return True
         if sub in ("to", "person", "who"):
@@ -3582,6 +4012,7 @@ async def command(event, cmd: str, args: list[str]) -> bool:
                     "`notify`, `off`, `inherit`.")
                 return True
             set_peer_mode(peer, mode)
+            kick_queued(bot, WORKER[0], OWNERS)
             await event.respond(peer_card(peer),
                                 buttons=dm_mode_buttons(peer) + [
                                     [Button.inline("⬅️ DM settings", b"as:dm")]])
@@ -3669,8 +4100,28 @@ async def command(event, cmd: str, args: list[str]) -> bool:
         await event.respond(digest_text())
         return True
 
-    if cmd == "/style":
-        await event.respond(style_card(), buttons=style_buttons())
+    if cmd in ("/style", "/voice"):
+        sub = args[0].lower() if args else ""
+        if sub in ("learn", "train", "refresh"):
+            if WORKER[0] is None:
+                await event.respond("No linked account yet — I need your "
+                                    "session to read your chats.")
+                return True
+            asyncio.create_task(learn_style(WORKER[0]))
+            await event.respond("🗣 Reading your recent private chats and "
+                                "learning your voice. I will report here.")
+            return True
+        if sub in ("reset", "forget", "clear"):
+            db().execute("delete from style_pairs")
+            db().execute("delete from meta where k in "
+                         "('style_profile','style_stats','style_learn_date')")
+            db().commit()
+            await event.respond(voice_card())
+            return True
+        if sub in ("settings", "ui", "tone"):
+            await event.respond(style_card(), buttons=style_buttons())
+            return True
+        await event.respond(voice_card())
         return True
 
     if cmd == "/schedule":
@@ -3682,6 +4133,10 @@ async def command(event, cmd: str, args: list[str]) -> bool:
 
     if cmd == "/drafts":
         await event.respond(drafts_card(), buttons=drafts_buttons())
+        return True
+
+    if cmd in ("/waiting", "/unanswered"):
+        await event.respond(waiting_card(), buttons=drafts_buttons())
         return True
 
     if cmd == "/today":
@@ -4340,6 +4795,11 @@ async def daily_loop(get_worker) -> None:
                     await morning_brief(worker, BOT_REF[0],
                                         OWNERS[0] if OWNERS else None)
                     meta_set("brief_date", today)
+                if meta_get("style_learn_date") != today:
+                    try:
+                        await learn_style(worker)
+                    except Exception as e:
+                        log(f"style daily: {type(e).__name__}: {e}")
                 for slot in (SET.get("discover_hours") or [8, 17]):
                     slot = int(slot)
                     skey = f"discover_slot_{today}_{slot}"
@@ -4591,6 +5051,286 @@ def style_directive() -> str:
             + EMOJI_HINT.get(SET.get("emoji_style"), EMOJI_HINT["some"]))
 
 
+# --------------------------------------------------------- persona learning ---
+# The assistant learns how the owner actually talks from the owner's own side
+# of private chats, then reuses that voice for drafts and auto-replies. Only
+# text is stored, locally, and the newest examples win.
+
+def _style_tokens(text: str) -> set:
+    return {w for w in re.findall(r"[a-zA-Z][a-zA-Z0-9']{2,}",
+                                  (text or "").lower())
+            if w not in _QUERY_STOP}
+
+
+def style_pair_add(peer, incoming: str, reply: str,
+                   ts: float | None = None) -> bool:
+    inc = " ".join((incoming or "").split())[:600]
+    rep = " ".join((reply or "").split())[:800]
+    if len(inc) < 2 or len(rep) < 2:
+        return False
+    h = hash_text("sp:" + str(peer) + "|" + norm(inc)[:240]
+                  + "|" + norm(rep)[:300])
+    cur = db().execute(
+        "insert or ignore into style_pairs(peer,incoming,reply,ts,hash) "
+        "values (?,?,?,?,?)", (str(peer), inc, rep, ts or time.time(), h))
+    db().commit()
+    return bool(cur.rowcount)
+
+
+_STYLE_JUNK = re.compile(
+    r"(?i)webrip|web-dl|webdl|hevc|x26[45]|hdtv|bluray|brrip|dvdrip|"
+    r"1080p|720p|480p|aac|psa|\bS\d{2}E\d{2}\b")
+
+
+_STYLE_WORDS = re.compile(
+    r"(?i)\b(anime|animegate|episode|episodes|season|manga|manhwa|"
+    r"sub|dub|series|movie|film)\b")
+
+
+def _style_ok(text: str, max_words: int = 60, min_words: int = 2) -> bool:
+    """True only for a real, personal message the owner would write."""
+    t = " ".join((text or "").split())
+    if len(t) < 3 or len(t.split()) < min_words:
+        return False
+    if len(t.split()) > max_words:
+        return False
+    if _STYLE_JUNK.search(t) or _STYLE_WORDS.search(t):
+        return False
+    if t.count("_") >= 4 or t.count(".") >= 6:
+        return False
+    low = t.lower()
+    if "http" in low or "t.me/" in low or "www." in low:
+        return False
+    if "get back to you shortly" in low:
+        return False
+    arabic = len(re.findall(r"[\u0600-\u06FF]", t))
+    if arabic > max(3, len(t) * 0.2):
+        return False
+    if "@SyncMirrorBot" in t or "he replies when he is available" in t:
+        return False
+    if not re.search(r"[A-Za-z\u1200-\u137F]", t):
+        return False
+    return True
+
+
+def style_profile_text(outgoing: list[str]) -> str:
+    texts = [t.strip() for t in outgoing if _style_ok(t, 70, 2)]
+    if len(texts) < 3:
+        return ""
+    joined = "\n".join(texts)
+    lens = [len(t.split()) for t in texts]
+    avg = sum(lens) / len(lens)
+    emoji_re = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF]")
+    emojis = collections.Counter(emoji_re.findall(joined))
+    amharic = bool(re.search(r"[\u1200-\u137F]", joined))
+    openers, closers, phrases = (collections.Counter(),
+                                 collections.Counter(),
+                                 collections.Counter())
+    for t in texts:
+        ws = t.split()
+        if ws:
+            openers[" ".join(ws[:2])[:24]] += 1
+            closers[" ".join(ws[-3:])[:30]] += 1
+        words = re.findall(r"[a-zA-Z']+", t.lower())
+        for i in range(len(words) - 2):
+            phrases[" ".join(words[i:i + 3])] += 1
+
+    def _top(counter, n, limit):
+        return ", ".join(f"“{k}”" for k, _ in counter.most_common(n)
+                         if len(k) <= limit) or "—"
+
+    amh_latin = re.compile(
+        r"(?i)\b(eshi|awo|aydelem|aydelehum|beka|nw|neber|new|yene|ante|"
+        r"anteh|minim|yanten|yelem|alagegnewm|teh|seto|felge|reschew|"
+        r"lekelhalew|eyew|eski|endezi|keza|yegna|negn|melkam|dehna|"
+        r"tadesse|mekonnen|teyakews|mnshe|shikor|wedi|wusha|gommen|"
+        r"ibakih|yikirta|enkuan|des|bil|albe|yemil|yemilew)\b")
+    amh_latin_hits = len(amh_latin.findall(joined))
+    emoji_share = len(emojis) / max(1, len(texts))
+    if emoji_share >= 0.5:
+        emoji_line = "often"
+    elif emoji_share >= 0.15:
+        emoji_line = "sometimes"
+    else:
+        emoji_line = "rarely"
+    if emojis:
+        emoji_line += " (" + " ".join(e for e, _ in emojis.most_common(5)) + ")"
+    return "\n".join([
+        f"Writes short, direct messages: about {avg:.0f} words "
+        f"(range {min(lens)}–{max(lens)}).",
+        f"Common openers: {_top(openers, 4, 24)}.",
+        f"Common closers: {_top(closers, 4, 30)}.",
+        f"Uses emojis {emoji_line}.",
+        "Language: English"
+        + (" mixed with Amharic in Ethiopic script" if amharic else "")
+        + (" mixed with Amharic written in Latin script (e.g. \u201ceshi\u201d, "
+           "\u201cnw\u201d, \u201cneber\u201d, \u201caydelem\u201d)"
+           if amh_latin_hits >= 2 else "") + ".",
+        f"Frequent phrases: {_top(phrases, 8, 34)}.",
+        f"Tone: {style_directive()}",
+    ])[:1400]
+
+
+async def learn_style(worker, max_peers: int = 60,
+                      per_peer: int = 120) -> dict:
+    """Read the owner's side of private chats and learn his voice + examples."""
+    stats = {"peers": 0, "messages": 0, "pairs": 0, "errors": []}
+    if worker is None:
+        return stats
+    dialogs, seen = [], set()
+    for folder in (0, 1):                 # main + archived
+        try:
+            async for dialog in worker.iter_dialogs(limit=150, folder=folder):
+                if not getattr(dialog, "is_user", False):
+                    continue
+                ent = getattr(dialog, "entity", None)
+                uid = getattr(ent, "id", None)
+                if (not uid or uid in OWNERS or uid in seen
+                        or getattr(ent, "bot", False)
+                        or getattr(ent, "deleted", False)):
+                    continue
+                seen.add(uid)
+                dialogs.append(dialog)
+                if len(dialogs) >= max_peers:
+                    break
+        except Exception as e:
+            stats["errors"].append(f"dialogs {folder}: {type(e).__name__}")
+        if len(dialogs) >= max_peers:
+            break
+
+    bot_replies = {norm(r) for (r,) in db().execute(
+        "select reply from drafts where reply!=''").fetchall() if r}
+    outgoing: list[str] = []
+    for dialog in dialogs:
+        ent = dialog.entity
+        uid = ent.id
+        try:
+            msgs = await asyncio.wait_for(
+                worker.get_messages(ent, limit=per_peer), 35)
+        except Exception as e:
+            stats["errors"].append(f"{uid}: {type(e).__name__}")
+            continue
+        msgs = sorted([m for m in (msgs or [])
+                       if (m.raw_text or "").strip()], key=lambda m: m.id)
+        stats["peers"] += 1
+        pending = None
+        for m in msgs:
+            stats["messages"] += 1
+            if getattr(m, "fwd_from", None):
+                pending = None
+                continue                 # forwarded channel/media junk
+            text = (m.raw_text or "").strip()
+            if getattr(m, "out", False):
+                if not _style_ok(text, 60) or norm(text) in bot_replies:
+                    pending = None
+                    continue
+                outgoing.append(text)
+                if pending is not None:
+                    a = getattr(pending, "date", None)
+                    b = getattr(m, "date", None)
+                    if (a is None or b is None
+                            or (b - a).total_seconds() <= 6 * 3600):
+                        if style_pair_add(
+                                uid, pending.raw_text or "", text,
+                                a.timestamp() if a else time.time()):
+                            stats["pairs"] += 1
+                pending = None
+            elif _style_ok(text, 200, 1):
+                pending = m
+            else:
+                pending = None
+        await asyncio.sleep(0.15)
+
+    profile = style_profile_text(outgoing)
+    if profile:
+        meta_set("style_profile", profile)
+    meta_set("style_stats", json.dumps(stats, ensure_ascii=False))
+    meta_set("style_learn_date", dt.date.today().isoformat())
+    total = db().execute("select count(*) from style_pairs").fetchone()[0]
+    if total > 6000:
+        db().execute("delete from style_pairs where id in "
+                     "(select id from style_pairs order by ts asc limit ?)",
+                     (total - 5000,))
+        db().commit()
+    log(f"style learned: peers={stats['peers']} pairs={stats['pairs']} "
+        f"examples={total}")
+    return stats
+
+
+async def style_bootstrap(get_worker) -> None:
+    """Learn the owner's voice once a day, in the background, without blocking."""
+    await asyncio.sleep(20)
+    try:
+        worker = get_worker()
+        if worker is None:
+            return
+        today = dt.date.today().isoformat()
+        if meta_get("style_learn_date") == today:
+            return
+        await learn_style(worker)
+    except Exception as e:
+        log(f"style bootstrap: {type(e).__name__}: {e}")
+
+
+def style_examples(query: str, limit: int = 4) -> list:
+    rows = db().execute(
+        "select incoming,reply from style_pairs order by ts desc limit 800"
+    ).fetchall()
+    if not rows:
+        return []
+    qt = _style_tokens(query)
+    scored = []
+    for incoming, reply in rows:
+        score = (len(qt & _style_tokens(incoming)) * 2
+                 + len(qt & _style_tokens(reply)))
+        scored.append((score, incoming, reply))
+    scored.sort(key=lambda x: x[0], reverse=True)
+    picked = [x[1:] for x in scored if x[0] > 0][:limit]
+    if not picked:
+        picked = [x[1:] for x in scored[:min(2, len(scored))]]
+    return picked
+
+
+def style_context(query: str, limit: int = 4) -> str:
+    profile = (meta_get("style_profile") or "").strip()
+    pairs = style_examples(query, limit)
+    parts = []
+    if profile:
+        parts.append("Owner's writing style:\n" + profile)
+    if pairs:
+        lines = ["Real replies he wrote — imitate only tone, length and "
+                 "language; never copy their content:"]
+        for incoming, reply in pairs:
+            lines.append(f"• They wrote: {ui.clip(incoming, 220)}\n"
+                         f"  He replied: {ui.clip(reply, 260)}")
+        parts.append("\n".join(lines))
+    return "\n\n".join(parts)[:2400]
+
+
+def peer_history(peer) -> str:
+    if not peer:
+        return ""
+    rows = db().execute(
+        "select incoming,reply,status from drafts where peer=? "
+        "and reply!='' order by ts desc limit 4", (str(peer),)).fetchall()
+    lines = []
+    for incoming, reply, status in reversed(rows):
+        lines.append(f"Them: {ui.clip(incoming, 240)}\n"
+                     f"Him: {ui.clip(reply, 280)}")
+    return "\n".join(lines)[:1200]
+
+
+def voice_card() -> str:
+    profile = (meta_get("style_profile") or "").strip()
+    pairs = db().execute("select count(*) from style_pairs").fetchone()[0]
+    learned = meta_get("style_learn_date") or "not yet"
+    lines = [profile or ("Not learned yet. I will read your recent private "
+                         "chats and copy your voice."),
+             f"**{pairs}** real reply example(s) · last learned: {learned}"]
+    return ui.card("🗣 **Your voice**", lines,
+                   "`/style learn` refreshes · `/style reset` forgets")
+
+
 def memory_add(text: str) -> bool:
     text = " ".join((text or "").split())[:400]
     if len(text) < 4:
@@ -4599,6 +5339,92 @@ def memory_add(text: str) -> bool:
                        (text, time.time()))
     db().commit()
     return bool(cur.rowcount)
+
+
+def feed_memory_add(cat: str, source: str, text: str, link: str = "",
+                    ts: float | None = None) -> None:
+    """Keep a searchable copy of what the feed learned, for week-long recall."""
+    body = " ".join((text or "").split())
+    if len(body) < 20:
+        return
+    body = body[:1600]
+    h = hash_text("fm:" + norm(body)[:400] + "|" + (link or "")[:120])
+    db().execute(
+        "insert or ignore into feed_memory(cat,source,text,link,ts,hash) "
+        "values (?,?,?,?,?,?)",
+        (cat or "other", source or "", body, link or "", ts or time.time(), h))
+    db().commit()
+    total = db().execute("select count(*) from feed_memory").fetchone()[0]
+    if total > 4000:
+        db().execute("delete from feed_memory where id in "
+                     "(select id from feed_memory order by ts asc limit ?)",
+                     (total - 3000,))
+        db().commit()
+
+
+_QUERY_STOP = {
+    "the", "and", "for", "you", "your", "with", "this", "that", "have",
+    "from", "was", "were", "are", "what", "when", "where", "which", "how",
+    "can", "could", "would", "should", "please", "about", "there", "here",
+    "his", "her", "him", "she", "they", "them", "our", "not", "but", "all",
+    "will", "just", "get", "got", "now", "today", "tomorrow", "week",
+    "hello", "hey", "thanks", "thank", "okay", "ok", "yes", "yeah",
+}
+
+
+def _query_tokens(text: str) -> set:
+    return {w for w in re.findall(r"[a-zA-Z][a-zA-Z0-9+#.]{2,}",
+                                  (text or "").lower())
+            if w not in _QUERY_STOP}
+
+
+def feed_memory_context(query: str, days: int = 8, limit: int = 6) -> str:
+    """Best matching feed posts from the last week or so."""
+    since = time.time() - max(1, days) * 86400
+    rows = db().execute(
+        "select cat,source,text,link,ts from feed_memory where ts >= ? "
+        "order by ts desc limit 600", (since,)).fetchall()
+    if not rows:
+        return ""
+    qt = _query_tokens(query)
+    scored = []
+    for cat, source, text, link, ts in rows:
+        tt = _query_tokens(text)
+        score = len(qt & tt) * 3 + (1 if qt and qt & _query_tokens(source) else 0)
+        if score or not qt:
+            scored.append((score, ts, cat, source, text, link))
+    scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    picked = scored[:limit]
+    if not picked:
+        return ""
+    lines = []
+    for _score, _ts, cat, source, text, link in picked:
+        when = dt.datetime.fromtimestamp(_ts).strftime("%a %d %b")
+        lines.append(f"• {when} · {CAT_LABEL.get(cat, cat)} · "
+                     f"{ui.clip(source, 28)}\n  {ui.clip(text, 320)}")
+    return "\n".join(lines)
+
+
+def week_context(query: str) -> str:
+    """Schedule + saved facts + the week's feed posts, ready for the model."""
+    parts = []
+    try:
+        rows = agenda_between(8)
+    except Exception:
+        rows = []
+    if rows:
+        sched = []
+        for kind, course, title, date, tm, note in rows[:10]:
+            d = dt.date.fromisoformat(date).strftime("%a %d %b")
+            sched.append(f"• {d} · {agenda_line(kind, course, title, tm, note)}")
+        parts.append("**This week's schedule**\n" + "\n".join(sched))
+    mem = memory_context(8)
+    if mem:
+        parts.append("**Saved facts**\n" + mem)
+    feed = feed_memory_context(query, 8, 6)
+    if feed:
+        parts.append("**From the last week's posts**\n" + feed)
+    return "\n\n".join(parts)
 
 
 def memory_rows(limit: int = 20):
@@ -4834,6 +5660,29 @@ def open_drafts(limit: int = 10):
     return db().execute(
         "select id, user_name, incoming, ts from drafts where status='open' "
         "order by id desc limit ?", (limit,)).fetchall()
+
+
+def waiting_peers(limit: int = 8):
+    return db().execute(
+        "select peer, max(user_name), min(ts), count(*) from drafts "
+        "where status in ('open','noted') group by peer "
+        "order by min(ts) limit ?", (limit,)).fetchall()
+
+
+def waiting_card() -> str:
+    rows = waiting_peers(12)
+    if not rows:
+        return ui.card("⏳ **Waiting on you**", [
+            "Nobody is waiting — every conversation is answered.",
+        ], "`/drafts` shows the proposals · `/dm` sets reply modes")
+    now = time.time()
+    lines = []
+    for peer, name, oldest, count in rows:
+        lines.append(f"**{ui.clip(name or peer, 26)}** · "
+                     f"waiting {_ago(now - float(oldest or now))} · "
+                     f"{count} message(s)")
+    return ui.card("⏳ **Waiting on you**", lines,
+                   f"{len(rows)} conversation(s) · open `/drafts` to reply")
 
 
 def drafts_card() -> str:
@@ -5254,6 +6103,8 @@ async def handle_cb(event, bot, worker, owner_id: int) -> None:
             SET["dm_mode"] = mode
             SET["dm_enabled"] = True
             save()
+            reset_dm_cooldowns()
+            kick_queued(event.client, WORKER[0], OWNERS)
             await event.answer(f"Default: {DM_LABEL.get(mode, mode)}")
             await event.edit(dm_card(), buttons=dm_buttons())
         else:
@@ -5271,6 +6122,7 @@ async def handle_cb(event, bot, worker, owner_id: int) -> None:
         mode = parts[3] if len(parts) > 3 else ""
         if peer and mode in DM_MODES + ("inherit",):
             set_peer_mode(peer, mode)
+            kick_queued(event.client, WORKER[0], OWNERS)
             await event.answer(f"{DM_LABEL.get(mode, 'default')} for this person")
             await event.edit(peer_card(peer),
                              buttons=dm_mode_buttons(peer) + [
@@ -5460,6 +6312,7 @@ def register(bot, get_worker, owner: int | list[int]) -> None:
         await poll_loop(bot, get_worker)
 
     asyncio.create_task(attach())
+    asyncio.create_task(style_bootstrap(get_worker))
     asyncio.create_task(startup())
     log(f"registered: dm={'on' if SET.get('dm_enabled') else 'off'} "
         f"feed={'on' if SET.get('collect_enabled') else 'off'} "
