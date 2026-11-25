@@ -477,7 +477,7 @@ def peer_behavior(peer) -> str:
 
 async def backfill_peer_profiles(worker, days: int = 90) -> dict:
     """Study the manner of every person in the owner's private chats."""
-    stats = {"dialogs": 0, "profiled": 0, "errors": []}
+    stats = {"dialogs": 0, "profiled": 0, "updated": 0, "errors": []}
     if worker is None:
         return stats
     cutoff = time.time() - max(1, days) * 86400
@@ -506,10 +506,13 @@ async def backfill_peer_profiles(worker, days: int = 90) -> dict:
             stats["errors"].append(f"{peer}: {type(e).__name__}")
             continue
         after = meta_get(f"peer_profile:{peer}") or ""
-        if after and after != before:
+        if after:
             stats["profiled"] += 1
+            if after != before:
+                stats["updated"] += 1
         await asyncio.sleep(0.15)
-    log(f"peer profiles: {stats['profiled']}/{stats['dialogs']} studied")
+    log(f"peer profiles: {stats['profiled']}/{stats['dialogs']} studied, "
+        f"{stats['updated']} updated")
     return stats
 
 
@@ -3431,13 +3434,14 @@ async def _flush_peer_locked(bot, worker, owners, p: str) -> None:
                 if gif and not err:
                     try:
                         gif_sent = await asyncio.wait_for(
-                            send_gif(bot, p, gif), 25)
+                            send_gif(worker, p, gif), 25)
                     except asyncio.TimeoutError:
                         log(f"gif timeout: {p}")
             elif gif:
                 try:
                     gif_sent = await asyncio.wait_for(
-                        send_gif(bot, p, gif, reply_to=last_msg_id), 25)
+                        send_gif(worker, p, gif,
+                                 reply_to=last_msg_id), 25)
                 except asyncio.TimeoutError:
                     log(f"gif timeout: {p}")
             if not reply and (reacted or gif_sent):
@@ -3920,7 +3924,8 @@ def gif_allowed(peer) -> bool:
     return True
 
 
-async def send_gif(bot, peer, mood: str, reply_to=None) -> bool:
+async def send_gif(client, peer, mood: str, reply_to=None) -> bool:
+    """Send from the owner's account, so the GIF is part of the same chat."""
     if mood not in GIF_MOODS:
         return False
     if not _GIF_FILES:
@@ -3933,7 +3938,11 @@ async def send_gif(bot, peer, mood: str, reply_to=None) -> bool:
     if not path or not os.path.exists(path):
         return False
     try:
-        await bot.send_file(int(peer), path, reply_to=reply_to)
+        await client.send_file(int(peer), path, reply_to=reply_to)
+    except ValueError:
+        # the entity may not be cached in this client yet
+        ent = await client.get_entity(int(peer))
+        await client.send_file(ent, path, reply_to=reply_to)
     except Exception as e:
         log(f"gif failed: {type(e).__name__}: {e}")
         return False
