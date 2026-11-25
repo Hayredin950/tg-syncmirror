@@ -290,6 +290,297 @@ def log(msg: str) -> None:
     print(f"[ai] {time.time():.0f} {msg}", flush=True)
 
 
+def recent_replies(peer, n: int = 8) -> list[str]:
+    raw = meta_get(f"recent_replies:{peer}") or "[]"
+    try:
+        arr = json.loads(raw)
+    except (TypeError, ValueError):
+        arr = []
+    return [x for x in arr if isinstance(x, str) and x.strip()][:n]
+
+
+def remember_reply(peer, reply: str) -> None:
+    reply = (reply or "").strip()
+    if not reply:
+        return
+    arr = [reply] + [x for x in recent_replies(peer)
+                     if x.lower() != reply.lower()]
+    meta_set(f"recent_replies:{peer}", json.dumps(arr[:8]))
+    meta_set(f"last_reply:{peer}", reply)
+
+
+_GRUDGE_HOURS = 72
+_APOLOGY = re.compile(
+    r"(?i)\b(sorry|my bad|apolog\w*|forgive|i was wrong|my fault)\b")
+
+
+def grudge_get(peer) -> dict | None:
+    if not peer:
+        return None
+    raw = meta_get(f"grudge:{peer}") or ""
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+        ts = float(data.get("ts") or 0)
+    except (TypeError, ValueError):
+        return None
+    if time.time() - ts > _GRUDGE_HOURS * 3600:
+        return None
+    return data
+
+
+def grudge_set(peer, text: str, ts: float | None = None) -> dict:
+    data = {"ts": ts or time.time(), "text": (text or "")[:200]}
+    meta_set(f"grudge:{peer}", json.dumps(data))
+    return data
+
+
+def grudge_clear(peer) -> None:
+    if peer:
+        meta_set(f"grudge:{peer}", "")
+
+
+_MANNER_STOP = {
+    "the", "and", "for", "you", "your", "yours", "with", "this", "that",
+    "have", "has", "had", "from", "was", "were", "are", "what", "when",
+    "where", "which", "how", "why", "who", "whom", "can", "could", "would",
+    "should", "please", "about", "there", "here", "his", "her", "him",
+    "she", "they", "them", "their", "our", "not", "but", "all", "will",
+    "just", "get", "got", "now", "today", "tomorrow", "one", "two", "out",
+    "like", "know", "want", "your", "im", "ive", "dont", "didnt", "cant",
+    "wont", "isnt", "arent", "wasnt", "thats", "its", "yeah", "yes", "ok",
+    "okay", "hey", "hi", "hello", "thanks", "thank", "lol", "haha", "why",
+    "very", "much", "some", "any", "say", "said", "tell", "told", "make",
+    "made", "give", "gave", "take", "took", "come", "came", "going", "gonna",
+    "https", "http", "www", "com", "org", "net", "me", "telegram", "channel",
+    "group", "join", "link", "forwarded", "than", "then", "also", "even",
+}
+
+
+def _frequent_words(joined: str, limit: int = 6) -> list[str]:
+    joined = re.sub(r"(?i)https?://\S+|t\.me/\S+|www\.\S+", " ", joined)
+    words = re.findall(r"[A-Za-z][A-Za-z']{2,}", joined.lower())
+    counts = collections.Counter(w for w in words
+                                 if w not in _MANNER_STOP)
+    return [w for w, n in counts.most_common(limit) if n >= 2]
+
+
+def _behavior_summary(texts: list[str], name: str = "") -> str:
+    """One short card describing how this person actually texts."""
+    raw = [" ".join((t or "").split()) for t in texts if (t or "").strip()]
+    raw = [t for t in raw if len(t) >= 2][:150]
+    if not raw:
+        return ""
+    total = len(raw)
+    lens = [len(t.split()) for t in raw]
+    avg = sum(lens) / max(1, total)
+    joined = " ".join(raw)
+    ethiopic = sum(1 for t in raw if _ETHIOPIC.search(t))
+    amh_latin = sum(1 for t in raw if _AMH_LATIN.search(t))
+    rude = sum(1 for t in raw if _RUDE_RE.search(t))
+    questions = sum(1 for t in raw if "?" in t)
+    links = sum(1 for t in raw if re.search(r"https?://|t\.me/", t))
+    emojis = sum(1 for t in raw if re.search(
+        r"[\U0001F300-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF]", t))
+    favors = len(re.findall(
+        r"(?i)\b(send|merge|review|write|give|help|check|come|bring|fix|"
+        r"open|join|share|do it)\b", joined))
+    filler = len(re.findall(r"(?i)\b(man|bro|bruh|dude|men)\b", joined))
+    who = (name or "This person").strip()
+
+    lines = [f"{who}: {total} messages, about {avg:.0f} words each."]
+    if ethiopic:
+        lines.append("They write in Ethiopic script; reply in Latin letters.")
+    elif amh_latin >= max(2, total // 4):
+        lines.append("They often mix Amharic words written in Latin letters "
+                     "with English.")
+    else:
+        lines.append("They write in English.")
+
+    words = _frequent_words(joined)
+    if words:
+        lines.append("Words they use a lot: " + ", ".join(words) + ".")
+    if total < 4:
+        lines.append("Not much history yet; keep it natural and short.")
+        for t in raw[:2]:
+            lines.append(f"They text like: {ui.clip(t, 140)}")
+        return "\n".join(lines)[:1000]
+
+    if rude >= max(2, total // 5):
+        lines.append("Manner: rude, insulting and confrontational. They swear "
+                     "and try to talk down to you, so stay blunt and rude back "
+                     "and never act nice or helpful to them.")
+    elif rude:
+        lines.append("Manner: blunt and informal, with the odd insult or jab. "
+                     "Answer firmly; do not let them talk down to you.")
+    elif avg <= 6:
+        lines.append("Manner: very short, clipped messages with little extra "
+                     "talk. Keep your replies short too.")
+    else:
+        lines.append("Manner: casual and talkative. Match their energy.")
+
+    extra = []
+    if favors >= max(2, total // 6):
+        extra.append("they ask for things directly and expect a quick yes")
+    if links:
+        extra.append("they drop links and ask you to check, review or merge them")
+    if filler >= max(2, total // 6):
+        extra.append("they use 'man' or 'bro' as filler")
+    if questions >= max(3, total // 3):
+        extra.append("they ask a lot of short questions")
+    if emojis:
+        extra.append("they use emojis freely")
+    if extra:
+        lines.append("Habits: " + "; ".join(extra) + ".")
+    lines.append("Match their manner: same length, same informal words, same "
+                 "attitude. Never sound formal or like an assistant.")
+
+    seen, samples = set(), []
+    for t in raw:                       # newest first
+        key = re.sub(r"\W+", "", t.lower())
+        if key in seen or len(t) < 3:
+            continue
+        words_n = len(t.split())
+        if re.search(r"(?i)https?://|t\.me/|www\.", t) and words_n < 8:
+            continue                 # a bare link is not a manner sample
+        if re.search(r"(?i)\b(bot|channel|telegram|invite|join|subscri\w*)\b",
+                     t):
+            continue                 # bot talk and invites are not his voice
+        seen.add(key)
+        samples.append(t)
+    if len(samples) > 3:
+        picked, n = [], len(samples)
+        for frac in (0.0, 0.35, 0.7):
+            t = samples[min(n - 1, int(n * frac))]
+            if t not in picked:
+                picked.append(t)
+        samples = picked[:3]
+    for t in samples:
+        lines.append(f"They text like: {ui.clip(t, 140)}")
+    return "\n".join(lines)[:1000]
+
+
+def peer_behavior(peer) -> str:
+    """Behaviour card from the DMs we already answered."""
+    if not peer:
+        return ""
+    row = db().execute(
+        "select user_name from drafts where peer=? and user_name!='' "
+        "order by ts desc limit 1", (str(peer),)).fetchone()
+    name = row[0] if row else ""
+    texts = [r[0] for r in db().execute(
+        "select incoming from drafts where peer=? and incoming!='' "
+        "order by ts desc limit 60", (str(peer),)).fetchall()]
+    return _behavior_summary(texts, name or str(peer))
+
+
+async def backfill_peer_profiles(worker, days: int = 90) -> dict:
+    """Study the manner of every person in the owner's private chats."""
+    stats = {"dialogs": 0, "profiled": 0, "errors": []}
+    if worker is None:
+        return stats
+    cutoff = time.time() - max(1, days) * 86400
+    peers: list[int] = []
+    try:
+        async for d in worker.iter_dialogs():
+            if not getattr(d, "is_user", False):
+                continue
+            ent = getattr(d, "entity", None)
+            if ent is None or getattr(ent, "bot", False):
+                continue
+            if getattr(ent, "deleted", False):
+                continue
+            when = getattr(d, "date", None)
+            if when and when.timestamp() < cutoff:
+                continue
+            peers.append(int(ent.id))
+            stats["dialogs"] += 1
+    except Exception as e:
+        stats["errors"].append(f"dialogs: {type(e).__name__}: {e}")
+    for peer in peers:
+        before = meta_get(f"peer_profile:{peer}") or ""
+        try:
+            await refresh_peer_profile(worker, peer, force=True)
+        except Exception as e:
+            stats["errors"].append(f"{peer}: {type(e).__name__}")
+            continue
+        after = meta_get(f"peer_profile:{peer}") or ""
+        if after and after != before:
+            stats["profiled"] += 1
+        await asyncio.sleep(0.15)
+    log(f"peer profiles: {stats['profiled']}/{stats['dialogs']} studied")
+    return stats
+
+
+async def peer_profile_loop(get_worker) -> None:
+    """Re-study every DM contact twice a day, so the manner stays current."""
+    await asyncio.sleep(75)
+    while True:
+        worker = get_worker()
+        if worker is not None:
+            try:
+                await backfill_peer_profiles(worker, days=60)
+            except Exception as e:
+                log(f"peer profile loop: {type(e).__name__}: {e}")
+        await asyncio.sleep(12 * 3600)
+
+
+async def refresh_peer_profile(worker, peer, force: bool = False) -> None:
+    """Read the person's real chat history and store how they behave."""
+    if worker is None or not peer:
+        return
+    key = f"peer_profile_ts:{peer}"
+    try:
+        last = float(meta_get(key) or 0)
+    except (TypeError, ValueError):
+        last = 0.0
+    if not force and time.time() - last < 12 * 3600:
+        return
+    try:
+        ent = await asyncio.wait_for(worker.get_entity(int(peer)), 10)
+    except Exception:
+        # the peer may not be cached yet; one dialog scan fixes that
+        try:
+            async def scan():
+                async for _d in worker.iter_dialogs():
+                    pass
+            await asyncio.wait_for(scan(), 20)
+            ent = await asyncio.wait_for(worker.get_entity(int(peer)), 10)
+        except Exception:
+            return
+
+    async def collect() -> list[str]:
+        out = []
+        async for m in worker.iter_messages(ent, limit=400):
+            if m.out or getattr(m, "fwd_from", None):
+                continue
+            text = (m.message or "").strip()
+            if not text or re.fullmatch(r"(?i)https?://\S+|t\.me/\S+", text):
+                continue
+            out.append(text)
+            if len(out) >= 150:
+                break
+        return out
+
+    try:
+        texts = await asyncio.wait_for(collect(), 20)
+    except Exception as e:
+        log(f"peer profile: {type(e).__name__}: {e}")
+        return
+    name = " ".join(x for x in (
+        getattr(ent, "first_name", "") or "",
+        getattr(ent, "last_name", "") or "") if x).strip()
+    uname = (getattr(ent, "username", "") or "").strip()
+    if uname:
+        name = f"{name} (@{uname})".strip()
+    summary = _behavior_summary(texts, name)
+    if summary:
+        meta_set(f"peer_profile:{peer}", summary)
+        meta_set(key, time.time())
+        log(f"peer profile: {peer} {len(texts)} messages")
+
+
 def short_duration(seconds: float) -> str:
     secs = max(0, int(seconds or 0))
     if secs < 60:
@@ -309,9 +600,10 @@ def short_duration(seconds: float) -> str:
 def _llm_keys() -> list[str]:
     """Every Gemini key we can rotate through: primary, extras, numbered."""
     raw = []
-    primary = os.environ.get("LLM_API_KEY", "").strip()
-    if primary:
-        raw.append(primary)
+    # the primary line may itself contain several keys separated by commas
+    for part in re.split(r"[,;\s]+", os.environ.get("LLM_API_KEY", "")):
+        if part.strip():
+            raw.append(part.strip())
     for part in re.split(r"[,;\s]+", os.environ.get("LLM_API_KEYS", "")):
         if part.strip():
             raw.append(part.strip())
@@ -385,14 +677,14 @@ async def llm_json(system: str, user: str, fallback: dict, *,
     # try the primary model on every key before moving to the next model
     pairs = [(m, k) for m in models for k in keys]
     # With many keys, try every key on the first models before moving on.
-    attempts = min(len(pairs), max(8, (2 if fast else 3) * len(keys)))
+    attempts = min(len(pairs), max(8, len(keys) + 2))
     last = None
     for attempt in range(attempts):
         if deadline and time.time() >= deadline:
             break
         model, key = pairs[attempt]
         payload["model"] = model
-        wait = 8 if fast else 40
+        wait = 6 if fast else 40
         if deadline:
             wait = max(2, min(wait, deadline - time.time()))
         try:
@@ -412,7 +704,7 @@ async def llm_json(system: str, user: str, fallback: dict, *,
                 f"({model} key {keys.index(key) + 1}/{len(keys)}): "
                 f"{type(e).__name__}: {e}")
             if attempt < attempts - 1:
-                await asyncio.sleep(0.2 if fast else 0.8)
+                await asyncio.sleep(0.15 if fast else 0.8)
     log(f"llm failed: {type(last).__name__}: {last}")
     out = dict(fallback)
     out["_failed"] = True
@@ -2222,7 +2514,7 @@ def peer_name(peer) -> str:
 def signed_reply(reply: str, mode: str) -> str:
     """Append the agent signature for auto_agent mode."""
     body = (reply or "").rstrip()
-    if mode != "auto_agent":
+    if not body or mode != "auto_agent":
         return body
     sig = (SET.get("dm_signature") or "").strip()
     if sig and sig not in body:
@@ -2281,6 +2573,13 @@ def draft_buttons(_id: int):
 
 REACTION_SET = {"👍", "❤️", "😂", "🔥", "🎉", "😮", "😢", "👏", "🤔",
                 "💯", "🙏"}
+
+# A tiny hand-drawn GIF pack, so an emotion can land without saying a word.
+GIF_MOODS = {"laugh", "bruh", "angry", "sad", "wow"}
+GIF_WORDS = {"laugh": "lol", "bruh": "bruh", "angry": "smh",
+             "sad": "damn", "wow": "wow"}
+GIF_DIR = HERE / "gifs"
+_GIF_FILES: dict[str, str] = {}
 _EMOJI_RE = re.compile(
     r"[\U0001F300-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u200D]")
 
@@ -2358,7 +2657,7 @@ def _schedule_answer(text: str) -> str:
 
 
 async def make_reply(text: str, mode: str = "draft", peer=None,
-                     avoid: str = "") -> dict:
+                     avoid: str | list[str] = "") -> dict:
     """Write in the owner's voice, using his examples, week memory and history."""
     base = {"reply": "one sec, let me check and get back to you",
             "react": "", "why": "every model and key failed — retrying"}
@@ -2386,6 +2685,24 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
             "being an AI, model or bot, and never add a signature."
         )
     lang = _lang_of(text)
+    grudge = None
+    if peer:
+        grudge = grudge_get(peer)
+        if _RUDE_RE.search(text):
+            grudge = grudge_set(peer, text)
+        elif grudge and _APOLOGY.search(text):
+            grudge_clear(peer)
+            grudge = None
+    if grudge:
+        grudge_rule = (
+            "This person insulted you earlier: "
+            f"“{(grudge.get('text') or '')[:140]}”. Do not forget it. Stay "
+            "cold and rude with them: short, dismissive, insulting replies, "
+            "no friendliness, no help, no jokes with them, until they "
+            "apologize. "
+        )
+    else:
+        grudge_rule = ""
     if lang == "en":
         language_rule = (
             "They wrote in clear English, so answer in English only. Do not "
@@ -2403,9 +2720,12 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
         )
     system = (
         persona + " Reply with JSON only: "
-        '{"reply": "...", "react": "", "why": "one short line"}. '
+        '{"reply": "...", "react": "", "gif": "", "why": "one short line"}. '
         "Mirror their tone exactly: polite if they are polite, rude if they "
         "are rude, casual if they are casual. "
+        "Almost always leave gif as an empty string. Only rarely, when a GIF "
+        "shows the emotion much better than words, set gif to one of: laugh, "
+        "bruh, angry, sad, wow. Do not set gif and react together. "
         "Always write with Latin letters; never use Ethiopic script. "
         "Never put emojis in the reply text. If a reaction says it better "
         "than words, set react to one of 👍 ❤️ 😂 🔥 🎉 😮 😢 👏 🤔 💯 🙏 and "
@@ -2428,7 +2748,7 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
         "Vary your wording; do not reuse the same comeback every time. "
         "Short reactions are good; a one-word reply is fine when that is what "
         "he would send. "
-        + language_rule +
+        + grudge_rule + language_rule +
         "The real replies are tone samples only: never reuse their words or "
         "content, even when the topic looks similar. Always write a fresh "
         "answer to the incoming message. "
@@ -2448,14 +2768,26 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
         user += f"{style}\n\n"
     if memory:
         user += f"Relevant memory (last 8 days):\n{memory[:1800]}\n\n"
+    behaviour = (meta_get(f"peer_profile:{peer}") or "").strip() if peer else ""
+    if not behaviour:
+        behaviour = peer_behavior(peer)
+    if behaviour:
+        user += ("How this person behaves (study their manner from this "
+                 f"history and match it):\n{behaviour[:900]}\n\n")
     if history:
         user += f"Recent conversation with this person:\n{history}\n\n"
     if sched:
         user += ("Authoritative schedule (use these facts, phrase it "
                  f"naturally, do not invent times):\n{sched}\n\n")
-    if avoid:
-        user += ("Do not send this exact reply again; it was just sent: "
-                 f"{avoid[:240]}\nWrite something different.\n\n")
+    if isinstance(avoid, str):
+        avoids = [avoid] if avoid.strip() else []
+    else:
+        avoids = [a for a in (avoid or []) if a and a.strip()]
+    if avoids:
+        user += ("Do not send any of these exact replies again; they were "
+                 "already sent: "
+                 + " | ".join(a[:140] for a in avoids[:8])
+                 + "\nWrite something different.\n\n")
     user += f"Incoming message:\n{text[:1500]}"
     out = await llm_json(
         system, user, fallback,
@@ -2467,25 +2799,37 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
     react = (out.get("react") or "").strip()
     if react not in REACTION_SET:
         react = ""
+    gif = (out.get("gif") or "").strip().lower()
+    if gif not in GIF_MOODS:
+        gif = ""
+    if gif:
+        react = ""                      # one expression, not both
     reply = strip_emoji((out.get("reply") or "").strip())[:1200]
+    if gif and peer and not gif_allowed(peer):
+        reply = reply or GIF_WORDS.get(gif, "")
+        gif = ""
     filler = {"lol", "lol ok", "lmao", "haha", "ok", "okay", "k", "nice",
               "wow", "damn", "same", "fr", "true"}
     if react and reply.lower().strip(" .!") in filler:
         reply = ""                       # the reaction alone says it
     weak = GENERIC_REPLIES
     rude = _RUDE_RE.search(text)
-    if rude and (not reply or reply.lower().strip(" .!") in weak):
+    flat = reply.lower().strip(" .!?")
+    if rude and (not reply or flat in weak or flat in _SOFT_COMEBACKS):
         fix_system = (
-            "You are the owner, a real person, not an assistant. The other "
-            "person is insulting you or acting superior. Answer their exact "
-            "words, not with a generic comeback. Good shapes: to 'I'm your "
-            "boss' -> 'you're not my boss lol' or 'boss of what?'; to "
-            "'don't you know who you're talking to' -> 'who? should i know "
-            "you?' or 'tf you think you are'; to 'fk u' -> 'wtf did i do' or "
-            "'chill'; to 'you are junk' -> 'you're the junk' or 'says who'. "
-            "Never use: 'ok', 'lol ok', 'says you', 'look who's talking', "
-            "'shut up lol', 'wtf is wrong with u'. Never apologize. No "
-            "emojis. Reply with JSON only: "
+            "You are the owner, a real person, not an assistant. They "
+            "insulted you or acted superior, so insult them back: match or "
+            "beat their rudeness with a real comeback. Do not take the high "
+            "road, do not lecture, do not tell them to grow up, calm down, "
+            "relax, chill or whatever. Answer what they actually said. Good "
+            "shapes: to 'I'm your boss' -> 'you're not my boss lol' or 'boss "
+            "of what?'; to 'don't you know who you're talking to' -> 'who? "
+            "should i know you?' or 'tf you think you are'; to 'fk u' -> "
+            "'wtf did i do' or 'fk u too'; to 'you are junk' -> 'you're the "
+            "junk' or 'says who'; to 'bitch' -> 'you're the bitch' or 'watch "
+            "your mouth'. Never use: 'ok', 'lol ok', 'says you', 'look "
+            "who's talking', 'shut up lol', 'grow up', 'calm down', 'relax', "
+            "'whatever'. Never apologize. No emojis. Reply with JSON only: "
             '{"reply": "...", "react": "", "why": "one short line"}.'
         )
         fix_user = (
@@ -2500,10 +2844,13 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
             deadline=deadline,
         )
         better = strip_emoji((fix.get("reply") or "").strip())[:600]
-        if better and better.lower().strip(" .!") not in weak:
+        flat_better = better.lower().strip(" .!?")
+        if (better and flat_better not in weak
+                and flat_better not in _SOFT_COMEBACKS):
             reply, react = better, ""
-    repeat = bool(avoid) and bool(reply) and (
-        reply.lower().strip(" .!?") == avoid.lower().strip(" .!?"))
+    repeat = bool(reply) and any(
+        reply.lower().strip(" .!?") == a.lower().strip(" .!?")
+        for a in avoids)
     if reply and (_bad_reply(reply, lang) or repeat):
         want = ("clear natural English" if lang == "en" else
                 "natural Amharic written with Latin letters only")
@@ -2536,9 +2883,10 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
                 log(f"language fix failed: {type(e).__name__}: {e}")
         reply, react = (fixed or sched or
                         ("huh" if lang == "en" else "min?")), ""
-    if not reply and (not react or mode not in ("auto", "auto_agent")):
+    if not reply and (not (react or gif) or mode not in ("auto", "auto_agent")):
         reply = sched or base["reply"]
-    return {"reply": reply, "react": react,
+        gif = ""
+    return {"reply": reply, "react": react, "gif": gif,
             "why": (out.get("why") or "drafted reply")[:200],
             "_failed": bool(out.get("_failed")) and not sched}
 
@@ -2755,6 +3103,10 @@ async def handle_dm(bot, worker, event, owners: list[int]) -> None:
     mark_dm_seen(peer, getattr(event, "id", None))
     name = dm_sender_name(sender) or str(peer)
     queue_dm_row(peer, name, kind, body, msg_id=getattr(event, "id", None))
+    try:
+        asyncio.create_task(refresh_peer_profile(worker, peer))
+    except RuntimeError:
+        pass
     log(f"dm queued: {peer} [{kind}] {len(body)} chars")
     _schedule_flush(bot, worker, owners, peer)
 
@@ -2954,14 +3306,13 @@ async def _flush_peer_locked(bot, worker, owners, p: str) -> None:
                 info = {"reply": "one sec, let me get back to you",
                         "react": "", "why": "llm timeout", "_failed": True}
         unsigned = (info.get("reply") or "").strip()
-        previous_reply = (meta_get(f"last_reply:{p}") or "").strip()
-        if (unsigned and previous_reply
-                and unsigned.lower() == previous_reply.lower()
-                and mode in ("auto", "auto_agent")):
+        recent = recent_replies(p)
+        if (unsigned and mode in ("auto", "auto_agent")
+                and any(unsigned.lower() == r.lower() for r in recent)):
             log(f"dm repeat: {p} — asking for a different reply")
             try:
                 info = await asyncio.wait_for(
-                    make_reply(context, mode, p, avoid=unsigned), 50)
+                    make_reply(context, mode, p, avoid=recent), 50)
                 unsigned = (info.get("reply") or "").strip()
             except asyncio.TimeoutError:
                 log(f"dm repeat retry timeout: {p}")
@@ -2981,6 +3332,19 @@ async def _flush_peer_locked(bot, worker, owners, p: str) -> None:
         reply = info.get("reply") or ""
         react = (info.get("react") or "").strip()
         if react not in REACTION_SET:
+            react = ""
+        gif = (info.get("gif") or "").strip().lower()
+        if gif not in GIF_MOODS:
+            gif = ""
+        if gif and len(reply.split()) > 6:
+            gif = ""                     # words already carry the feeling
+        if gif and mode not in ("auto", "auto_agent"):
+            gif = ""
+        if gif and not gif_allowed(p):
+            if not reply:
+                reply = GIF_WORDS.get(gif, "")
+            gif = ""
+        if gif:
             react = ""
         status = "open"
         if mode == "notify":
@@ -3050,7 +3414,7 @@ async def _flush_peer_locked(bot, worker, owners, p: str) -> None:
             new_msg = await _send_or_edit(bot, owners, msg_id, card,
                                           draft_buttons(_id))
         else:
-            reacted = False
+            reacted = gif_sent = False
             if react and last_msg_id:
                 try:
                     reacted = await asyncio.wait_for(
@@ -3060,13 +3424,27 @@ async def _flush_peer_locked(bot, worker, owners, p: str) -> None:
             if reply:
                 try:
                     err = await asyncio.wait_for(
-                        send_draft(bot, worker, owners[0], _id), 35)
+                        send_draft(bot, worker, owners[0], _id,
+                                   reply_to=last_msg_id), 35)
                 except asyncio.TimeoutError:
                     err = "send timeout"
-            elif reacted:
+                if gif and not err:
+                    try:
+                        gif_sent = await asyncio.wait_for(
+                            send_gif(bot, p, gif), 25)
+                    except asyncio.TimeoutError:
+                        log(f"gif timeout: {p}")
+            elif gif:
+                try:
+                    gif_sent = await asyncio.wait_for(
+                        send_gif(bot, p, gif, reply_to=last_msg_id), 25)
+                except asyncio.TimeoutError:
+                    log(f"gif timeout: {p}")
+            if not reply and (reacted or gif_sent):
+                mark = f"(sent a {gif} gif)" if gif_sent else f"(reacted {react})"
                 db().execute(
                     "update drafts set reply=?, status='sent' where id=?",
-                    (f"(reacted {react})", _id))
+                    (mark, _id))
                 db().commit()
                 await update_inbox(worker, _id)
                 await refresh_summary(worker)
@@ -3075,7 +3453,7 @@ async def _flush_peer_locked(bot, worker, owners, p: str) -> None:
                 err = "empty reply"
             if not err:
                 meta_set(f"auto_ts:{p}", time.time())
-                meta_set(f"last_reply:{p}", unsigned)
+                remember_reply(p, unsigned)
             card = auto_receipt(_id, mode, err)
             buttons = [[Button.inline("⚙️ This person",
                                       f"as:pmshow:{p}".encode()),
@@ -3360,7 +3738,8 @@ async def heartbeat_loop() -> None:
             log(f"heartbeat: {type(e).__name__}: {e}")
 
 
-async def send_draft(bot, worker, owner_id: int, _id: int) -> str:
+async def send_draft(bot, worker, owner_id: int, _id: int,
+                     reply_to: int | None = None) -> str:
     row = db().execute("select peer, reply, status from drafts where id=?",
                        (_id,)).fetchone()
     if not row:
@@ -3375,7 +3754,13 @@ async def send_draft(bot, worker, owner_id: int, _id: int) -> str:
         except ValueError:
             await warm_entities(worker)
             ent = await worker.get_entity(ref)
-        await worker.send_message(ent, reply)
+        try:
+            await worker.send_message(ent, reply, reply_to=reply_to)
+        except Exception:
+            if not reply_to:
+                raise
+            # the quoted message may be gone; send it anyway
+            await worker.send_message(ent, reply)
     except Exception as e:
         log(f"send failed: {type(e).__name__}: {e}")
         return f"{type(e).__name__}: {e}"
@@ -3406,6 +3791,156 @@ async def react_to(worker, peer, msg_id: int, emoji: str) -> bool:
     except Exception as e:
         log(f"reaction failed: {type(e).__name__}: {e}")
         return False
+
+
+def _mood_frame(mood: str, i: int, n: int):
+    """Draw one frame of a simple reaction face."""
+    from PIL import Image, ImageDraw, ImageFont
+    S = 640
+    img = Image.new("RGB", (S, S), (250, 248, 242))
+    d = ImageDraw.Draw(img)
+    ink = (28, 28, 32)
+    yellow = (255, 210, 60)
+    red = (255, 110, 100)
+    blue = (80, 150, 235)
+    t = i / max(1, n - 1)
+
+    if mood == "laugh":
+        bob = 7 if i % 4 < 2 else -7
+    elif mood == "angry":
+        bob = 6 if i % 2 else -6
+    else:
+        bob = 0
+    cx, cy = 320 + bob, 300
+    fill = red if mood == "angry" else yellow
+    d.ellipse((cx - 190, cy - 180, cx + 190, cy + 200),
+              fill=fill, outline=ink, width=10)
+
+    if mood == "laugh":
+        d.arc((cx - 130, cy - 115, cx - 45, cy - 35), 200, 340,
+              fill=ink, width=12)
+        d.arc((cx + 45, cy - 115, cx + 130, cy - 35), 200, 340,
+              fill=ink, width=12)
+        bottom = cy + 118 + int(16 * abs(((t * 2) % 1.0) - 0.5))
+        d.chord((cx - 95, cy + 25, cx + 95, bottom), 0, 180,
+                fill=(96, 38, 38), outline=ink, width=8)
+        d.ellipse((cx - 42, bottom - 46, cx + 42, bottom - 8),
+                  fill=(240, 110, 120))
+        label = "lol"
+    elif mood == "bruh":
+        d.line((cx - 125, cy - 60, cx - 50, cy - 60), fill=ink, width=13)
+        d.line((cx + 50, cy - 60, cx + 125, cy - 60), fill=ink, width=13)
+        d.line((cx - 80, cy + 90, cx + 80, cy + 90), fill=ink, width=12)
+        dots = 1 + (i * 3 // n)
+        d.text((cx, cy + 160), "." * max(1, min(3, dots)), fill=(120, 120, 125),
+               font=_gif_font(64), anchor="mm")
+        label = "bruh"
+    elif mood == "angry":
+        d.line((cx - 135, cy - 120, cx - 50, cy - 82), fill=ink, width=13)
+        d.line((cx + 50, cy - 82, cx + 135, cy - 120), fill=ink, width=13)
+        d.ellipse((cx - 100, cy - 65, cx - 62, cy - 27), fill=ink)
+        d.ellipse((cx + 62, cy - 65, cx + 100, cy - 27), fill=ink)
+        d.arc((cx - 88, cy + 55, cx + 88, cy + 150), 200, 340,
+              fill=ink, width=11)
+        top = cy - 215 - int(30 * t)
+        for dx in (-90, 0, 90):
+            d.ellipse((cx + dx - 22, top + abs(dx) // 4,
+                       cx + dx + 22, top + 44 + abs(dx) // 4),
+                      outline=(190, 60, 50), width=7)
+        label = "smh"
+    elif mood == "sad":
+        d.ellipse((cx - 105, cy - 82, cx - 62, cy - 39), fill=ink)
+        d.ellipse((cx + 62, cy - 82, cx + 105, cy - 39), fill=ink)
+        d.arc((cx - 82, cy + 55, cx + 82, cy + 145), 200, 340,
+              fill=ink, width=11)
+        tear_y = cy - 30 + int(t * 150)
+        d.ellipse((cx + 82, tear_y - 22, cx + 118, tear_y + 26),
+                  fill=blue)
+        label = "..."
+    else:  # wow
+        r = 48 + (4 if i % 4 < 2 else 0)
+        d.ellipse((cx - 130 - r, cy - 90 - r, cx - 130 + r, cy - 90 + r),
+                  fill=(255, 255, 255), outline=ink, width=9)
+        d.ellipse((cx + 130 - r, cy - 90 - r, cx + 130 + r, cy - 90 + r),
+                  fill=(255, 255, 255), outline=ink, width=9)
+        d.ellipse((cx - 140, cy - 100, cx - 112, cy - 72), fill=ink)
+        d.ellipse((cx + 112, cy - 100, cx + 140, cy - 72), fill=ink)
+        m = 6 if i % 4 < 2 else 0
+        d.ellipse((cx - 48 - m, cy + 55 - m, cx + 48 + m, cy + 135 + m),
+                  fill=(70, 34, 34), outline=ink, width=9)
+        label = "wow"
+
+    d.text((320, 580), label, fill=(110, 110, 118),
+           font=_gif_font(58), anchor="mm")
+    return img.resize((320, 320), Image.LANCZOS)
+
+
+def _gif_font(size: int):
+    from PIL import ImageFont
+    for path in ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                 "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"):
+        if os.path.exists(path):
+            return ImageFont.truetype(path, size)
+    return ImageFont.load_default()
+
+
+def _ensure_gifs() -> dict[str, str]:
+    """Build the tiny reaction pack once and reuse it."""
+    from PIL import Image
+    GIF_DIR.mkdir(parents=True, exist_ok=True)
+    out = {}
+    for mood in GIF_MOODS:
+        path = GIF_DIR / f"{mood}.gif"
+        out[mood] = str(path)
+        if path.exists() and path.stat().st_size > 800:
+            continue
+        frames = []
+        for i in range(14):
+            frame = _mood_frame(mood, i, 14)
+            frames.append(frame.convert("P", palette=Image.ADAPTIVE,
+                                        colors=128))
+        frames[0].save(path, save_all=True, append_images=frames[1:],
+                       duration=85, loop=0, optimize=True)
+    return out
+
+
+def gif_allowed(peer) -> bool:
+    """Rare by design: one per person a day, one every two hours overall."""
+    if str(meta_get("gif_enabled", "1")).strip().lower() in (
+            "0", "false", "off", "no"):
+        return False
+    try:
+        now = time.time()
+        if now - float(meta_get(f"gif_ts:{peer}") or 0) < 24 * 3600:
+            return False
+        if now - float(meta_get("gif_ts:global") or 0) < 2 * 3600:
+            return False
+    except (TypeError, ValueError):
+        pass
+    return True
+
+
+async def send_gif(bot, peer, mood: str, reply_to=None) -> bool:
+    if mood not in GIF_MOODS:
+        return False
+    if not _GIF_FILES:
+        try:
+            _GIF_FILES.update(await asyncio.to_thread(_ensure_gifs))
+        except Exception as e:
+            log(f"gif build failed: {type(e).__name__}: {e}")
+            return False
+    path = _GIF_FILES.get(mood)
+    if not path or not os.path.exists(path):
+        return False
+    try:
+        await bot.send_file(int(peer), path, reply_to=reply_to)
+    except Exception as e:
+        log(f"gif failed: {type(e).__name__}: {e}")
+        return False
+    meta_set(f"gif_ts:{peer}", time.time())
+    meta_set("gif_ts:global", time.time())
+    log(f"gif sent: {mood} to {peer}")
+    return True
 
 
 async def rewrite_draft(_id: int) -> str:
@@ -5330,16 +5865,23 @@ _STYLE_WORDS = re.compile(
 
 
 _RUDE_RE = re.compile(
-    r"(?i)\b(f+u+c*k+|f+k+|fck|shit|idiot|dummy|stupid|junk|moron|dumb|"
-    r"retard|stfu|shut up|boss|bitch|asshole|pervert|donkey|clown|fool|"
-    r"loser|trash|garbage|waste|dumbass|moron)\b")
+    r"(?i)\b(f+u+c*k+|f+k+|fck|f[*!@#$%^&._-]{0,3}u?c?k|"
+    r"b[*!@#$%^&._-]{1,3}t?ch|sh[*!@#$%^&._-]{0,2}t|shit|"
+    r"idiot|dummy|stupid|junk|moron|dumb|retard|stfu|shut up|boss|bitch|"
+    r"asshole|pervert|donkey|clown|fool|loser|trash|garbage|waste|dumbass)\b")
+
+
+_SOFT_COMEBACKS = {
+    "grow up", "calm down", "relax", "chill", "chill out", "whatever",
+    "take it easy", "be respectful", "keep it civil", "no need for that",
+}
 
 
 GENERIC_REPLIES = {
     "ok", "lol ok", "k", "okay", "sure", "lol", "haha", "np", "lmao",
     "true", "same", "says you", "look who's talking", "you're the idiot",
     "shut up lol", "wtf is wrong with u", "what's your problem man",
-    "tf did i do",
+    "tf did i do", "one sec, let me check and get back to you",
 }
 
 
@@ -6830,6 +7372,7 @@ def register(bot, get_worker, owner: int | list[int]) -> None:
 
     asyncio.create_task(attach())
     asyncio.create_task(style_bootstrap(get_worker))
+    asyncio.create_task(peer_profile_loop(get_worker))
     asyncio.create_task(startup())
     log(f"registered: dm={'on' if SET.get('dm_enabled') else 'off'} "
         f"feed={'on' if SET.get('collect_enabled') else 'off'} "

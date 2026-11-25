@@ -31,3 +31,6 @@ state.json
 tmp/
 .venv/
 venv/
+
+# generated reaction gifs
+gifs/
