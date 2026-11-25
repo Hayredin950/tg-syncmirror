@@ -2331,7 +2331,8 @@ def _schedule_answer(text: str) -> str:
     return "; ".join(parts)
 
 
-async def make_reply(text: str, mode: str = "draft", peer=None) -> dict:
+async def make_reply(text: str, mode: str = "draft", peer=None,
+                     avoid: str = "") -> dict:
     """Write in the owner's voice, using his examples, week memory and history."""
     base = {"reply": "one sec, let me check and get back to you",
             "react": "", "why": "template (no LLM key)"}
@@ -2358,11 +2359,28 @@ async def make_reply(text: str, mode: str = "draft", peer=None) -> dict:
             "capitalisation and language mix. Never mention "
             "being an AI, model or bot, and never add a signature."
         )
+    lang = _lang_of(text)
+    if lang == "en":
+        language_rule = (
+            "They wrote in clear English, so answer in English only. Do not "
+            "use any Amharic or other non-English word (never nw, ante, eshi, "
+            "awo, aydelem, beka, neber, minim, yelem, dinkey). No mixed "
+            "language, no translation, just natural English at their level. "
+        )
+    else:
+        language_rule = (
+            "They wrote in Amharic or mixed Amharic/English, so answer the way "
+            "he does: Amharic written with Latin letters (transliteration, "
+            "like 'min alkeny', 'selam', 'aydelem', 'eshi'), mixed with "
+            "English. Never use Ethiopic script. Keep it short and casual; "
+            "never invent a long Amharic sentence. "
+        )
     system = (
         persona + " Reply with JSON only: "
         '{"reply": "...", "react": "", "why": "one short line"}. '
         "Mirror their tone exactly: polite if they are polite, rude if they "
         "are rude, casual if they are casual. "
+        "Always write with Latin letters; never use Ethiopic script. "
         "Never put emojis in the reply text. If a reaction says it better "
         "than words, set react to one of 👍 ❤️ 😂 🔥 🎉 😮 😢 👏 🤔 💯 🙏 and "
         "leave reply empty. Otherwise react is \"\". "
@@ -2384,10 +2402,7 @@ async def make_reply(text: str, mode: str = "draft", peer=None) -> dict:
         "Vary your wording; do not reuse the same comeback every time. "
         "Short reactions are good; a one-word reply is fine when that is what "
         "he would send. "
-        "His Amharic is written in Latin letters. Write mostly English and "
-        "sprinkle only one or two Amharic words that appear in his examples "
-        "(eshi, awo, aydelem, beka, nw, neber, yanten, ante, minim, yelem); "
-        "never invent a full Amharic sentence. "
+        + language_rule +
         "The real replies are tone samples only: never reuse their words or "
         "content, even when the topic looks similar. Always write a fresh "
         "answer to the incoming message. "
@@ -2399,7 +2414,7 @@ async def make_reply(text: str, mode: str = "draft", peer=None) -> dict:
     profile = (SET.get("profile") or "").strip()
     style = style_context(text, 4)
     memory = week_context(text)
-    history = peer_history(peer)
+    history = peer_history(peer, lang)
     user = ""
     if profile:
         user += f"About the owner:\n{profile[:1200]}\n\n"
@@ -2412,6 +2427,9 @@ async def make_reply(text: str, mode: str = "draft", peer=None) -> dict:
     if sched:
         user += ("Authoritative schedule (use these facts, phrase it "
                  f"naturally, do not invent times):\n{sched}\n\n")
+    if avoid:
+        user += ("Do not send this exact reply again; it was just sent: "
+                 f"{avoid[:240]}\nWrite something different.\n\n")
     user += f"Incoming message:\n{text[:1500]}"
     out = await llm_json(
         system, user, fallback,
@@ -2429,9 +2447,7 @@ async def make_reply(text: str, mode: str = "draft", peer=None) -> dict:
     if react and reply.lower().strip(" .!") in filler:
         reply = ""                       # the reaction alone says it
     weak = GENERIC_REPLIES
-    rude = re.search(
-        r"(?i)\b(f+u+c*k+|f+k+|fck|shit|bitch|asshole|idiot|dummy|"
-        r"stupid|junk|moron|dumb|retard|boss)\b", text)
+    rude = _RUDE_RE.search(text)
     if rude and (not reply or reply.lower().strip(" .!") in weak):
         fix_system = (
             "You are the owner, a real person, not an assistant. The other "
@@ -2460,6 +2476,40 @@ async def make_reply(text: str, mode: str = "draft", peer=None) -> dict:
         better = strip_emoji((fix.get("reply") or "").strip())[:600]
         if better and better.lower().strip(" .!") not in weak:
             reply, react = better, ""
+    repeat = bool(avoid) and bool(reply) and (
+        reply.lower().strip(" .!?") == avoid.lower().strip(" .!?"))
+    if reply and (_bad_reply(reply, lang) or repeat):
+        want = ("clear natural English" if lang == "en" else
+                "natural Amharic written with Latin letters only")
+        fixed = ""
+        for attempt in range(2):
+            log(f"dm gibberish ({attempt + 1}/2): {reply!r} — rewriting")
+            fix_system = (
+                "You are the owner, a real person texting a friend. The last "
+                "reply was not understandable: gibberish, a dead token, mixed "
+                "languages or assistant talk. Write a fresh reply in "
+                f"{want} only — a real sentence a person would text. Never "
+                "repeat the bad reply or reuse its words. Never "
+                "say 'How can I help you', never apologize, never offer help, "
+                "never mention being an assistant. No emojis. JSON only: "
+                '{"reply": "...", "react": "", "why": "one short line"}.'
+            )
+            fix_user = (f"They wrote:\n{text[:800]}\n\n"
+                        f"Bad reply: {reply!r}\nRewrite it clearly.")
+            try:
+                fix = await llm_json(
+                    fix_system, fix_user,
+                    {"reply": reply, "react": react, "why": "language fix"},
+                    fast=True, max_tokens=160, temperature=0.7,
+                    deadline=deadline)
+                better = strip_emoji((fix.get("reply") or "").strip())[:600]
+                if better and not _bad_reply(better, lang):
+                    fixed = better
+                    break
+            except Exception as e:
+                log(f"language fix failed: {type(e).__name__}: {e}")
+        reply, react = (fixed or sched or
+                        ("huh" if lang == "en" else "min?")), ""
     if not reply and (not react or mode not in ("auto", "auto_agent")):
         reply = sched or base["reply"]
     return {"reply": reply, "react": react,
@@ -2877,6 +2927,18 @@ async def _flush_peer_locked(bot, worker, owners, p: str) -> None:
                 log(f"dm reply timeout: {p}")
                 info = {"reply": "one sec, let me get back to you",
                         "react": "", "why": "llm timeout", "_failed": True}
+        unsigned = (info.get("reply") or "").strip()
+        previous_reply = (meta_get(f"last_reply:{p}") or "").strip()
+        if (unsigned and previous_reply
+                and unsigned.lower() == previous_reply.lower()
+                and mode in ("auto", "auto_agent")):
+            log(f"dm repeat: {p} — asking for a different reply")
+            try:
+                info = await asyncio.wait_for(
+                    make_reply(context, mode, p, avoid=unsigned), 50)
+                unsigned = (info.get("reply") or "").strip()
+            except asyncio.TimeoutError:
+                log(f"dm repeat retry timeout: {p}")
         if info.get("_failed") and mode in ("auto", "auto_agent"):
             try:
                 tries = int(meta_get(f"llm_try:{p}") or 0)
@@ -2987,6 +3049,7 @@ async def _flush_peer_locked(bot, worker, owners, p: str) -> None:
                 err = "empty reply"
             if not err:
                 meta_set(f"auto_ts:{p}", time.time())
+                meta_set(f"last_reply:{p}", unsigned)
             card = auto_receipt(_id, mode, err)
             buttons = [[Button.inline("⚙️ This person",
                                       f"as:pmshow:{p}".encode()),
@@ -5239,7 +5302,8 @@ _STYLE_WORDS = re.compile(
 
 _RUDE_RE = re.compile(
     r"(?i)\b(f+u+c*k+|f+k+|fck|shit|idiot|dummy|stupid|junk|moron|dumb|"
-    r"retard|stfu|shut up|boss|bitch|asshole|pervert)\b")
+    r"retard|stfu|shut up|boss|bitch|asshole|pervert|donkey|clown|fool|"
+    r"loser|trash|garbage|waste|dumbass|moron)\b")
 
 
 GENERIC_REPLIES = {
@@ -5256,6 +5320,80 @@ _AMH_LATIN = re.compile(
     r"lekelhalew|eyew|eski|endezi|keza|yegna|negn|melkam|dehna|"
     r"tadesse|mekonnen|teyakews|mnshe|shikor|wedi|wusha|gommen|"
     r"ibakih|yikirta|enkuan|des|bil|albe|yemil|yemilew)\b")
+
+
+_ETHIOPIC = re.compile(r"[\u1200-\u137f]")
+
+# Only unambiguous Amharic transliterations. "new", "des", "bil" and "teh"
+# are real English/slang words, so they must not mark a message as Amharic.
+_AMH_STRICT = re.compile(
+    r"(?i)\b(eshi|awo|aydelem|aydelehum|beka|nw|neber|yene|ante|anteh|"
+    r"minim|yanten|yelem|alagegnewm|felge|reschew|lekelhalew|eyew|eski|"
+    r"endezi|keza|yegna|negn|melkam|dehna|mnshe|shikor|wedi|wusha|"
+    r"gommen|ibakih|yikirta|enkuan|albe|yemil|yemilew|selam|tena|"
+    r"alkeny|alkegn|alkesh|yiker)\b")
+
+
+_OK_ONE_WORD = {
+    "lol", "wtf", "ok", "okay", "no", "yes", "yep", "yeah", "nah", "hey",
+    "hi", "bruh", "damn", "wow", "fr", "smh", "omg", "tf", "k", "hmm",
+    "huh", "sure", "true", "same", "nice", "what", "who", "why", "how",
+    "when", "where", "cool", "fair", "right", "ouch", "rip", "gg", "stfu",
+    "shut", "stop", "really", "seriously", "please", "bro", "dude", "man",
+}
+
+
+_FOREIGN_SCRIPT = re.compile(
+    r"[\u0400-\u04ff\u0590-\u05ff\u0600-\u06ff\u0e00-\u0e7f"
+    r"\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]")
+_BOT_PHRASES = re.compile(
+    r"(?i)\b(how can i (help|assist)|how may i|let me know|feel free|"
+    r"i apologi[sz]e|apologies|sorry (about|for|to)|is there anything|"
+    r"happy to help|here to help|assist you|don't hesitate|"
+    r"i'm here to help|as an ai|language model|how are you today)\b")
+
+
+def _bad_reply(reply: str, lang: str) -> bool:
+    """True when the text is gibberish, mixed-language or a dead token."""
+    text = (reply or "").strip()
+    if not text:
+        return False
+    if _ETHIOPIC.search(text):
+        return True                     # replies are always Latin letters
+    if _FOREIGN_SCRIPT.search(text):
+        return True
+    if _BOT_PHRASES.search(text):
+        return True
+    if lang == "en" and _AMH_STRICT.search(text):
+        return True
+    words = re.findall(r"[a-zA-Z']+", text.lower())
+    if len(words) == 1:
+        word = words[0]
+        if word in _OK_ONE_WORD:
+            return False
+        if len(word) <= 3 or not re.search(r"[aeiouy]", word):
+            return True
+    return False
+
+
+def _lang_of(text: str) -> str:
+    """'am' only when the message is clearly Amharic; English wins otherwise."""
+    text = (text or "").strip()
+    if not text:
+        return "en"
+    latin = re.findall(r"[A-Za-z][A-Za-z']*", text)
+    eth = re.findall(r"[\u1200-\u137f]+", text)
+    if eth and not latin:
+        return "am"
+    if eth and len(eth) >= len(latin):
+        return "am"
+    if not latin:
+        return "en"
+    amh = [w for w in latin if _AMH_STRICT.fullmatch(w.lower())]
+    # one Amharic word inside an English sentence stays English
+    if amh and len(amh) == len(latin):
+        return "am"
+    return "en"
 
 
 _CODEY = re.compile(
@@ -5585,6 +5723,7 @@ def style_examples(query: str, limit: int = 4) -> list:
         return []
     qt = _style_tokens(query)
     rude_q = bool(_RUDE_RE.search(query or ""))
+    q_lang = _lang_of(query)
     scored = []
     for incoming, reply in rows:
         score = (len(qt & _style_tokens(incoming)) * 2
@@ -5592,6 +5731,11 @@ def style_examples(query: str, limit: int = 4) -> list:
         if rude_q and (_RUDE_RE.search(incoming or "")
                        or _RUDE_RE.search(reply or "")):
             score += 50                 # show real banter for a rude message
+        r_lang = _lang_of(reply)
+        if q_lang == "en":
+            score = score + 8 if r_lang == "en" else -999
+        elif r_lang == "am":
+            score += 8
         scored.append((score, incoming, reply))
     scored.sort(key=lambda x: x[0], reverse=True)
     picked = [x[1:] for x in scored if x[0] > 0][:limit]
@@ -5604,6 +5748,20 @@ def style_context(query: str, limit: int = 4) -> str:
     profile = (meta_get("style_profile") or "").strip()
     group = (meta_get("group_profile") or "").strip()
     pairs = style_examples(query, limit)
+    lang = _lang_of(query)
+    if lang == "en":
+        # The learned profile says "English mixed with Amharic". For an
+        # English message that line makes the model sprinkle Amharic, so it
+        # is replaced before the prompt sees it.
+        def _english_only(block: str) -> str:
+            block = re.sub(r"(?im)^Language:.*$",
+                           "Language: English only for this reply.", block)
+            block = re.sub(r"(?i)mixes? English and Amharic",
+                           "casual, joking, direct, no formality", block)
+            block = re.sub(r"(?i)English mixed with Amharic[^.]*\.",
+                           "English only for this reply.", block)
+            return block
+        profile, group = _english_only(profile), _english_only(group)
     parts = []
     if profile:
         parts.append("Owner's writing style:\n" + profile)
@@ -5611,8 +5769,11 @@ def style_context(query: str, limit: int = 4) -> str:
         parts.append("How people in his class groups talk (tone only):\n"
                      + group)
     if pairs:
+        rule = ("They wrote English: use only the English examples below; "
+                "ignore any Amharic in them." if lang == "en" else
+                "They wrote Amharic: match the Amharic tone below.")
         lines = ["Real exchanges from his chats — imitate only tone, length "
-                 "and language; never copy their content:"]
+                 "and language; never copy their content. " + rule + ":"]
         for incoming, reply in pairs:
             incoming = re.sub(r"@\w+", "@…", incoming or "")
             reply = re.sub(r"@\w+", "@…", reply or "")
@@ -5622,7 +5783,7 @@ def style_context(query: str, limit: int = 4) -> str:
     return "\n\n".join(parts)[:2400]
 
 
-def peer_history(peer) -> str:
+def peer_history(peer, lang: str = "") -> str:
     if not peer:
         return ""
     rows = db().execute(
@@ -5632,6 +5793,8 @@ def peer_history(peer) -> str:
     for incoming, reply, status in reversed(rows):
         if reply.lower().strip(" .!") in GENERIC_REPLIES:
             continue                 # do not teach the model its own filler
+        if lang == "en" and _lang_of(incoming) != "en":
+            continue                 # English in, English out
         lines.append(f"Them: {ui.clip(incoming, 240)}\n"
                      f"Him: {ui.clip(reply, 280)}")
     return "\n".join(lines[-4:])[:1200]
