@@ -54,8 +54,9 @@ syncmirror login --status
 
 ```
 /menu       home card with buttons
-/start      new mirror job
-/mirror     same as /start
+/start      home menu (does not start a job)
+/mirror     new mirror job
+/ask <text> ask the assistant a question directly
 /status     live job card, engine, destination, today's totals
 /jobs       last five jobs, each with a Verify button
 /settings   defaults, auto-dedupe toggle, engine
@@ -79,16 +80,82 @@ syncmirror login --status
 /prefs               show the keyword profile per category
 /prefs add ml rag, embeddings      (remove works the same way)
 /digest              what happened in the last 24 h
+
+/drafts              every waiting DM draft, tap one to review and send
+/today               journal of what happened in your Telegram today
+/yesterday           journal of yesterday
+/history             the last five days at a glance
+/ask <question>      ask anything (same as typing it in the chat)
+/style               answer length + emoji preference
+/memory              facts you asked me to remember
+/remember <fact>     keep a fact for future answers and drafts
+/forget <text>       remove a fact (`/forget all` clears them)
+/reset               clear the chat history (memory and schedule stay)
 ```
+
+### Journal and questions
+
+The assistant records what actually happens — class/islamic/movie posts it
+relays, feed matches, DMs and drafted/sent replies, schedule changes — and
+keeps a short written summary for each day. Ask in plain English:
+
+```
+do we have class today?
+what is my schedule tomorrow?
+what happened yesterday?
+catch me up
+```
+
+Schedule questions are answered from the recorded agenda, **not** invented.
+A post saying “No class tomorrow” is stored against the day it refers to (using
+the post's own timestamp), kept as a cancellation notice, and answered the next
+day. `/today`, `/yesterday`, `/history` show the journal; `what happened …`
+uses it too.
+
+### Topics
+
+The destination is a forum group. Related categories share one topic:
+
+| topic | holds |
+|---|---|
+| 💼 jobs | junior / entry-level roles |
+| 🎓 internships | internships, graduate programmes, traineeships |
+| 🤖 AI · ML · DL | AI, machine learning and deep learning in one place |
+| 📚 class | every class-group post as-is + schedule notices |
+| 🏫 campus | university announcements |
+| 🕌 islamic | the chosen Islamic channels, forwarded as posted |
+| 🎬 movies & series | the three chosen movie channels |
+| 📖 learn | courses and tutorials from the DevPack channels |
+| 📥 inbox | every DM: who wrote, what they said, your reply, live summary |
+| 🧠 for you / 🌙 evening | daily recommendations and the evening summary |
+| 📎 other | anything relevant that fits nothing else |
+
+`ml`/`dl` are aliased to `ai`, and `campus` to `class` (`topic_alias` in the
+settings file), so merged categories never split again.
+
+### Inbox mirror
+
+Each DM is mirrored into **📥 inbox** with the sender, the message and the
+drafted or sent reply. A pinned **📊 DM summary** card updates itself after
+every send, rewrite or dismiss. Class groups and the instructor channel are
+forwarded exactly as posted into **📚 class & campus** — reading them never
+sends a read receipt.
 
 Drafts arrive in the bot chat with **Send · Edit · Rewrite · Dismiss**. Nothing
 leaves your account until **Send**; **Edit** takes the next message you type as
 the reply text. Cooldown (10 min per person) and a daily cap (25) stop loops.
 
-The feed classifies each new post (job / internship / ML / AI / DL / other),
-summarises it and posts it into its topic with a link to the original. The same
-post seen in several channels is posted once. Keyword rules work offline; an
-LLM improves the summary and the borderline calls:
+**Where to find drafts:** tap **📥 Drafts** on the home menu, send `/drafts`, or
+open the **📥 inbox** topic in your group. Each card has the sender, their
+message and the proposed reply. Nothing is ever sent automatically while the
+mode is `draft`.
+
+The feed **forwards the original post first**, so the real channel name, media
+and layout are always visible. Only when a channel forbids forwarding does it
+fall back to a card that names the source and prints the post link. The same
+post seen in several channels is posted once, and the same headline is not
+repeated within 72 hours. Keyword rules work offline; an LLM improves the
+summary and the borderline calls:
 
 ```
 LLM_API_KEY=sk-...
@@ -105,7 +172,7 @@ a callback is dropped by the network:
 
 | screen | buttons |
 |---|---|
-| Home | New mirror · Status · Recent jobs · Settings · Help |
+| Home | New mirror · Status · Recent jobs · Drafts · Assistant · History · Settings · Help |
 | Review | Start now · Target · Topic · Cancel |
 | Live job | Pause/Resume · Stop · Open destination |
 | Finished | Continue (after Stop) · Verify · New mirror · Recent jobs |
@@ -161,14 +228,33 @@ already posted stays (`⚠️ Done with issues`).
 
 ## BotFather (one time, command menu)
 
-`@BotFather → /setcommands → @SyncMirrorBot` → paste:
+`@BotFather → /setcommands → @SyncMirrorBot` → paste this whole block:
 
 ```
-start - Start a new mirror
-mirror - Start a new mirror
-status - Show status
+start - Home menu and buttons
+menu - Home menu and buttons
+mirror - Start a new mirror job
+ask - Ask the assistant a question
+schedule - Show today's class schedule
+drafts - Waiting DM drafts
+today - What happened in your Telegram today
+yesterday - What happened yesterday
+history - The last five days at a glance
+status - Current job, engine and destination
+jobs - Last five jobs
+settings - Defaults and preferences
+ai - Assistant status and DM draft mode
+feed - Start or stop the curated feed
+sources - List or edit watched sources
+prefs - Show the keyword profile per category
+digest - The last 24 hours at a glance
+style - Answer length and emoji preference
+memory - Facts I remember about you
+remember - Save a fact for future answers
+forget - Remove a fact
+reset - Clear the chat history
 help - How it works
-cancel - Cancel the current step
+cancel - Stop the current job or step
 ```
 
 ## Speed — server-side only

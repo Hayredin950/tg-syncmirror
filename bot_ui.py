@@ -1857,8 +1857,33 @@ def main() -> None:
             await assistant.take_text(event.client, WORKER, uid, text)
             return
 
+        if (assistant.claims_ask(uid) and not text.startswith("/")
+                and not extract_links(text)):
+            assistant.clear_ask(uid)
+            await assistant.chat(WORKER, uid, text, event)
+            return
+
+        if (not text.startswith("/") and not extract_links(text)
+                and assistant.claims_chat(uid, text)
+                and (not SESSIONS.get(uid)
+                     or assistant.looks_like_question(text))):
+            await assistant.chat(WORKER, uid, text, event)
+            return
+
+        if text.split()[0].lower() == "/ask":
+            question = text[4:].strip()
+            if not question:
+                await event.respond("Usage: `/ask do we have class tomorrow?`")
+                return
+            await assistant.chat(WORKER, uid, question, event)
+            return
+
         cmd = text.split()[0].lower() if text.startswith("/") else ""
-        if cmd in ("/start", "/mirror"):
+        if cmd == "/start":
+            SESSIONS.pop(uid, None)
+            await event.respond(welcome_text(), buttons=ui.kb_main(BUSY))
+            return
+        if cmd == "/mirror":
             if BUSY:
                 await event.respond("A job is running right now. Try again in a moment.")
                 return
@@ -1866,6 +1891,7 @@ def main() -> None:
             return
         if cmd == "/cancel":
             assistant.EDITING.pop(uid, None)
+            assistant.clear_ask(uid)
             cancel_countdown(uid)
             if BUSY and RUNNING.get(uid) is not None:
                 RUNNING[uid]["stop"] = True
@@ -1878,14 +1904,14 @@ def main() -> None:
         if cmd == "/help":
             await event.respond(ui.help_card(), buttons=ui.kb_help())
             return
-        if cmd in ("/ai", "/assistant", "/feed", "/sources", "/prefs", "/digest"):
+        if cmd in ("/ai", "/assistant", "/feed", "/sources", "/prefs", "/digest",
+                   "/style", "/memory", "/remember", "/forget", "/reset",
+                   "/drafts", "/today", "/yesterday", "/history", "/schedule"):
             if await assistant.command(event, cmd, text.split()[1:]):
                 return
         if cmd == "/menu":
-            if BUSY:
-                await show_status(event)
-            else:
-                await ask_start(event)
+            SESSIONS.pop(uid, None)
+            await event.respond(welcome_text(), buttons=ui.kb_main(BUSY))
             return
         if cmd == "/status":
             await show_status(event)
@@ -2085,6 +2111,31 @@ def main() -> None:
 
         if data == "menu:help":
             await safe_edit(event, ui.help_card(), buttons=ui.kb_help())
+            return
+
+        if data == "menu:assistant":
+            await assistant.show_style(event)
+            return
+
+        if data == "menu:ask":
+            await assistant.show_ask(event)
+            return
+
+        if data == "menu:schedule":
+            await safe_edit(
+                event, assistant.schedule_card(dt.date.today()),
+                buttons=[[Button.inline("📚 Class today", b"ask:class:0"),
+                          Button.inline("📚 Class tomorrow", b"ask:class:1")],
+                         [Button.inline("🗓 Tomorrow", b"ask:sched:1"),
+                          Button.inline("⬅️ Menu", b"menu:home")]])
+            return
+
+        if data == "menu:drafts":
+            await assistant.show_drafts(event)
+            return
+
+        if data == "menu:history":
+            await assistant.show_history(event)
             return
 
         if data == "set:dedupe":

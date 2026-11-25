@@ -107,9 +107,14 @@ def kb_main(busy: bool = False):
     rows += [
         [Button.inline("⚡ New mirror", b"menu:new"),
          Button.inline("📊 Status", b"menu:status")],
+        [Button.inline("🧠 Ask", b"menu:ask"),
+         Button.inline("📥 Drafts", b"menu:drafts")],
+        [Button.inline("🗓 Schedule", b"menu:schedule"),
+         Button.inline("🗂 History", b"menu:history")],
         [Button.inline("🗂 Recent jobs", b"menu:jobs"),
-         Button.inline("⚙️ Settings", b"menu:settings")],
-        [Button.inline("❓ Help", b"menu:help")],
+         Button.inline("🧠 Assistant", b"menu:assistant")],
+        [Button.inline("⚙️ Settings", b"menu:settings"),
+         Button.inline("❓ Help", b"menu:help")],
     ]
     return rows
 
@@ -133,6 +138,17 @@ def help_card() -> str:
         "Strict order, albums kept together, captions untouched. Protected "
         "channels are relayed server-side, never downloaded. A post that "
         "cannot be copied is skipped and listed; nothing is rolled back.\n\n"
+        "**Your journal**\n"
+        "I remember what happened in your Telegram today, yesterday and the "
+        "day before. `/today` · `/yesterday` · `/history`, or just ask "
+        "\"what happened yesterday?\"\n\n"
+        "**DM drafts**\n"
+        "When someone DMs you, the proposed reply appears in 📥 **Drafts** and "
+        "in the 📥 inbox topic. Nothing is sent until you tap ✅ Send.\n\n"
+        "**Assistant**\n"
+        "Open 🧠 **Assistant** or type anything in this chat. "
+        "`/remember <fact>` · `/memory` · `/forget <text>` · `/style` · "
+        "`/reset`\n\n"
         "**Commands**\n"
         "`/menu` · `/start` · `/status` · `/settings` · `/jobs` · `/cancel` · "
         "`/help`"
