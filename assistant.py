@@ -310,6 +310,24 @@ def llm_ready() -> bool:
     return bool(os.environ.get("LLM_API_KEY", "").strip())
 
 
+def _model_chain() -> list[str]:
+    """Every model we can rotate through when one is rate-limited."""
+    order = [
+        os.environ.get("LLM_MODEL", "").strip(),
+        "gemini-flash-lite-latest",
+        "gemini-3.1-flash-lite",
+        "gemini-3.1-flash-lite-preview",
+        "gemini-3.6-flash",
+        "gemini-flash-latest",
+        "gemini-3.5-flash",
+    ]
+    out = []
+    for m in order:
+        if m and m not in out:
+            out.append(m)
+    return out
+
+
 def _llm_call(payload: dict, timeout: float = 45) -> dict:
     base = os.environ.get("LLM_BASE_URL", "https://api.openai.com/v1").rstrip("/")
     key = os.environ.get("LLM_API_KEY", "").strip()
@@ -325,7 +343,8 @@ def _llm_call(payload: dict, timeout: float = 45) -> dict:
 
 async def llm_json(system: str, user: str, fallback: dict, *,
                    fast: bool = False, max_tokens: int | None = None,
-                   temperature: float = 0.2) -> dict:
+                   temperature: float = 0.2,
+                   deadline: float | None = None) -> dict:
     """A JSON answer from the model, or `fallback` when there is no key.
 
     `fast=True` is for live auto-replies: one short attempt, one fallback
@@ -341,28 +360,37 @@ async def llm_json(system: str, user: str, fallback: dict, *,
         "messages": [{"role": "system", "content": system},
                      {"role": "user", "content": user}],
     }
-    models = [payload["model"]]
-    fallbacks = (("gemini-flash-lite-latest", "gemini-3.5-flash-lite") if fast
-                 else ("gemini-flash-lite-latest", "gemini-3.5-flash-lite"))
-    for m in fallbacks:
-        if m not in models:
-            models.append(m)
-    attempts = 3 if fast else 5
+    models = _model_chain()
+    attempts = min(len(models), 5 if fast else len(models))
     last = None
     for attempt in range(attempts):
-        payload["model"] = models[min(attempt, len(models) - 1)]
+        if deadline and time.time() >= deadline:
+            break
+        payload["model"] = models[attempt]
+        wait = 8 if fast else 40
+        if deadline:
+            wait = max(2, min(wait, deadline - time.time()))
         try:
-            out = await asyncio.to_thread(
-                _llm_call, payload, 20 if fast else 45)
-            text = out["choices"][0]["message"]["content"]
+            out = await asyncio.to_thread(_llm_call, payload, wait)
+            message = (out.get("choices") or [{}])[0].get("message") or {}
+            text = (message.get("content") or "").strip()
+            if "{" not in text or "}" not in text:
+                raise ValueError("empty content")
             data = json.loads(text[text.index("{"): text.rindex("}") + 1])
-            return data if isinstance(data, dict) else fallback
+            if not isinstance(data, dict) or not isinstance(
+                    data.get("reply"), str):
+                raise ValueError("no reply field")
+            return data
         except Exception as e:
             last = e
+            log(f"llm try {attempt + 1}/{attempts} "
+                f"({models[attempt]}): {type(e).__name__}: {e}")
             if attempt < attempts - 1:
-                await asyncio.sleep(0.4 if fast else 1.5 * (attempt + 1))
+                await asyncio.sleep(0.25 if fast else 1.0)
     log(f"llm failed: {type(last).__name__}: {last}")
-    return fallback
+    out = dict(fallback)
+    out["_failed"] = True
+    return out
 
 
 # ------------------------------------------------------------ classification -
@@ -2313,6 +2341,8 @@ async def make_reply(text: str, mode: str = "draft", peer=None) -> dict:
                 "why": "weekly schedule" if sched else base["why"]}
     if not llm_ready():
         return fallback
+    live = mode in ("auto", "auto_agent")
+    deadline = time.time() + (38 if live else 120)
     if mode == "auto_agent":
         persona = (
             "You are the owner's assistant, but you text exactly like a real "
@@ -2385,9 +2415,10 @@ async def make_reply(text: str, mode: str = "draft", peer=None) -> dict:
     user += f"Incoming message:\n{text[:1500]}"
     out = await llm_json(
         system, user, fallback,
-        fast=(mode in ("auto", "auto_agent")),
+        fast=live,
         max_tokens=260,
-        temperature=0.55 if mode in ("auto", "auto_agent") else 0.45,
+        temperature=0.55 if live else 0.45,
+        deadline=deadline,
     )
     react = (out.get("react") or "").strip()
     if react not in REACTION_SET:
@@ -2424,6 +2455,7 @@ async def make_reply(text: str, mode: str = "draft", peer=None) -> dict:
             fix_system, fix_user,
             {"reply": reply, "react": react, "why": "corrective retry"},
             fast=True, max_tokens=160, temperature=0.7,
+            deadline=deadline,
         )
         better = strip_emoji((fix.get("reply") or "").strip())[:600]
         if better and better.lower().strip(" .!") not in weak:
@@ -2431,7 +2463,8 @@ async def make_reply(text: str, mode: str = "draft", peer=None) -> dict:
     if not reply and (not react or mode not in ("auto", "auto_agent")):
         reply = sched or base["reply"]
     return {"reply": reply, "react": react,
-            "why": (out.get("why") or "drafted reply")[:200]}
+            "why": (out.get("why") or "drafted reply")[:200],
+            "_failed": bool(out.get("_failed")) and not sched}
 
 
 def auto_receipt(_id: int, mode: str, err: str = "") -> str:
@@ -2465,6 +2498,7 @@ def auto_receipt(_id: int, mode: str, err: str = "") -> str:
 
 _PEER_TASKS: dict[str, asyncio.Task] = {}
 _PEER_LOCKS: dict[str, asyncio.Lock] = {}
+_FLUSH_STARTED: dict[str, float] = {}
 _FLUSH_SEM: asyncio.Semaphore | None = None
 _CAP_RETRY: dict[str, asyncio.Task] = {}
 _PEER_FLUSHING: set[str] = set()
@@ -2670,8 +2704,10 @@ def _schedule_flush(bot, worker, owners, peer) -> None:
     old = _PEER_TASKS.get(p)
     if old and old is not current and not old.done():
         if p in _PEER_FLUSHING:
+            log(f"flush schedule: {p} already running")
             return                   # the running answer will pick up the new rows
         old.cancel()
+    log(f"flush schedule: {p} in {_burst_delay(p):.1f}s")
     _PEER_TASKS[p] = asyncio.create_task(_flush_later(bot, worker, owners, p))
 
 
@@ -2770,12 +2806,16 @@ async def flush_peer(bot, worker, owners, peer) -> None:
     """Answer one person's queued burst, never two at the same time."""
     p = str(peer)
     if p in _PEER_FLUSHING:
+        log(f"flush skip: {p} already flushing")
         return
+    log(f"flush start: {p}")
     _PEER_FLUSHING.add(p)
+    _FLUSH_STARTED[p] = time.time()
     try:
         await _flush_peer_locked(bot, worker, owners, p)
     finally:
         _PEER_FLUSHING.discard(p)
+        _FLUSH_STARTED.pop(p, None)
         # a message that arrived in the tiny window at the end of a flush
         try:
             waiting = db().execute(
@@ -2818,6 +2858,7 @@ async def _flush_peer_locked(bot, worker, owners, p: str) -> None:
                     _retry_later(bot, worker, owners, p, left + 2)
                     return
 
+        log(f"flush locked: {p} rows={len(rows)} mode={mode}")
         combined, name, count, last_msg_id = _combine(rows)
         existing = db().execute(
             "select id, msg_id, inbox_msg_id, incoming, status from drafts "
@@ -2828,8 +2869,27 @@ async def _flush_peer_locked(bot, worker, owners, p: str) -> None:
         if mode == "notify":
             info = {"reply": "", "why": "notify only"}
         else:
-            async with _flush_sem():
-                info = await make_reply(context, mode, p)
+            try:
+                async with _flush_sem():
+                    info = await asyncio.wait_for(
+                        make_reply(context, mode, p), 50)
+            except asyncio.TimeoutError:
+                log(f"dm reply timeout: {p}")
+                info = {"reply": "one sec, let me get back to you",
+                        "react": "", "why": "llm timeout", "_failed": True}
+        if info.get("_failed") and mode in ("auto", "auto_agent"):
+            try:
+                tries = int(meta_get(f"llm_try:{p}") or 0)
+            except (TypeError, ValueError):
+                tries = 0
+            if tries < 3:
+                meta_set(f"llm_try:{p}", tries + 1)
+                log(f"dm retry: {p} no model answered "
+                    f"({tries + 1}/3) — keeping the message queued")
+                _retry_later(bot, worker, owners, p, 8)
+                return
+            log(f"dm retry exhausted: {p} — sending the plain fallback")
+        meta_set(f"llm_try:{p}", 0)
         reply = info.get("reply") or ""
         react = (info.get("react") or "").strip()
         if react not in REACTION_SET:
@@ -2873,11 +2933,14 @@ async def _flush_peer_locked(bot, worker, owners, p: str) -> None:
                      f"“{context[:320]}” → {reply[:320] or '(no reply — notify)'}",
                      name or p)
 
-        if existing and inbox_id:
-            await update_inbox(worker, _id)
-        else:
-            await post_inbox(worker, _id)
-        await refresh_summary(worker)
+        try:
+            if existing and inbox_id:
+                await asyncio.wait_for(update_inbox(worker, _id), 12)
+            else:
+                await asyncio.wait_for(post_inbox(worker, _id), 12)
+            await asyncio.wait_for(refresh_summary(worker), 12)
+        except asyncio.TimeoutError:
+            log("inbox mirror timeout")
 
         if mode == "notify":
             card = ui.card(
@@ -2901,9 +2964,17 @@ async def _flush_peer_locked(bot, worker, owners, p: str) -> None:
         else:
             reacted = False
             if react and last_msg_id:
-                reacted = await react_to(worker, p, last_msg_id, react)
+                try:
+                    reacted = await asyncio.wait_for(
+                        react_to(worker, p, last_msg_id, react), 10)
+                except asyncio.TimeoutError:
+                    log(f"reaction timeout: {p}")
             if reply:
-                err = await send_draft(bot, worker, owners[0], _id)
+                try:
+                    err = await asyncio.wait_for(
+                        send_draft(bot, worker, owners[0], _id), 35)
+                except asyncio.TimeoutError:
+                    err = "send timeout"
             elif reacted:
                 db().execute(
                     "update drafts set reply=?, status='sent' where id=?",
@@ -2953,6 +3024,36 @@ async def recover_dm_queue(bot, get_worker, owners) -> None:
             log(f"dm queue recovered: {len(peers)} conversation(s)")
     except Exception as e:
         log(f"dm recover: {type(e).__name__}: {e}")
+
+
+async def dm_queue_watchdog(bot, get_worker, owners) -> None:
+    """Never leave a queued DM unanswered because one flush hung."""
+    while True:
+        await asyncio.sleep(20)
+        try:
+            worker = get_worker()
+            if worker is None:
+                continue
+            rows = db().execute(
+                "select peer, min(ts) from dm_queue group by peer").fetchall()
+            now = time.time()
+            for peer, oldest in rows:
+                p = str(peer)
+                if p in _PEER_FLUSHING:
+                    started = _FLUSH_STARTED.get(p, now)
+                    if now - started < 90:
+                        continue
+                    log(f"dm watchdog: {p} flush stuck "
+                        f"{int(now - started)}s — restarting it")
+                    task = _PEER_TASKS.get(p)
+                    if task and not task.done():
+                        task.cancel()
+                    _PEER_FLUSHING.discard(p)
+                    _FLUSH_STARTED.pop(p, None)
+                if now - float(oldest or now) >= 20:
+                    _schedule_flush(bot, worker, owners, p)
+        except Exception as e:
+            log(f"dm watchdog: {type(e).__name__}: {e}")
 
 
 # ------------------------------------------------------------ offline gap ---
@@ -4894,19 +4995,22 @@ async def daily_loop(get_worker) -> None:
 async def llm_text(messages: list, fallback: str) -> str:
     if not llm_ready():
         return fallback
-    models = [os.environ.get("LLM_MODEL", "gemini-3.5-flash-lite"),
-              "gemini-flash-lite-latest", "gemini-3.5-flash-lite"]
+    models = _model_chain()
     last = None
-    for attempt in range(4):
-        payload = {"model": models[min(attempt, len(models) - 1)],
-                   "temperature": 0.4, "messages": messages}
+    for attempt, model in enumerate(models):
+        payload = {"model": model, "temperature": 0.4,
+                   "messages": messages}
         try:
             out = await asyncio.to_thread(_llm_call, payload)
-            text = (out["choices"][0]["message"]["content"] or "").strip()
-            return text or fallback
+            message = (out.get("choices") or [{}])[0].get("message") or {}
+            text = (message.get("content") or "").strip()
+            if text:
+                return text
         except Exception as e:
             last = e
-            await asyncio.sleep(1.2 * (attempt + 1))
+            log(f"chat llm try {attempt + 1}/{len(models)} "
+                f"({model}): {type(e).__name__}: {e}")
+            await asyncio.sleep(0.5)
     log(f"chat llm failed: {type(last).__name__}: {last}")
     return fallback
 
@@ -6504,6 +6608,7 @@ def register(bot, get_worker, owner: int | list[int]) -> None:
         loop.create_task(backfill_activity())
         loop.create_task(daily_loop(get_worker))
         loop.create_task(recover_dm_queue(bot, get_worker, owners))
+        loop.create_task(dm_queue_watchdog(bot, get_worker, owners))
     except RuntimeError:
         pass
 
