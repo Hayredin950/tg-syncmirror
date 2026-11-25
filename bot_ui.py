@@ -1910,7 +1910,7 @@ def main() -> None:
         if cmd in ("/ai", "/assistant", "/feed", "/sources", "/prefs", "/digest",
                    "/style", "/memory", "/remember", "/forget", "/reset",
                    "/drafts", "/today", "/yesterday", "/history", "/schedule",
-                   "/discover", "/scan", "/checkin", "/topics"):
+                   "/discover", "/scan", "/checkin", "/topics", "/dm"):
             if await assistant.command(event, cmd, text.split()[1:]):
                 return
         if cmd == "/menu":

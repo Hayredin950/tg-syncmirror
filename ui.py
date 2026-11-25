@@ -147,9 +147,12 @@ def help_card() -> str:
         "I remember what happened in your Telegram today, yesterday and the "
         "day before. `/today` · `/yesterday` · `/history`, or just ask "
         "\"what happened yesterday?\"\n\n"
-        "**DM drafts**\n"
-        "When someone DMs you, the proposed reply appears in 📥 **Drafts** and "
-        "in the 📥 inbox topic. Nothing is sent until you tap ✅ Send.\n\n"
+        "**DM replies**\n"
+        "Choose how I answer each person: 📝 **draft** (nothing sent until you "
+        "tap ✅), 🤖 **auto · signed** (adds the @SyncMirrorBot signature), "
+        "⚡ **auto · silent**, 📩 **notify only**, or 🔕 **off**. `/dm` sets "
+        "the default and the master switch; `/dm to <id|@user> <mode>` sets "
+        "one person. Drafts also appear in the 📥 inbox topic.\n\n"
         "**Assistant**\n"
         "Open 🧠 **Assistant** or type anything in this chat. "
         "`/remember <fact>` · `/memory` · `/forget <text>` · `/style` · "
@@ -161,8 +164,8 @@ def help_card() -> str:
         "📎 other and 🏫 campus. `/discover` scans now. `/topics` shows how "
         "each topic stays alive.\n\n"
         "**Commands**\n"
-        "`/menu` · `/start` · `/status` · `/settings` · `/topics` · `/jobs` · "
-        "`/discover` · `/checkin` · `/cancel` · `/help`"
+        "`/menu` · `/start` · `/status` · `/settings` · `/topics` · `/dm` · "
+        "`/jobs` · `/discover` · `/checkin` · `/cancel` · `/help`"
     )
 
 

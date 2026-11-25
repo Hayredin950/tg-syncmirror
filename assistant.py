@@ -91,9 +91,15 @@ DEFAULT_PREFS = {
 
 DEFAULT_SETTINGS = {
     "dm_enabled": False,
-    "dm_mode": "draft",          # draft | auto
-    "cooldown_min": 10,          # per person
+    "dm_mode": "draft",          # off | draft | auto_agent | auto | notify
+    "dm_signature": "— By @SyncMirrorBot · he replies when he is available",
+    "cooldown_min": 10,          # per person (auto-reply pacing)
     "daily_cap": 25,             # drafts/replies per day
+    "burst_seconds": 25,         # wait this long after the last message
+    "burst_max_wait": 120,       # never hold a burst longer than this
+    "burst_max_msgs": 15,        # messages merged into one reply
+    "flush_concurrency": 3,      # bursts answered in parallel across people
+    "catchup_max_posts": 20,     # posts recovered after a long offline gap
     "collect_enabled": False,
     "poll_secs": 300,
     "max_posts_per_run": 8,
@@ -224,6 +230,13 @@ def db() -> sqlite3.Connection:
         create table if not exists topic_health(
             cat text primary key, last_ts real, last_source text,
             last_kind text, posts integer default 0);
+        create table if not exists peer_modes(
+            peer text primary key, mode text, note text, ts real);
+        create table if not exists dm_queue(
+            id integer primary key autoincrement, peer text, user_name text,
+            kind text, body text, ts real);
+        create table if not exists dm_seen(
+            peer text, msg_id integer, ts real, primary key(peer, msg_id));
         create table if not exists meta(k text primary key, v text);
         """)
         cols = {r[1] for r in _STORE.execute("pragma table_info(sources)")}
@@ -254,6 +267,20 @@ def meta_set(k: str, v) -> None:
 
 def log(msg: str) -> None:
     print(f"[ai] {time.time():.0f} {msg}", flush=True)
+
+
+def short_duration(seconds: float) -> str:
+    secs = max(0, int(seconds or 0))
+    if secs < 60:
+        return f"{secs}s"
+    mins = secs // 60
+    hours = mins // 60
+    days = hours // 24
+    if days:
+        return f"{days}d {hours % 24}h"
+    if hours:
+        return f"{hours}h {mins % 60}m"
+    return f"{mins}m"
 
 
 # --------------------------------------------------------------------- llm ---
@@ -490,16 +517,27 @@ async def analyse(text: str) -> dict:
     return merged
 
 
+def telegram_from_link(url: str) -> str:
+    """Return the Telegram chat link behind any t.me URL (post or invite)."""
+    u = str(url or "").strip()
+    m = re.match(r"(?:https?://)?t\.me/(c/)?([^/?#]+)", u, re.I)
+    if not m:
+        return ""
+    if m.group(1):
+        return f"https://t.me/c/{m.group(2)}"
+    return f"https://t.me/{m.group(2)}"
+
+
 def post_link(msg, ref: str) -> str:
     """Best public link to the original post."""
     ref = str(ref or "")
-    if ref.startswith("@") and len(ref) > 2:
-        return f"https://t.me/{ref[1:]}/{msg.id}"
+    if ref.startswith(("@", "http://", "https://", "t.me/")):
+        if ref.startswith("@"):
+            return f"https://t.me/{ref[1:]}/{msg.id}"
+        return ref if ref.startswith("http") else f"https://{ref}"
     if ref.lstrip("-").isdigit():
         cid = ref.replace("-100", "", 1).lstrip("-")
         return f"https://t.me/c/{cid}/{msg.id}"
-    if ref and not ref.isdigit():
-        return f"https://t.me/{ref.lstrip('@')}/{msg.id}"
     return ""
 
 
@@ -783,8 +821,10 @@ def relay_bot_ready(chan) -> bool:
 def source_chat_link(ref: str) -> str:
     """Link to the source chat itself (not one message)."""
     ref = str(ref or "").strip()
-    if ref.startswith("@") and len(ref) > 2:
-        return f"https://t.me/{ref[1:]}"
+    if ref.startswith(("@", "http://", "https://", "t.me/")):
+        if ref.startswith("@"):
+            return f"https://t.me/{ref[1:]}"
+        return telegram_from_link(ref) or ref
     if ref.lstrip("-").isdigit():
         cid = ref.replace("-100", "", 1).lstrip("-")
         return f"https://t.me/c/{cid}"
@@ -794,11 +834,15 @@ def source_chat_link(ref: str) -> str:
 
 
 def source_footer(title: str, link: str = "", ref: str = "") -> str:
-    """Visible provenance: which channel/group this came from + original post."""
+    """Visible provenance: Telegram source chat + original post.
+
+    Telegram-sourced posts always name the channel/group and link straight to
+    it, so the original can be opened in Telegram as well as on the web.
+    """
     out = f"📡 Source: {title}"
-    chat = source_chat_link(ref)
+    chat = source_chat_link(ref) or telegram_from_link(link)
     if chat and chat != link:
-        out += f"\n🔗 Channel: {chat}"
+        out += f"\n📢 Telegram: {chat}"
     if link:
         out += f"\n🔗 Original post: {link}"
     return out
@@ -1092,7 +1136,25 @@ def recent_title_dup(title: str, hours: int = 72) -> bool:
     return False
 
 
-async def collect_once(bot, worker, limit_per_source: int = 40) -> dict:
+_COLLECT_LOCK: asyncio.Lock | None = None
+
+
+def _collect_lock() -> asyncio.Lock:
+    global _COLLECT_LOCK
+    if _COLLECT_LOCK is None:
+        _COLLECT_LOCK = asyncio.Lock()
+    return _COLLECT_LOCK
+
+
+async def collect_once(bot, worker, limit_per_source: int = 40,
+                       post_budget: int | None = None) -> dict:
+    """One collect pass at a time, even if poll and catch-up overlap."""
+    async with _collect_lock():
+        return await _collect_once(bot, worker, limit_per_source, post_budget)
+
+
+async def _collect_once(bot, worker, limit_per_source: int = 40,
+                        post_budget: int | None = None) -> dict:
     """Read new posts from every source, classify, dedupe, and post."""
     stats = {"sources": 0, "read": 0, "posted": 0, "forwarded": 0,
              "skipped": 0, "dup": 0, "errors": [], "new": []}
@@ -1100,7 +1162,7 @@ async def collect_once(bot, worker, limit_per_source: int = 40) -> dict:
     if not SET.get("collect_enabled"):
         return stats
     topics = await ensure_topics(worker)      # bots cannot resolve invite links
-    budget = int(SET.get("max_posts_per_run") or 8)
+    budget = int(post_budget or SET.get("max_posts_per_run") or 8)
     try:
         dest = await target(worker)
     except Exception as e:
@@ -1126,10 +1188,19 @@ async def collect_once(bot, worker, limit_per_source: int = 40) -> dict:
         title = (getattr(ent, "title", None)
                  or getattr(ent, "username", None)
                  or str(getattr(ent, "id", ref)))
+        async def _read_batch():
+            # oldest-first, so a long offline gap is read page by page instead
+            # of jumping to the newest 40 and silently skipping the rest.
+            # A brand-new source starts from its newest posts, not its history.
+            if int(last_id or 0) <= 0:
+                return await worker.get_messages(
+                    ent, limit=limit_per_source)
+            return [m async for m in worker.iter_messages(
+                ent, limit=limit_per_source, min_id=int(last_id),
+                reverse=True)]
+
         try:
-            msgs = await asyncio.wait_for(
-                worker.get_messages(ent, limit=limit_per_source,
-                                    min_id=int(last_id or 0)), 60)
+            msgs = await asyncio.wait_for(_read_batch(), 90)
         except Exception as e:
             stats["errors"].append(f"{ref}: {type(e).__name__}")
             log(f"read {ref} failed: {type(e).__name__}: {e}")
@@ -1594,7 +1665,12 @@ def discover_card(it: dict) -> str:
     src = it.get("source") or "web"
     home = source_home(src)
     if home:
-        rows.append(f"📡 Source: [{ui.clip(src, 40)}]({home})")
+        rows.append(f"🌐 Source: [{ui.clip(src, 40)}]({home})")
+    else:
+        rows.append(f"🌐 Source: {ui.clip(src, 60)}")
+    tg = it.get("telegram") or telegram_from_link(it.get("link") or "")
+    if tg:
+        rows.append(f"📢 Telegram: {tg}")
     if it.get("link"):
         rows.append(f"🔗 Original: {it['link']}")
     note = "🔎 Check the original before applying"
@@ -1836,19 +1912,83 @@ async def poll_loop(bot, get_worker) -> None:
 
 # --------------------------------------------------------------- dm drafts ---
 
+DM_MODES = ("off", "draft", "auto_agent", "auto", "notify")
+DM_LABEL = {
+    "off": "🔕 off",
+    "draft": "📝 draft",
+    "auto_agent": "🤖 auto · signed",
+    "auto": "⚡ auto · silent",
+    "notify": "📩 notify only",
+}
+DM_HELP = {
+    "off": "ignore this person completely",
+    "draft": "write a draft; send only when you tap ✅",
+    "auto_agent": "reply automatically and sign as @SyncMirrorBot",
+    "auto": "reply automatically without a signature",
+    "notify": "no reply; just tell you they wrote",
+}
+
+
+def peer_mode(peer_id) -> str:
+    row = db().execute("select mode from peer_modes where peer=?",
+                       (str(peer_id),)).fetchone()
+    mode = (row[0] if row and row[0] else SET.get("dm_mode") or "draft")
+    return mode if mode in DM_MODES else "draft"
+
+
+def set_peer_mode(peer_id, mode: str, note: str = "") -> None:
+    if mode not in DM_MODES + ("inherit",):
+        return
+    if mode == "inherit":
+        db().execute("delete from peer_modes where peer=?", (str(peer_id),))
+    else:
+        db().execute(
+            "insert into peer_modes(peer,mode,note,ts) values (?,?,?,?) "
+            "on conflict(peer) do update set mode=excluded.mode, "
+            "note=excluded.note, ts=excluded.ts",
+            (str(peer_id), mode, (note or "")[:80], time.time()))
+    db().commit()
+
+
+def peer_overrides() -> list:
+    return db().execute(
+        "select peer,mode,note,ts from peer_modes order by ts desc").fetchall()
+
+
+def peer_name(peer) -> str:
+    row = db().execute(
+        "select user_name from drafts where peer=? order by ts desc limit 1",
+        (str(peer),)).fetchone()
+    return (row[0] if row and row[0] else "") or ""
+
+
+def signed_reply(reply: str, mode: str) -> str:
+    """Append the agent signature for auto_agent mode."""
+    body = (reply or "").rstrip()
+    if mode != "auto_agent":
+        return body
+    sig = (SET.get("dm_signature") or "").strip()
+    if sig and sig not in body:
+        body += "\n\n" + sig
+    return body
+
+
 def dm_allowed(peer_id: int) -> bool:
     if not SET.get("dm_enabled"):
         return False
     if peer_id in (777000, 1087968824, 136817688):     # telegram / bots
         return False
-    return True
+    return peer_mode(peer_id) != "off"
 
 
 def budget_left() -> bool:
-    today = dt.datetime.now().date().isoformat()
     n = db().execute("select count(*) from drafts where ts >= ?",
                      (time.time() - 86400,)).fetchone()[0]
-    return n < int(SET.get("daily_cap") or 25)
+    try:
+        cap = int(SET.get("daily_cap"))
+    except (TypeError, ValueError):
+        cap = 25
+    return n < max(0, cap)
 
 
 def recent_draft(peer_id: int) -> bool:
@@ -1870,26 +2010,40 @@ def draft_text(row) -> str:
 
 
 def draft_buttons(_id: int):
+    row = db().execute("select peer from drafts where id=?", (_id,)).fetchone()
+    peer = row[0] if row else ""
     return [
         [Button.inline("✅ Send", f"as:ok:{_id}".encode()),
          Button.inline("✏️ Edit", f"as:ed:{_id}".encode())],
         [Button.inline("🔄 Rewrite", f"as:rw:{_id}".encode()),
          Button.inline("❌ Dismiss", f"as:no:{_id}".encode())],
-        [Button.inline("⏸ Turn off drafts", b"as:off")],
+        [Button.inline("⚙️ This person", f"as:pmshow:{peer}".encode())],
+        [Button.inline("⏸ Turn off DM replies", b"as:off")],
     ]
 
 
-async def make_reply(text: str) -> dict:
+async def make_reply(text: str, mode: str = "draft") -> dict:
     base = {"reply": "Hi 👋 thanks for your message — I'll get back to you shortly.",
             "why": "template (no LLM key)"}
     if not llm_ready():
         return base
+    if mode == "auto_agent":
+        persona = (
+            "You reply for the owner of this Telegram account, but the message "
+            "is signed by @SyncMirrorBot, their assistant. Do not pretend to be "
+            "the owner and do not claim to be a human. Be warm, brief and "
+            "honest: say the owner will follow up personally when needed."
+        )
+    else:
+        persona = (
+            "You draft replies for the owner of this Telegram account. Write as "
+            "the owner, first person, warm and brief. Never claim to be an AI."
+        )
     system = (
-        "You draft replies for the owner of this Telegram account. Reply with "
-        'JSON only: {"reply": "...", "why": "one short line"}. '
-        "Write as the owner, first person, warm and brief (max 3 sentences), no "
-        "invented promises, no prices. If the message is a question you cannot "
-        "answer, say you will check and come back. Never claim to be an AI."
+        persona + " Reply with JSON only: "
+        '{"reply": "...", "why": "one short line"}. '
+        "Max 3 sentences, no invented promises, no prices. If the message is a "
+        "question you cannot answer, say you will check and come back."
     )
     profile = (SET.get("profile") or "").strip()
     user = ((f"About the owner:\n{profile[:1600]}\n\n" if profile else "")
@@ -1899,45 +2053,685 @@ async def make_reply(text: str) -> dict:
     return {"reply": reply, "why": (out.get("why") or "drafted reply")[:200]}
 
 
+def auto_receipt(_id: int, mode: str, err: str = "") -> str:
+    row = db().execute(
+        "select peer, user_name, incoming, reply, ts from drafts where id=?",
+        (_id,)).fetchone()
+    if not row:
+        return ""
+    peer, name, incoming, reply, ts = row
+    when = dt.datetime.fromtimestamp(ts or time.time()).strftime("%b %d · %H:%M")
+    head = ("✅ **Auto-replied**" if not err else "⚠️ **Auto-reply failed**")
+    rows = [
+        ui.field("👤", "To", f"{ui.clip(name or peer, 30)} · `{peer}`"),
+        ui.field("🚦", "Mode", DM_LABEL.get(mode, mode)),
+        ui.field("🕒", "When", when),
+        f"**They wrote**\n{ui.clip(incoming or '(no text)', 360)}",
+        f"**Sent**\n{ui.clip(reply or '—', 700)}",
+    ]
+    if err:
+        rows.append(f"⚠️ {ui.clip(err, 160)}")
+    return ui.card(f"{head} · #{_id}", rows,
+                   "Tap ⚙️ This person to change the mode for them")
+
+
+# ------------------------------------------------------- dm burst handling ---
+# People write in bursts, several people write at once, and a burst can mix
+# text, photos, voice notes and files. Every message goes into a per-person
+# queue; the queue is merged and answered after a short silence. Bursts from
+# different people run in parallel up to a small cap, while one person's
+# messages are always processed in order.
+
+_PEER_TASKS: dict[str, asyncio.Task] = {}
+_PEER_LOCKS: dict[str, asyncio.Lock] = {}
+_FLUSH_SEM: asyncio.Semaphore | None = None
+_CAP_RETRY: dict[str, asyncio.Task] = {}
+_PEER_FLUSHING: set[str] = set()
+_CAP_NOTICE_TS = 0.0
+
+
+def _flush_sem() -> asyncio.Semaphore:
+    global _FLUSH_SEM
+    if _FLUSH_SEM is None:
+        _FLUSH_SEM = asyncio.Semaphore(
+            max(1, int(SET.get("flush_concurrency") or 3)))
+    return _FLUSH_SEM
+
+
+def _peer_lock(peer) -> asyncio.Lock:
+    return _PEER_LOCKS.setdefault(str(peer), asyncio.Lock())
+
+
+def _doc_attr(media, field: str) -> str:
+    doc = getattr(media, "document", None)
+    if not doc:
+        return ""
+    direct = getattr(doc, field, "") or ""
+    if direct:
+        return str(direct)
+    for attr in (getattr(doc, "attributes", None) or []):
+        value = getattr(attr, field, "") or ""
+        if value:
+            return str(value)
+    return ""
+
+
+def _duration(media) -> str:
+    secs = 0
+    doc = getattr(media, "document", None)
+    for attr in (getattr(doc, "attributes", None) or []):
+        secs = int(getattr(attr, "duration", 0) or 0)
+        if secs:
+            break
+    return f" {secs}s" if secs else ""
+
+
+def message_descriptor(m, raw_text: str = "") -> tuple[str, str]:
+    """Return (kind, body) for text, captions, voice, files, stickers, ..."""
+    text = (raw_text or "").strip()
+    cap = (getattr(m, "caption", "") or "").strip()
+    media = getattr(m, "media", None) if m is not None else None
+    if media is None or isinstance(media, (types.MessageMediaWebPage,
+                                           types.MessageMediaEmpty)):
+        return "text", text
+    body = cap or text
+    if getattr(m, "photo", None) is not None:
+        return "photo", body
+    if getattr(m, "voice", None) is not None:
+        return "voice note" + _duration(m.voice), body
+    if getattr(m, "video_note", None) is not None:
+        return "round video" + _duration(m.video_note), body
+    if getattr(m, "video", None) is not None:
+        return "video" + _duration(m.video), body
+    if getattr(m, "audio", None) is not None:
+        label = _doc_attr(m.audio, "title") or _doc_attr(m.audio, "file_name")
+        return "audio" + (f" {ui.clip(label, 40)}" if label else "") \
+            + _duration(m.audio), body
+    if getattr(m, "animation", None) is not None:
+        return "GIF", body
+    if getattr(m, "sticker", None) is not None:
+        return "sticker", body
+    doc = getattr(m, "document", None)
+    if doc is not None:
+        fname = _doc_attr(media, "file_name")
+        return "file" + (f" {ui.clip(fname, 48)}" if fname else ""), body
+    return "media", body
+
+
+def dm_descriptor(event) -> tuple[str, str]:
+    return message_descriptor(getattr(event, "message", None), event.raw_text)
+
+
+def dm_sender_name(sender) -> str:
+    name = " ".join(x for x in [getattr(sender, "first_name", ""),
+                                getattr(sender, "last_name", "")] if x).strip()
+    return name or getattr(sender, "username", "") or ""
+
+
+def recent_sent(peer_id) -> float:
+    row = db().execute("select ts from drafts where peer=? and status='sent' "
+                       "order by ts desc limit 1", (str(peer_id),)).fetchone()
+    return float(row[0]) if row else 0.0
+
+
+def _numbered(lines: list[str]) -> str:
+    if not lines:
+        return ""
+    if len(lines) == 1:
+        return lines[0][:3900]
+    return "\n".join(f"{i}. {part}" for i, part in
+                     enumerate(lines, 1))[:3900]
+
+
+def _split_numbered(text: str) -> list[str]:
+    out = []
+    for line in (text or "").splitlines():
+        line = re.sub(r"^\s*\d+\.\s*", "", line).strip()
+        if line:
+            out.append(line)
+    return out
+
+
+def _combine(rows) -> tuple[str, str, int]:
+    parts = []
+    name = ""
+    for _rid, uname, kind, body, ts in rows:
+        name = name or (uname or "")
+        body = " ".join((body or "").split())
+        line = body if kind == "text" else f"[{kind}] {body}".strip()
+        parts.append(line or f"[{kind}]")
+    return _numbered(parts), name, len(parts)
+
+
+def _merge_incoming(previous: str, new: str) -> str:
+    """Keep the whole conversation in one card when a burst is updated."""
+    lines = _split_numbered(previous) + _split_numbered(new)
+    return _numbered(lines)
+
+
+def dm_seen(peer, msg_id) -> bool:
+    if msg_id is None:
+        return False
+    row = db().execute("select 1 from dm_seen where peer=? and msg_id=?",
+                       (str(peer), int(msg_id))).fetchone()
+    return bool(row)
+
+
+def mark_dm_seen(peer, msg_id, ts: float | None = None) -> None:
+    if msg_id is None:
+        return
+    db().execute("insert or ignore into dm_seen(peer,msg_id,ts) values (?,?,?)",
+                 (str(peer), int(msg_id), ts or time.time()))
+    db().commit()
+
+
+def queue_dm_row(peer, name: str, kind: str, body: str,
+                 ts: float | None = None) -> None:
+    db().execute(
+        "insert into dm_queue(peer,user_name,kind,body,ts) values (?,?,?,?,?)",
+        (str(peer), name or str(peer), kind, (body or "")[:900],
+         ts or time.time()))
+    db().commit()
+
+
 async def handle_dm(bot, worker, event, owners: list[int]) -> None:
+    """Queue one incoming DM; the burst worker answers when the person stops."""
     peer = event.sender_id
     if not peer or peer in owners or not event.is_private:
         return
     sender = await event.get_sender()
     if getattr(sender, "bot", False) or getattr(sender, "deleted", False):
         return
-    text = (event.raw_text or "").strip()
-    if len(text) < 2:
+    if not dm_allowed(peer):
         return
-    if not dm_allowed(peer) or not budget_left() or recent_draft(peer):
+    kind, body = dm_descriptor(event)
+    if kind == "text" and not body:
         return
-    info = await make_reply(text)
-    name = " ".join(x for x in [getattr(sender, "first_name", ""),
-                                getattr(sender, "last_name", "")] if x).strip()
-    cur = db().execute(
-        "insert into drafts(peer, user_name, incoming, reply, why, ts) "
-        "values (?,?,?,?,?,?)",
-        (str(peer), name or str(peer), text[:2000], info["reply"], info["why"],
-         time.time()))
-    db().commit()
-    _id = cur.lastrowid
-    log_activity("dm", name or str(peer),
-                 f"“{text[:320]}” → {info['reply'][:320]}",
-                 name or str(peer))
-    await post_inbox(worker, _id)
-    await refresh_summary(worker)
-    card = draft_text((_id, str(peer), name or str(peer), text[:2000],
-                       info["reply"], info["why"]))
+    if dm_seen(peer, getattr(event, "id", None)):
+        return
+    mark_dm_seen(peer, getattr(event, "id", None))
+    name = dm_sender_name(sender) or str(peer)
+    queue_dm_row(peer, name, kind, body)
+    log(f"dm queued: {peer} [{kind}] {len(body)} chars")
+    _schedule_flush(bot, worker, owners, peer)
+
+
+def _burst_delay(peer) -> float:
+    row = db().execute("select min(ts), count(*) from dm_queue where peer=?",
+                       (str(peer),)).fetchone()
+    if not row or not row[1]:
+        return 0.0
+    first = float(row[0] or time.time())
+    window = max(3.0, float(SET.get("burst_seconds") or 25))
+    max_wait = max(window, float(SET.get("burst_max_wait") or 120))
+    return max(0.0, min(window, first + max_wait - time.time()))
+
+
+def _schedule_flush(bot, worker, owners, peer) -> None:
+    p = str(peer)
+    current = asyncio.current_task()
+    old = _PEER_TASKS.get(p)
+    if old and old is not current and not old.done():
+        if p in _PEER_FLUSHING:
+            return                   # the running answer will pick up the new rows
+        old.cancel()
+    _PEER_TASKS[p] = asyncio.create_task(_flush_later(bot, worker, owners, p))
+
+
+async def _flush_later(bot, worker, owners, peer) -> None:
+    try:
+        await asyncio.sleep(_burst_delay(peer))
+        await flush_peer(bot, worker, owners, peer)
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        log(f"burst flush: {type(e).__name__}: {e}")
+    finally:
+        if _PEER_TASKS.get(peer) is asyncio.current_task():
+            _PEER_TASKS.pop(peer, None)
+
+
+def _retry_later(bot, worker, owners, peer, delay: float) -> None:
+    p = str(peer)
+    current = asyncio.current_task()
+
+    async def _retry():
+        try:
+            await asyncio.sleep(max(5.0, delay))
+            await flush_peer(bot, worker, owners, p)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log(f"burst retry: {type(e).__name__}: {e}")
+        finally:
+            if _CAP_RETRY.get(p) is asyncio.current_task():
+                _CAP_RETRY.pop(p, None)
+
+    old = _CAP_RETRY.get(p)
+    if old and old is not current and not old.done():
+        old.cancel()
+    _CAP_RETRY[p] = asyncio.create_task(_retry())
+
+
+async def _send_or_edit(bot, owners, msg_id, text, buttons) -> int | None:
+    """Edit the existing owner card in place, else send a fresh one."""
+    if msg_id:
+        for owner in owners:
+            try:
+                await bot.edit_message_text(owner, int(msg_id), text,
+                                            buttons=buttons,
+                                            link_preview=False)
+                return int(msg_id)
+            except Exception as e:
+                if "not modified" in str(e).lower():
+                    return int(msg_id)
+                log(f"card edit failed: {type(e).__name__}: {e}")
+                break
     for owner in owners:
         try:
-            sent = await bot.send_message(owner, card, buttons=draft_buttons(_id))
-            db().execute("update drafts set msg_id=? where id=?", (sent.id, _id))
-            db().commit()
+            sent = await bot.send_message(owner, text, buttons=buttons,
+                                          link_preview=False)
+            return getattr(sent, "id", None)
+        except Exception as e:
+            log(f"card delivery failed: {type(e).__name__}: {e}")
+    return None
+
+
+async def _cap_notice(bot, owners, peer, queued: int) -> None:
+    global _CAP_NOTICE_TS
+    if time.time() - _CAP_NOTICE_TS < 3600:
+        return
+    _CAP_NOTICE_TS = time.time()
+    card = ui.card("⏳ **Daily DM limit reached**", [
+        f"`{peer}` sent {queued} message(s); they are saved in the queue.",
+        "Nothing was lost. Queued messages resume when the 24-hour window "
+        "clears, or raise the cap from `/dm`.",
+    ], "No incoming message is silently dropped")
+    for owner in owners:
+        try:
+            await bot.send_message(owner, card)
             break
         except Exception as e:
-            log(f"draft delivery failed: {type(e).__name__}: {e}")
-    if SET.get("dm_mode") == "auto":
-        await send_draft(bot, worker, owners[0], _id)
+            log(f"cap notice failed: {type(e).__name__}: {e}")
+
+
+async def flush_peer(bot, worker, owners, peer) -> None:
+    """Answer one person's queued burst, never two at the same time."""
+    p = str(peer)
+    if p in _PEER_FLUSHING:
+        return
+    _PEER_FLUSHING.add(p)
+    try:
+        await _flush_peer_locked(bot, worker, owners, p)
+    finally:
+        _PEER_FLUSHING.discard(p)
+        # a message that arrived in the tiny window at the end of a flush
+        try:
+            waiting = db().execute(
+                "select 1 from dm_queue where peer=? limit 1", (p,)).fetchone()
+            if waiting and p not in _CAP_RETRY:
+                _schedule_flush(bot, worker, owners, p)
+        except Exception as e:
+            log(f"burst reschedule: {type(e).__name__}: {e}")
+
+
+async def _flush_peer_locked(bot, worker, owners, p: str) -> None:
+    async with _peer_lock(p):
+        limit = max(1, int(SET.get("burst_max_msgs") or 15))
+        rows = db().execute(
+            "select id, user_name, kind, body, ts from dm_queue "
+            "where peer=? order by id limit ?", (p, limit)).fetchall()
+        if not rows:
+            return
+        mode = peer_mode(p)
+        if mode == "off" or not SET.get("dm_enabled"):
+            db().execute("delete from dm_queue where peer=?", (p,))
+            db().commit()
+            return
+        if not budget_left():
+            await _cap_notice(bot, owners, p, len(rows))
+            _retry_later(bot, worker, owners, p, 1800)
+            return
+        last_sent = recent_sent(p)
+        if mode in ("auto_agent", "auto") and last_sent:
+            cool = float(SET.get("cooldown_min") or 10) * 60
+            left = cool - (time.time() - last_sent)
+            if left > 0:
+                log(f"dm cooldown: {p} waits {int(left)}s")
+                _retry_later(bot, worker, owners, p, left + 2)
+                return
+
+        combined, name, count = _combine(rows)
+        existing = db().execute(
+            "select id, msg_id, inbox_msg_id, incoming, status from drafts "
+            "where peer=? and status in ('open','noted') "
+            "order by ts desc limit 1", (p,)).fetchone()
+        previous = existing[3] if existing else ""
+        context = _merge_incoming(previous, combined) if previous else combined
+        if mode == "notify":
+            info = {"reply": "", "why": "notify only"}
+        else:
+            async with _flush_sem():
+                info = await make_reply(context, mode)
+        reply = info.get("reply") or ""
+        status = "open"
+        if mode == "notify":
+            reply, status = "", "noted"
+        elif mode in ("auto_agent", "auto"):
+            reply = signed_reply(reply, mode)
+
+        keep_draft = bool(existing and mode == "notify"
+                          and existing[4] == "open")
+        if keep_draft:
+            # switching a person to notify must not erase a pending draft
+            _id, msg_id, inbox_id = existing[:3]
+            db().execute(
+                "update drafts set user_name=?, incoming=?, ts=? where id=?",
+                (name or p, context, time.time(), _id))
+            db().commit()
+            action = "kept-draft"
+        elif existing:
+            _id, msg_id, inbox_id = existing[:3]
+            db().execute(
+                "update drafts set user_name=?, incoming=?, reply=?, why=?, "
+                "status=?, ts=? where id=?",
+                (name or p, context, reply, info.get("why") or "", status,
+                 time.time(), _id))
+            db().commit()
+            action = "updated"
+        else:
+            cur = db().execute(
+                "insert into drafts(peer,user_name,incoming,reply,why,status,ts) "
+                "values (?,?,?,?,?,?,?)",
+                (p, name or p, context, reply, info.get("why") or "",
+                 status, time.time()))
+            db().commit()
+            _id, msg_id, inbox_id = cur.lastrowid, None, None
+            action = "new"
+
+        log_activity("dm", name or p,
+                     f"“{context[:320]}” → {reply[:320] or '(no reply — notify)'}",
+                     name or p)
+
+        if existing and inbox_id:
+            await update_inbox(worker, _id)
+        else:
+            await post_inbox(worker, _id)
+        await refresh_summary(worker)
+
+        if mode == "notify":
+            card = ui.card(
+                f"📩 **New DM from {ui.clip(name or p, 32)}**",
+                [ui.clip(context, 600),
+                 f"🚦 Mode: {DM_LABEL['notify']} — nothing was sent."],
+                f"{count} message(s) · tap a mode to answer")
+            buttons = [[Button.inline("📝 Draft a reply",
+                                      f"as:rw:{_id}".encode()),
+                        Button.inline("⚙️ This person",
+                                      f"as:pmshow:{p}".encode())],
+                       [Button.inline("📥 All drafts", b"as:list")]]
+            new_msg = await _send_or_edit(bot, owners,
+                                          None if keep_draft else msg_id,
+                                          card, buttons)
+        elif mode == "draft":
+            card = draft_text((_id, p, name or p, context, reply,
+                               info.get("why") or ""))
+            new_msg = await _send_or_edit(bot, owners, msg_id, card,
+                                          draft_buttons(_id))
+        else:
+            err = await send_draft(bot, worker, owners[0], _id)
+            card = auto_receipt(_id, mode, err)
+            buttons = [[Button.inline("⚙️ This person",
+                                      f"as:pmshow:{p}".encode()),
+                        Button.inline("📥 All drafts", b"as:list")]]
+            new_msg = await _send_or_edit(bot, owners, msg_id, card, buttons)
+
+        if new_msg and new_msg != msg_id and not keep_draft:
+            db().execute("update drafts set msg_id=? where id=?",
+                         (new_msg, _id))
+            db().commit()
+
+        ids = [r[0] for r in rows]
+        db().execute(
+            f"delete from dm_queue where id in ({','.join('?' * len(ids))})",
+            ids)
+        db().commit()
+        left = db().execute("select count(*) from dm_queue where peer=?",
+                            (p,)).fetchone()[0]
+        if left:
+            _schedule_flush(bot, worker, owners, p)
+        log(f"dm burst {action}: {p} msgs={count} reply={len(reply)} "
+            f"mode={mode} left={left}")
+
+
+async def recover_dm_queue(bot, get_worker, owners) -> None:
+    """After a restart, answer conversations that were still queued."""
+    await asyncio.sleep(5)
+    try:
+        worker = get_worker()
+        peers = [r[0] for r in db().execute(
+            "select distinct peer from dm_queue").fetchall()]
+        for peer in peers:
+            _schedule_flush(bot, worker, owners, peer)
+        if peers:
+            log(f"dm queue recovered: {len(peers)} conversation(s)")
+    except Exception as e:
+        log(f"dm recover: {type(e).__name__}: {e}")
+
+
+# ------------------------------------------------------------ offline gap ---
+# The account keeps per-source message pointers and a heartbeat. On startup
+# the assistant reads whatever arrived while the machine was off: channel
+# posts are paged oldest-first, private messages are queued per person, and
+# the owner gets one catch-up report. Nothing is skipped just because the
+# newest page no longer contains the missed posts.
+
+async def dm_backfill(bot, worker, owners: list[int], since: float,
+                      max_peers: int = 40, per_peer: int = 30) -> dict:
+    """Queue private messages that arrived while the account was offline."""
+    stats = {"peers": 0, "messages": 0, "queued": 0, "seen": 0,
+             "truncated": 0, "errors": []}
+    if worker is None or since <= 0 or not SET.get("dm_enabled"):
+        return stats
+    dialogs = []
+    seen_peers: set = set()
+    for folder in (0, 1):                 # main folder and archived chats
+        try:
+            async for dialog in worker.iter_dialogs(limit=150, folder=folder):
+                if not getattr(dialog, "is_user", False):
+                    continue
+                ent = getattr(dialog, "entity", None)
+                uid = getattr(ent, "id", None)
+                if (not uid or uid in owners or uid in seen_peers
+                        or getattr(ent, "bot", False)
+                        or getattr(ent, "deleted", False)):
+                    continue
+                last = getattr(getattr(dialog, "message", None), "date", None)
+                if last is not None and last.timestamp() < since:
+                    continue
+                seen_peers.add(uid)
+                dialogs.append(dialog)
+                if len(dialogs) >= max_peers:
+                    break
+        except Exception as e:
+            stats["errors"].append(f"dialogs {folder}: {type(e).__name__}")
+            log(f"dm backfill dialogs {folder}: {type(e).__name__}: {e}")
+        if len(dialogs) >= max_peers:
+            break
+    if not dialogs and stats["errors"]:
+        return stats
+
+    for dialog in dialogs:
+        ent = dialog.entity
+        uid = ent.id
+        stats["peers"] += 1
+        msgs = []
+        offset = 0
+        truncated = False
+        try:
+            for _page in range(3):
+                batch = await asyncio.wait_for(
+                    worker.get_messages(ent, limit=per_peer,
+                                        offset_id=offset), 40)
+                batch = sorted(batch or [], key=lambda m: m.id)
+                if not batch:
+                    break
+                msgs = batch + msgs
+                oldest = batch[0]
+                if (getattr(oldest, "date", None)
+                        and oldest.date.timestamp() < since):
+                    break
+                if len(batch) < per_peer:
+                    break
+                offset = oldest.id
+            else:
+                truncated = True
+        except Exception as e:
+            stats["errors"].append(f"{uid}: {type(e).__name__}")
+            if not msgs:
+                continue
+        if truncated or (len(msgs) >= per_peer * 3
+                         and (msgs[0].date.timestamp() if msgs[0].date else since)
+                         >= since):
+            stats["truncated"] += 1
+        for m in msgs:
+            stats["messages"] += 1
+            if getattr(m, "out", False) or getattr(m, "action", None) is not None:
+                continue
+            when = getattr(m, "date", None)
+            ts = when.timestamp() if when else since
+            if ts < since:
+                continue
+            if dm_seen(uid, getattr(m, "id", None)):
+                stats["seen"] += 1
+                continue
+            if not dm_allowed(uid):
+                mark_dm_seen(uid, m.id, ts)
+                continue
+            kind, body = message_descriptor(m, m.raw_text or "")
+            if kind == "text" and not body:
+                mark_dm_seen(uid, m.id, ts)
+                continue
+            name = (dm_sender_name(ent) or getattr(dialog, "name", "")
+                    or str(uid))
+            queue_dm_row(uid, name, kind, body, ts)
+            mark_dm_seen(uid, m.id, ts)
+            stats["queued"] += 1
+        waiting = db().execute(
+            "select 1 from dm_queue where peer=? limit 1", (str(uid),)).fetchone()
+        if waiting:
+            _schedule_flush(bot, worker, owners, uid)
+    if stats["queued"]:
+        log(f"dm backfill: {stats['queued']} message(s) from "
+            f"{stats['peers']} peer(s)")
+    return stats
+
+
+async def feed_catchup(bot, worker, cap: int) -> dict:
+    """Run collect passes until the source pointers are caught up or capped."""
+    total = {"sources": 0, "read": 0, "posted": 0, "forwarded": 0,
+             "skipped": 0, "dup": 0, "new": [], "errors": []}
+    cap = max(1, int(cap or 20))
+    for _ in range(4):
+        remaining = cap - total["posted"]
+        if remaining <= 0:
+            break
+        stats = await collect_once(bot, worker, limit_per_source=120,
+                                   post_budget=min(12, remaining))
+        for key in ("sources", "read", "posted", "forwarded", "skipped", "dup"):
+            total[key] = total.get(key, 0) + int(stats.get(key) or 0)
+        total["new"].extend(stats.get("new") or [])
+        total["errors"].extend(stats.get("errors") or [])
+        if not stats.get("read") and not stats.get("posted"):
+            break
+        await asyncio.sleep(1)
+    return total
+
+
+async def catch_up_report(bot, owners: list[int], gap: float,
+                          feed_stats: dict, dm_stats: dict) -> None:
+    rows = [f"🕳 **Offline for** {short_duration(gap)}"]
+    posted = int(feed_stats.get("posted") or 0)
+    read = int(feed_stats.get("read") or 0)
+    queued = int(dm_stats.get("queued") or 0)
+    if posted or read:
+        rows.append(f"📡 Feed · read {read} update(s) · posted {posted} from "
+                    f"{int(feed_stats.get('sources') or 0)} source(s)")
+        for cat, title in (feed_stats.get("new") or [])[:6]:
+            rows.append(f"• {CAT_LABEL.get(cat, cat)} · {ui.clip(title, 64)}")
+        if len(feed_stats.get("new") or []) > 6:
+            rows.append(f"• …and {len(feed_stats['new']) - 6} more")
+        if posted >= int(SET.get("catchup_max_posts") or 20):
+            rows.append("• More missed posts continue in the next poll cycles")
+    else:
+        rows.append("📡 Feed · nothing new while I was away")
+    if queued:
+        rows.append(f"✉️ DMs · {queued} message(s) from "
+                    f"{int(dm_stats.get('peers') or 0)} person(s) queued")
+        if dm_stats.get("truncated"):
+            rows.append(f"• {dm_stats['truncated']} long conversation(s) "
+                        "were trimmed to the newest messages")
+    else:
+        rows.append("✉️ DMs · no new private messages")
+    rows.append("The queue and source pointers are up to date; normal "
+                "polling continues.")
+    card = ui.card("🌅 **Back online**", rows,
+                   "`/status` · `/topics` · `/drafts`")
+    for owner in owners:
+        try:
+            await bot.send_message(owner, card)
+            break
+        except Exception as e:
+            log(f"catch-up report failed: {type(e).__name__}: {e}")
+    log_activity("catchup", "offline gap",
+                 f"offline {short_duration(gap)} · posts={posted} · dms={queued}")
+
+
+async def catch_up(bot, get_worker, owners: list[int],
+                   prev_online: float) -> None:
+    """Read the offline gap before normal polling starts."""
+    await asyncio.sleep(3)
+    worker = get_worker()
+    now = time.time()
+    gap = now - prev_online if prev_online > 0 else 0.0
+    if worker is None:
+        meta_set("last_online_ts", now)
+        return
+    feed_stats = {"sources": 0, "read": 0, "posted": 0, "new": []}
+    dm_stats = {"peers": 0, "queued": 0}
+    try:
+        if gap >= 10 and SET.get("dm_enabled"):
+            dm_stats = await dm_backfill(bot, worker, owners, prev_online)
+        if gap >= 120 and SET.get("collect_enabled"):
+            feed_stats = await feed_catchup(
+                bot, worker, int(SET.get("catchup_max_posts") or 20))
+    except Exception as e:
+        log(f"catch-up: {type(e).__name__}: {e}")
+    if gap >= 120 or dm_stats.get("queued"):
+        try:
+            await catch_up_report(bot, owners, gap, feed_stats, dm_stats)
+        except Exception as e:
+            log(f"catch-up report: {type(e).__name__}: {e}")
+    meta_set("last_online_ts", time.time())
+    log(f"catch-up done: offline {short_duration(gap)} · "
+        f"posts={feed_stats.get('posted', 0)} · "
+        f"dms={dm_stats.get('queued', 0)}")
+
+
+async def heartbeat_loop() -> None:
+    """Remember the last time the process was alive, for gap detection."""
+    last_prune = 0.0
+    while True:
+        await asyncio.sleep(60)
+        try:
+            meta_set("last_online_ts", time.time())
+            if time.time() - last_prune > 3600:
+                db().execute("delete from dm_seen where ts < ?",
+                             (time.time() - 30 * 86400,))
+                db().commit()
+                last_prune = time.time()
+        except Exception as e:
+            log(f"heartbeat: {type(e).__name__}: {e}")
 
 
 async def send_draft(bot, worker, owner_id: int, _id: int) -> str:
@@ -1946,7 +2740,7 @@ async def send_draft(bot, worker, owner_id: int, _id: int) -> str:
     if not row:
         return "that draft is gone"
     peer, reply, status = row
-    if status != "open":
+    if status not in ("open", "noted"):
         return f"already {status}"
     try:
         ref = int(peer) if str(peer).lstrip("-").isdigit() else peer
@@ -1968,11 +2762,12 @@ async def send_draft(bot, worker, owner_id: int, _id: int) -> str:
 
 
 async def rewrite_draft(_id: int) -> str:
-    row = db().execute("select incoming, peer from drafts where id=?", (_id,)).fetchone()
+    row = db().execute("select incoming, peer from drafts where id=?",
+                       (_id,)).fetchone()
     if not row:
         return "missing"
-    info = await make_reply(row[0])
-    db().execute("update drafts set reply=?, why=? where id=?",
+    info = await make_reply(row[0], peer_mode(row[1]))
+    db().execute("update drafts set reply=?, why=?, status='open' where id=?",
                  (info["reply"], info["why"], _id))
     db().commit()
     return info["reply"]
@@ -2258,7 +3053,7 @@ async def topic_care(worker, bot=None, owner=None) -> dict:
 
 
 STATUS_ICON = {"open": "🕓 waiting", "sent": "✅ replied",
-               "dismissed": "🚫 dismissed"}
+               "dismissed": "🚫 dismissed", "noted": "📩 noted"}
 
 
 def inbox_text(_id: int) -> str:
@@ -2435,10 +3230,83 @@ async def refresh_summary(worker) -> None:
 
 # ------------------------------------------------------------ bot commands ---
 
+def dm_mode_buttons(peer: str | None = None):
+    """Mode switcher, globally or for one person."""
+    pre = f"as:pm:{peer}:" if peer else "as:dmode:"
+    rows = [
+        [Button.inline("📝 Draft", (pre + "draft").encode()),
+         Button.inline("🤖 Auto · signed", (pre + "auto_agent").encode())],
+        [Button.inline("⚡ Auto · silent", (pre + "auto").encode()),
+         Button.inline("📩 Notify only", (pre + "notify").encode())],
+        [Button.inline("🔕 Off", (pre + "off").encode())],
+    ]
+    if peer:
+        rows[-1].append(Button.inline("↩️ Use default",
+                                      (pre + "inherit").encode()))
+    return rows
+
+
+def dm_card() -> str:
+    enabled = bool(SET.get("dm_enabled"))
+    mode = SET.get("dm_mode") or "draft"
+    overrides = peer_overrides()
+    sig = (SET.get("dm_signature") or "").strip()
+    rows = [
+        ui.field("🔌", "Master switch", "ON" if enabled else "OFF"),
+        ui.field("🚦", "Default mode", DM_LABEL.get(mode, mode)),
+        f"_{DM_HELP.get(mode, '')}_",
+        ui.field("✍️", "Agent signature", ui.clip(sig, 96) or "none"),
+        ui.field("⏱", "Limits", f"{SET.get('cooldown_min')} min · "
+                                 f"{SET.get('daily_cap')}/day · "
+                                 f"{SET.get('burst_seconds')}s burst"),
+        ui.field("👥", "Per-person", f"{len(overrides)} override(s)"),
+    ]
+    for peer, pmode, note, ts in overrides[:7]:
+        who = peer_name(peer)
+        label = f"{ui.clip(who, 24)} · `{peer}`" if who else f"`{peer}`"
+        rows.append(f"• {label} · {DM_LABEL.get(pmode, pmode)}"
+                    + (f" · {ui.clip(note, 24)}" if note else ""))
+    if len(overrides) > 7:
+        rows.append(f"• …and {len(overrides) - 7} more")
+    return ui.card("✉️ **DM replies**", rows,
+                   "Per-person overrides win over the default · "
+                   "`/dm to <id|@user> <mode>`")
+
+
+def dm_buttons():
+    on = bool(SET.get("dm_enabled"))
+    return [
+        [Button.inline("🔌 Turn off" if on else "🔌 Turn on", b"as:dmtoggle"),
+         Button.inline("📥 Drafts", b"as:list")],
+        *dm_mode_buttons(),
+        [Button.inline("⬅️ Back", b"menu:home")],
+    ]
+
+
+def peer_card(peer: str) -> str:
+    row = db().execute(
+        "select mode,note,ts from peer_modes where peer=?", (str(peer),)
+    ).fetchone()
+    override = row[0] if row else "inherit"
+    default = SET.get("dm_mode") or "draft"
+    who = peer_name(peer)
+    rows = [
+        ui.field("👤", "Person", (ui.clip(who, 34) + f" · `{peer}`")
+                 if who else f"`{peer}`"),
+        ui.field("🚦", "Their mode", DM_LABEL.get(override, override)),
+        ui.field("🌐", "Default", DM_LABEL.get(default, default)),
+    ]
+    if row and row[1]:
+        rows.append(ui.field("📝", "Note", ui.clip(row[1], 80)))
+    return ui.card("⚙️ **This person**", rows,
+                   "Pick a mode below · it applies only to this person")
+
+
 def status_card() -> str:
     rows = [
-        ui.field("✉️", "DM drafts", "ON" if SET.get("dm_enabled") else "OFF"),
-        ui.field("🚦", "DM mode", SET.get("dm_mode", "draft")),
+        ui.field("✉️", "DM assistant", "ON" if SET.get("dm_enabled") else "OFF"),
+        ui.field("🚦", "DM default", DM_LABEL.get(SET.get("dm_mode") or "draft",
+                                                    SET.get("dm_mode"))),
         ui.field("⏱", "Cooldown", f"{SET.get('cooldown_min')} min · "
                                   f"{SET.get('daily_cap')} per day"),
         ui.field("📡", "Feed", "ON" if SET.get("collect_enabled") else "OFF"),
@@ -2456,15 +3324,15 @@ def status_card() -> str:
         ui.field("🕒", "Every", f"{SET.get('poll_secs')} s"),
     ]
     return ui.card("🤖 **Assistant**", rows,
-                   "`/ai on` drafts · `/ai off` stops · `/sources` · `/prefs` · "
-                   "`/feed on` · `/digest`")
+                   "`/dm` reply modes · `/ai on|off` master switch · "
+                   "`/sources` · `/prefs` · `/feed on` · `/digest`")
 
 
 def kb_status():
     dm = bool(SET.get("dm_enabled"))
     feed = bool(SET.get("collect_enabled"))
     return [
-        [Button.inline(f"✉️ Drafts: {'ON' if dm else 'OFF'}", b"as:dm"),
+        [Button.inline(f"✉️ DM: {'ON' if dm else 'OFF'}", b"as:dm"),
          Button.inline(f"📡 Feed: {'ON' if feed else 'OFF'}", b"as:feed")],
         [Button.inline("🧵 Create topics", b"as:topics"),
          Button.inline("📊 Digest", b"as:digest")],
@@ -2539,14 +3407,16 @@ async def command(event, cmd: str, args: list[str]) -> bool:
     if cmd in ("/ai", "/assistant"):
         if args and args[0] in ("on", "off"):
             SET["dm_enabled"] = args[0] == "on"
+            if SET["dm_enabled"] and (SET.get("dm_mode") or "draft") == "off":
+                SET["dm_mode"] = "draft"
             save()
-            await event.respond(status_card(), buttons=kb_status())
+            await event.respond(dm_card(), buttons=dm_buttons())
             return True
         if args and args[0] == "auto":
-            SET["dm_mode"] = "auto" if SET.get("dm_enabled") else "draft"
+            SET["dm_mode"] = "auto_agent"
             SET["dm_enabled"] = True
             save()
-            await event.respond(status_card(), buttons=kb_status())
+            await event.respond(dm_card(), buttons=dm_buttons())
             return True
         await event.respond(status_card(), buttons=kb_status())
         return True
@@ -2590,6 +3460,133 @@ async def command(event, cmd: str, args: list[str]) -> bool:
 
     if cmd == "/topics":
         await event.respond(topics_card())
+        return True
+
+    if cmd == "/dm":
+        worker = WORKER[0]
+        sub = (args[0] if args else "").lower()
+
+        async def resolve_peer(token: str):
+            token = (token or "").strip()
+            if token.lower() in ("last", "latest"):
+                row = db().execute("select peer from drafts order by ts desc "
+                                   "limit 1").fetchone()
+                return row[0] if row else None
+            if token.lstrip("-").isdigit():
+                return token
+            if token.startswith("@") and worker is not None:
+                try:
+                    ent = await worker.get_entity(token)
+                    return str(ent.id)
+                except Exception:
+                    return None
+            row = db().execute(
+                "select peer from drafts where lower(user_name) like ? "
+                "order by ts desc limit 1", (f"%{token.lower()}%",)).fetchone()
+            return row[0] if row else None
+
+        if sub in ("", "show", "status"):
+            await event.respond(dm_card(), buttons=dm_buttons())
+            return True
+        if sub in ("on", "off"):
+            SET["dm_enabled"] = sub == "on"
+            if SET["dm_enabled"] and (SET.get("dm_mode") or "draft") == "off":
+                SET["dm_mode"] = "draft"
+            save()
+            await event.respond(dm_card(), buttons=dm_buttons())
+            return True
+        if sub == "mode":
+            mode = args[1].lower() if len(args) > 1 else ""
+            if mode not in DM_MODES:
+                await event.respond(
+                    "Choose a default mode: "
+                    + " · ".join(f"`{m}`" for m in DM_MODES))
+                return True
+            SET["dm_mode"] = mode
+            save()
+            await event.respond(dm_card(), buttons=dm_buttons())
+            return True
+        if sub == "sign":
+            if len(args) < 2:
+                await event.respond(
+                    "Current signature:\n"
+                    f"`{ui.clip(SET.get('dm_signature') or '', 300)}`\n\n"
+                    "Set a new one: `/dm sign — By @SyncMirrorBot · ...`\n"
+                    "Reset it: `/dm sign reset`")
+                return True
+            if args[1].lower() in ("reset", "default"):
+                SET["dm_signature"] = DEFAULT_SETTINGS["dm_signature"]
+            else:
+                SET["dm_signature"] = " ".join(args[1:])[:300]
+            save()
+            await event.respond(dm_card(), buttons=dm_buttons())
+            return True
+        if sub in ("cap", "cooldown", "burst"):
+            labels = {"cap": "daily cap", "cooldown": "cooldown (minutes)",
+                      "burst": "burst window (seconds)"}
+            if len(args) < 2:
+                await event.respond(
+                    f"Current {labels[sub]}: "
+                    f"`{SET.get('daily_cap') if sub == 'cap' else SET.get('cooldown_min') if sub == 'cooldown' else SET.get('burst_seconds')}`\n"
+                    f"Change it with `/dm {sub} <number>`.")
+                return True
+            try:
+                value = int(args[1])
+            except ValueError:
+                await event.respond("Send a whole number, for example `/dm cap 40`.")
+                return True
+            if sub == "cap":
+                SET["daily_cap"] = max(0, value)
+            elif sub == "cooldown":
+                SET["cooldown_min"] = max(0, value)
+            else:
+                SET["burst_seconds"] = max(3, value)
+            save()
+            await event.respond(dm_card(), buttons=dm_buttons())
+            return True
+        if sub in ("to", "person", "who"):
+            if len(args) < 2 or args[1].lower() in ("list", "ls", "all"):
+                rows = peer_overrides()
+                if not rows:
+                    await event.respond(
+                        "No per-person modes yet.\n"
+                        "Set one with `/dm to <id|@user> draft|auto_agent|auto|notify|off`.")
+                    return True
+                lines = []
+                for peer, pmode, note, ts in rows:
+                    who = peer_name(peer)
+                    label = (f"{ui.clip(who, 24)} · `{peer}`"
+                             if who else f"`{peer}`")
+                    lines.append(f"• {label} · {DM_LABEL.get(pmode, pmode)}"
+                                 + (f" · {ui.clip(note, 30)}" if note else ""))
+                await event.respond(ui.card(
+                    "👥 **Per-person DM modes**", lines,
+                    "`/dm to <id|@user> draft|auto_agent|auto|notify|off|inherit`"))
+                return True
+            peer = await resolve_peer(args[1])
+            if not peer:
+                await event.respond(
+                    f"Cannot find `{ui.clip(args[1], 40)}`. Use the numeric id, "
+                    "an @username, `last`, or part of their name.")
+                return True
+            if len(args) < 3:
+                await event.respond(peer_card(peer),
+                                    buttons=dm_mode_buttons(peer) + [
+                                        [Button.inline("⬅️ DM settings",
+                                                       b"as:dm")]])
+                return True
+            mode = args[2].lower()
+            if mode not in DM_MODES + ("inherit",):
+                await event.respond(
+                    "Mode must be one of: `draft`, `auto_agent`, `auto`, "
+                    "`notify`, `off`, `inherit`.")
+                return True
+            set_peer_mode(peer, mode)
+            await event.respond(peer_card(peer),
+                                buttons=dm_mode_buttons(peer) + [
+                                    [Button.inline("⬅️ DM settings", b"as:dm")]])
+            return True
+        await event.respond(dm_card(), buttons=dm_buttons())
         return True
 
     if cmd in ("/discover", "/scan"):
@@ -3846,7 +4843,7 @@ def drafts_card() -> str:
             "Nothing waiting right now.",
             "When someone DMs you, the proposed reply lands here, in this bot "
             "chat, and in the 📥 inbox topic of your group.",
-        ], "`/ai` shows the assistant status · `/ai auto` sends automatically")
+        ], "`/dm` sets reply modes · `/dm to <id|@user> <mode>` for one person")
     lines = []
     for _id, name, incoming, ts in rows:
         when = dt.datetime.fromtimestamp(ts).strftime("%d %b %H:%M")
@@ -4239,10 +5236,47 @@ async def handle_cb(event, bot, worker, owner_id: int) -> None:
     _id = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
 
     if act == "dm":
+        await event.answer()
+        await event.edit(dm_card(), buttons=dm_buttons())
+        return
+    if act == "dmtoggle":
         SET["dm_enabled"] = not SET.get("dm_enabled")
+        if SET["dm_enabled"] and (SET.get("dm_mode") or "draft") == "off":
+            SET["dm_mode"] = "draft"
         save()
-        await event.answer("Drafts on" if SET["dm_enabled"] else "Drafts off")
-        await event.edit(status_card(), buttons=kb_status())
+        await event.answer("DM replies on" if SET["dm_enabled"] else
+                           "DM replies off")
+        await event.edit(dm_card(), buttons=dm_buttons())
+        return
+    if act == "dmode":
+        mode = parts[2] if len(parts) > 2 else ""
+        if mode in DM_MODES:
+            SET["dm_mode"] = mode
+            SET["dm_enabled"] = True
+            save()
+            await event.answer(f"Default: {DM_LABEL.get(mode, mode)}")
+            await event.edit(dm_card(), buttons=dm_buttons())
+        else:
+            await event.answer("Unknown mode", alert=True)
+        return
+    if act == "pmshow":
+        peer = parts[2] if len(parts) > 2 else ""
+        await event.answer()
+        await event.edit(peer_card(peer),
+                         buttons=dm_mode_buttons(peer) + [
+                             [Button.inline("⬅️ DM settings", b"as:dm")]])
+        return
+    if act == "pm":
+        peer = parts[2] if len(parts) > 2 else ""
+        mode = parts[3] if len(parts) > 3 else ""
+        if peer and mode in DM_MODES + ("inherit",):
+            set_peer_mode(peer, mode)
+            await event.answer(f"{DM_LABEL.get(mode, 'default')} for this person")
+            await event.edit(peer_card(peer),
+                             buttons=dm_mode_buttons(peer) + [
+                                 [Button.inline("⬅️ DM settings", b"as:dm")]])
+        else:
+            await event.answer("Unknown mode", alert=True)
         return
     if act == "feed":
         SET["collect_enabled"] = not SET.get("collect_enabled")
@@ -4389,10 +5423,15 @@ def register(bot, get_worker, owner: int | list[int]) -> None:
     BOT_REF[0] = bot
     OWNERS[:] = owners
     try:
+        prev_online = float(meta_get("last_online_ts") or 0)
+    except (TypeError, ValueError):
+        prev_online = 0.0
+    try:
         loop = asyncio.get_running_loop()
         loop.create_task(backfill_inbox(WORKER[0]))
         loop.create_task(backfill_activity())
         loop.create_task(daily_loop(get_worker))
+        loop.create_task(recover_dm_queue(bot, get_worker, owners))
     except RuntimeError:
         pass
 
@@ -4415,8 +5454,13 @@ def register(bot, get_worker, owner: int | list[int]) -> None:
                 log(f"dm watcher attached ({len(_HANDLED)})")
             await asyncio.sleep(20)
 
+    async def startup() -> None:
+        await catch_up(bot, get_worker, owners, prev_online)
+        asyncio.create_task(heartbeat_loop())
+        await poll_loop(bot, get_worker)
+
     asyncio.create_task(attach())
-    asyncio.create_task(poll_loop(bot, get_worker))
+    asyncio.create_task(startup())
     log(f"registered: dm={'on' if SET.get('dm_enabled') else 'off'} "
         f"feed={'on' if SET.get('collect_enabled') else 'off'} "
         f"llm={'on' if llm_ready() else 'off'}")

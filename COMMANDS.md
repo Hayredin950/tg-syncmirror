@@ -69,7 +69,16 @@ syncmirror login --status
 ```bash
 /ai                  assistant card: drafts on/off, feed on/off, topics, digest
 /ai on | /ai off     draft replies to people who DM you (nothing is sent until you tap Send)
-/ai auto             send drafts without asking (opt-in; keep cooldowns)
+/ai auto             opt into automatic replies signed by @SyncMirrorBot
+/dm                   reply modes, master switch, per-person overrides
+/dm on | /dm off      master switch for all DM handling
+/dm mode <mode>       default mode: draft | auto_agent | auto | notify | off
+/dm to <peer> <mode>  one person's mode (id, @user, name, or `last`)
+/dm to list           show every per-person override
+/dm sign <text>       set the agent signature; `/dm sign reset` restores it
+/dm cap <n>           drafts/replies per 24 h (0 pauses new replies)
+/dm cooldown <min>    minimum minutes between automatic replies to one person
+/dm burst <seconds>   how long to wait for the rest of a burst (default 25)
 /feed on | /feed off start/stop watching your sources
 /feed target @group  destination forum group; creates one topic per category
 /feed topic ml 123   manual topic id for a category
@@ -182,9 +191,45 @@ every send, rewrite or dismiss. Class groups and the instructor channel are
 forwarded exactly as posted into **📚 class & campus** — reading them never
 sends a read receipt.
 
-Drafts arrive in the bot chat with **Send · Edit · Rewrite · Dismiss**. Nothing
-leaves your account until **Send**; **Edit** takes the next message you type as
-the reply text. Cooldown (10 min per person) and a daily cap (25) stop loops.
+Drafts arrive in the bot chat with **Send · Edit · Rewrite · Dismiss**. In
+`draft` mode nothing leaves your account until **Send**; **Edit** takes the next
+message you type as the reply text. Cooldown (10 min per person) and a daily
+cap (25) stop loops.
+
+**Bursts and mixed content** — messages are queued per person, then merged
+into one reply after a short silence (`/dm burst`, default 25 s). Text, photo
+captions, voice notes, round videos, video, audio, GIFs, stickers and files
+are all described in the same card, so nothing is dropped. If the same person
+writes again before you send, the existing draft is updated instead of
+creating a duplicate. Different people are answered in parallel, up to three
+at a time, and each person's messages stay in order. When the daily cap is
+reached the messages stay queued and you get one notice — nothing is silently
+discarded.
+
+**After the machine was off** — a heartbeat remembers the last moment the
+assistant was alive. On the next start it reads the gap before normal polling:
+private messages are queued per person (up to the newest 30 per conversation),
+channel posts are paged oldest-first so a long absence cannot skip older
+items, and you get one **🌅 Back online** card with the duration, how many
+updates were read, how many posts were recovered, and how many DMs are queued.
+Feed recovery is capped by `catchup_max_posts` (default 20); anything still
+waiting continues in the normal poll cycles, and source pointers are never
+moved past an unread message.
+
+**Reply modes** — set the default with `/dm mode`, then override anyone with
+`/dm to <id|@user> <mode>`:
+
+| mode | behaviour |
+|---|---|
+| `draft` | write a draft; send only when you tap ✅ Send |
+| `auto_agent` | send automatically, signed `— By @SyncMirrorBot · he replies when he is available` |
+| `auto` | send automatically with no signature |
+| `notify` | send nothing; just tell you they wrote |
+| `off` | ignore this person completely |
+
+Per-person overrides win over the default, so you can keep the default `off`
+and auto-answer only selected people. Every draft and receipt card has an
+**⚙️ This person** button for switching that contact's mode without typing.
 
 **Where to find drafts:** tap **📥 Drafts** on the home menu, send `/drafts`, or
 open the **📥 inbox** topic in your group. Each card has the sender, their
@@ -277,6 +322,7 @@ menu - Home menu and buttons
 discover - Scan public sources now
 scan - Scan public sources now
 topics - Topic health and what keeps each topic alive
+dm - DM reply modes, master switch and per-person settings
 checkin - Send today's check-in
 mirror - Start a new mirror job
 ask - Ask the assistant a question
