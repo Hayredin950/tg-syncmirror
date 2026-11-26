@@ -26,6 +26,7 @@ from __future__ import annotations
 import asyncio
 import collections
 import datetime as dt
+import difflib
 import hashlib
 import html as html_lib
 import json
@@ -338,7 +339,9 @@ def too_similar(reply: str, avoids, threshold: float = 0.8) -> bool:
         b = _sim_tokens(old)
         if not b:
             continue
-        if sa & _shingles(old):
+        short_pair = len(a) <= 8 and len(b) <= 8
+        if (sa & _shingles(old)
+                or (short_pair and _shingles(reply, 3) & _shingles(old, 3))):
             return True               # a whole phrase repeated word for word
         shared = len(a & b)
         if not shared:
@@ -375,6 +378,102 @@ _COMPLETION = re.compile(
     r"(finished|did|submitted|completed|sent) (it|them)|"
     r"all done|i'?m done|im done|yes,? i (did|finished)|"
     r"yeah,? (i )?(did|finished)|already (finished|did|submitted|sent))\b")
+_WRONG_PERSON = re.compile(
+    r"(?i)\b(wrong (chat|number|person|account)|you have the wrong|"
+    r"i don'?t know you|do i know you|who is this|who are you|"
+    r"we'?ve never (met|talked)|we never (met|talked)|"
+    r"this is not my (chat|number)|not my number)\b")
+_FLIRT = re.compile(
+    r"(?i)\b(handsome|beautiful|cute|hot|gorgeous|sexy|pretty|"
+    r"you look (good|great|nice)|nice (pic|photo|face)|"
+    r"date|kiss|single|marry|love you|be mine|my type)\b")
+_FAKE_PAST = re.compile(
+    r"(?i)\b(remember me|don'?t you remember|you remember|remember\?|"
+    r"we met|we'?ve met|we talked|we were (together|friends)|"
+    r"last (week|night|month)|the other day|you promised|"
+    r"you said you|i'?m the one from|from the (library|hackathon|"
+    r"class|party|gym)|at the (library|hackathon|class|party|gym))\b")
+_DISCLAIM = re.compile(
+    r"(?i)\b(don'?t think|not sure|never met|haven'?t met|wrong person|"
+    r"no idea|don'?t remember|not that i remember|i don'?t know you|"
+    r"we haven'?t|think you got|not familiar)\b")
+# Lines that slam the door on someone. Legitimate only against real rudeness.
+_COLD_DOOR = re.compile(
+    r"(?i)\b(wrong (chat|number|person|account)|you have the wrong|"
+    r"get lost|get a life|go bother someone else|none of your business|"
+    r"not your business|buzz off|piss off|screw off|leave me alone|"
+    r"mind your own|who even are you|i don'?t know you|we never talked)\b")
+# A friendly opener: the sort of message that should never meet a closed door.
+_FRIENDLY_IN = re.compile(
+    r"(?i)\b(hello|hi|hey|greetings|good (morning|afternoon|evening)|"
+    r"how are you|how'?s it going|how you doing|what'?s up|whats up|"
+    r"nice to meet|let'?s (chat|talk)|get to know|get know|be friends|"
+    r"classroom friends|just trying to|no hard feelings|truce|peace)\b")
+_REMORSE_OK = re.compile(
+    r"(?i)\b(sorry|my bad|apolog\w*|that was harsh|i was (harsh|wrong|rude)|"
+    r"didn'?t mean|my fault|fair enough|my mistake)\b")
+# People call him by his real name or by a nickname they made out of it.
+# There is no fixed list: any plausible form of "Hayredin" counts, so these
+# are the stems and short forms people actually use, plus a fuzzy check.
+_NICK = re.compile(
+    r"(?i)\b(hayre|hayredin|hayredhin|hayreddin|hayrekhan|hayrekan|"
+    r"hayru|hayri|hayrey|hayro|hayo|hayu|haye|hiruf|hiru|ayre|ayro|"
+    r"khyredin|khayre|hayredin950|hayre950|redin|redi)\b")
+_NICK_ETH = re.compile(r"[ሀሃኃሓ]ይ[ረሬ]")
+_NICK_STEMS = ("hayr", "hyr", "hayred", "khyred", "khayr", "ayre")
+_NAME_FORMS = ("hayredin", "hayrekhan")
+
+
+def _name_like(word: str) -> bool:
+    if len(word) < 3:
+        return False
+    if word.startswith(_NICK_STEMS):
+        return True
+    if _NICK.fullmatch(word):
+        return True
+    return any(
+        difflib.SequenceMatcher(None, word, form).ratio() >= 0.78
+        for form in _NAME_FORMS)
+
+
+def _called_by_name(text: str) -> bool:
+    if not text:
+        return False
+    if _NICK_ETH.search(text):
+        return True
+    folded = _fold(text)
+    if _NICK.search(folded):
+        return True
+    for word in re.findall(r"[a-z']{3,}", folded):
+        if _name_like(word):
+            return True
+    return False
+
+
+# Dismissive brush-offs that hurt when the person is actually a friend.
+_DISMISSIVE = re.compile(
+    r"(?i)\b(what do you want( now)?|what is it now|what now|"
+    r"what do you need|why are you texting|back again|who is asking)\b")
+
+
+def _recent_door_slam(peer, limit: int = 8) -> bool:
+    """True if our own recent replies shut this person out."""
+    if not peer:
+        return False
+    rows = db().execute(
+        "select reply from drafts where peer=? and reply!='' "
+        "order by ts desc limit ?", (str(peer), int(limit))).fetchall()
+    return any(_COLD_DOOR.search(r[0] or "")
+               or _WRONG_PERSON.search(r[0] or "") for r in rows)
+
+
+def _known_peer(peer, min_messages: int = 4) -> bool:
+    if not peer:
+        return False
+    row = db().execute(
+        "select count(*) from drafts where peer=?",
+        (str(peer),)).fetchone()
+    return int(row[0] or 0) >= min_messages
 
 
 def _pick_line(options: list[str], avoids) -> str:
@@ -398,6 +497,13 @@ def remember_reply(peer, reply: str) -> None:
 _GRUDGE_HOURS = 72
 _APOLOGY = re.compile(
     r"(?i)\b(sorry|my bad|apolog\w*|forgive|i was wrong|my fault)\b")
+# A clear move toward peace, not just a greeting: enough to thaw, not to forget.
+_FRIENDLY_TURN = re.compile(
+    r"(?i)\b(let'?s (just )?(chat|talk|be friends)|"
+    r"get to know (each other|you)|get know each other|"
+    r"(make|making|be) (classroom )?friends|"
+    r"can we (talk|chat)|truce|peace|no hard feelings|"
+    r"i'?m (just )?trying to|start over|fresh start|friends)\b\??")
 
 
 def grudge_get(peer) -> dict | None:
@@ -494,17 +600,19 @@ def _behavior_summary(texts: list[str], name: str = "") -> str:
         return "\n".join(lines)[:1000]
 
     if rude >= max(2, total // 5):
-        lines.append("Manner: rude, insulting and confrontational. They swear "
-                     "and try to talk down to you, so stay blunt and rude back "
-                     "and never act nice or helpful to them.")
+        lines.append("Manner: they have been rude and insulting. Be firm and "
+                     "do not let them walk over you, but do not attack them "
+                     "either; if they are friendly now, meet that and give "
+                     "them a chance.")
     elif rude:
-        lines.append("Manner: blunt and informal, with the odd insult or jab. "
-                     "Answer firmly; do not let them talk down to you.")
+        lines.append("Manner: blunt and informal, with the odd jab. Answer "
+                     "firmly but stay decent; do not escalate.")
     elif avg <= 6:
         lines.append("Manner: very short, clipped messages with little extra "
                      "talk. Keep your replies short too.")
     else:
-        lines.append("Manner: casual and talkative. Match their energy.")
+        lines.append("Manner: casual and talkative. Match their energy and "
+                     "be warm.")
 
     extra = []
     if favors >= max(2, total // 6):
@@ -519,8 +627,11 @@ def _behavior_summary(texts: list[str], name: str = "") -> str:
         extra.append("they use emojis freely")
     if extra:
         lines.append("Habits: " + "; ".join(extra) + ".")
-    lines.append("Match their manner: same length, same informal words, same "
-                 "attitude. Never sound formal or like an assistant.")
+    lines.append("Match their manner where it fits the moment: similar "
+                 "length and informality, never formal or like an assistant. "
+                 "Read the current message first: if they are friendly or "
+                 "making peace now, be friendly back instead of holding on "
+                 "to an old attitude.")
 
     seen, samples = set(), []
     for t in raw:                       # newest first
@@ -727,6 +838,8 @@ def rel_load(peer) -> dict:
     data.setdefault("reciprocated", False)
     data.setdefault("goal", "")
     data.setdefault("updated", 0)
+    data.setdefault("first_seen", 0)
+    data.setdefault("first_text", "")
     return data
 
 
@@ -767,6 +880,10 @@ def rel_note(peer, text: str) -> dict:
     data = rel_load(peer)
     before = json.dumps(data.get("beats") or [])
     t = text or ""
+    new_first = not data.get("first_seen")
+    if new_first:
+        data["first_seen"] = time.time()
+        data["first_text"] = " ".join(t.split())[:180]
     if _REL_STRONG.search(t):
         data["affection"] = "strong"
         _beat(data, "affection", t)
@@ -778,31 +895,100 @@ def rel_note(peer, text: str) -> dict:
         _beat(data, "claim", t)
     if _REL_CONFLICT.search(t):
         _beat(data, "conflict", t)
-    data.setdefault("updated", time.time())
-    if json.dumps(data.get("beats") or []) != before:
+    data["updated"] = time.time()
+    if new_first or json.dumps(data.get("beats") or []) != before:
         rel_save(peer, data)
     return data
 
 
-def rel_context(peer) -> str:
+_DIGEST_EXTRA_STOP = {
+    "have", "like", "know", "think", "want", "need", "good", "right",
+    "thing", "things", "just", "really", "about", "your", "with", "this",
+    "that", "from", "they", "them", "what", "when", "where", "which",
+    "there", "here", "been", "being", "would", "could", "should", "will",
+    "still", "even", "much", "more", "most", "some", "than", "then",
+    "into", "also", "only", "over", "after", "before", "because", "please",
+    "mate", "hello", "hey", "thanks", "thank", "okay", "yeah", "sure",
+    "very", "make", "made", "take", "took", "come", "came", "going",
+    "gonna", "wanna", "today", "tomorrow", "night", "morning", "time",
+    "week", "day", "people", "person", "something", "anything", "nothing",
+    "everything", "tell", "said", "says", "asked", "answer", "again",
+    "question", "first", "second", "next", "last", "around", "under",
+}
+
+
+def peer_digest(peer) -> str:
+    """The subjects that actually keep coming up, beyond the last few texts."""
+    rows = db().execute(
+        "select incoming from drafts where peer=? and incoming!='' "
+        "order by ts desc limit 80", (str(peer),)).fetchall()
+    words: list[str] = []
+    for (text,) in rows:
+        for w in re.findall(r"[^\W\d_]+", _fold(text or "")):
+            if len(w) < 4 or w in _SIM_STOP or w in _DIGEST_EXTRA_STOP:
+                continue
+            if _RUDE_RE.search(w) or _BOT_PHRASES.search(w):
+                continue
+            words.append(w)
+    counts = collections.Counter(words)
+    topics = [w for w, c in counts.most_common(24) if c >= 2][:6]
+    if not topics:
+        return ""
+    return ("Subjects that keep coming up with them: "
+            + ", ".join(topics)
+            + ". If they mention one of these, you have discussed it before.")
+
+
+def rel_context(peer, named: bool = False) -> str:
     """The block that tells him what he already knows about this person."""
     if not peer:
         return ""
     data = rel_load(peer)
     summary = (data.get("summary") or "").strip()
     beats = data.get("beats") or []
-    seen_them = bool(db().execute(
-        "select 1 from drafts where peer=? limit 1", (str(peer),)).fetchone())
+    row = db().execute(
+        "select count(*), min(ts) from drafts where peer=?",
+        (str(peer),)).fetchone()
+    count = int(row[0] or 0)
+    first_seen = float(data.get("first_seen") or 0)
+    seen_them = count > 0 or first_seen > 0
+    name_note = (" They called you by your name or nickname, so they likely "
+                 "know you or know of you: treat them as a friend or "
+                 "acquaintance, do not act like a wrong number, and do not be "
+                 "cold unless they force it." if named else "")
     if not summary and not beats:
-        if seen_them:
-            return ""
-        return ("You do not know this person at all: no chat history, no past "
-                "conversation. Do not pretend you do, do not play along with "
-                "a shared past that never happened, and do not be romantic "
-                "with a stranger.")
+        if not seen_them:
+            return ("You have never talked to this person before: this is the "
+                    "first message. Be welcoming and curious, like meeting a "
+                    "guest: greet them, ask how they are, let the conversation "
+                    "start. Do not invent a shared past or be romantic, but "
+                    "do not be cold and never tell them wrong chat or wrong "
+                    "number." + name_note)
+        since = dt.datetime.fromtimestamp(
+            first_seen or float(row[1] or 0)).strftime("%d %b")
+        if count < 4:
+            opened = (data.get("first_text") or "").strip()
+            return (f"You have just met this person: {max(count, 1)} "
+                    f"message(s) between you since {since}. Be friendly, "
+                    "welcoming and curious; ask about them, but at most one "
+                    "question and do not be pushy. You do not know them yet, "
+                    "so do not invent a shared past or be romantic, but keep "
+                    "the door open and let them in."
+                    + (f" They opened with: {opened[:160]}" if opened else "")
+                    + name_note)
+        digest = peer_digest(peer)
+        return (f"You already know this person: {count} messages between you "
+                f"since {since}. This is not a stranger and not a wrong "
+                "number. Treat the recent messages below as real shared "
+                "history: never say wrong chat or wrong number, never ask who "
+                "they are, and never act like you have not talked before."
+                + (f" {digest}" if digest else "") + name_note)
     lines = ["What you actually remember about this person:"]
     if summary:
         lines.append(summary[:1000])
+    digest = peer_digest(peer)
+    if digest:
+        lines.append(digest)
     for b in beats[-6:]:
         when = dt.datetime.fromtimestamp(
             float(b.get("ts") or 0)).strftime("%d %b")
@@ -814,10 +1000,10 @@ def rel_context(peer) -> str:
                 if data.get("reciprocated")
                 else "You have never said it back.")
         lines.append(f"They {_AFFECTION_WORD[aff]}. {said}")
-    lines.append("This memory is the truth. Anything about your past that is "
-                 "not here or in the recent messages did not happen: say so "
-                 "casually instead of playing along, and never invent shared "
-                 "history.")
+    lines.append("This is what you actually remember. If they claim something "
+                 "that is not here or in the recent messages, do not pretend "
+                 "to remember it: say so lightly and stay friendly."
+                 + name_note)
     return "\n".join(lines)[:1800]
 
 
@@ -3109,6 +3295,10 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
         "simply him typing on his phone. Never confuse the two."
     )
     lang = _lang_of(text)
+    named = _called_by_name(text)
+    actually_known = _known_peer(peer)
+    known = actually_known or named
+    shut_before = bool(known and _recent_door_slam(peer))
     grudge = None
     if peer:
         grudge = grudge_get(peer)
@@ -3117,13 +3307,31 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
         elif grudge and _APOLOGY.search(text):
             grudge_clear(peer)
             grudge = None
-    if grudge:
+        elif grudge and not grudge.get("soft") and _FRIENDLY_TURN.search(
+                _fold(text)):
+            grudge = dict(grudge)
+            grudge["soft"] = True
+            meta_set(f"grudge:{peer}", json.dumps(grudge))
+    if grudge and grudge.get("soft"):
+        grudge_rule = (
+            "This person insulted you earlier: "
+            f"“{(grudge.get('text') or '')[:140]}”. But they are now trying "
+            "to be friendly or make peace. Stay a little wary and dry, and "
+            "call out the flip if it fits ('two days of insults and now you "
+            "want to be friends? lol'), but do not keep attacking them and do "
+            "not tell them to go away. If you were harsher than the moment "
+            "needed, own that too ('my bad, i was harsh'), without grovelling. "
+            "Give them a chance and talk normally if they stay decent. A real "
+            "apology clears it completely. "
+        )
+    elif grudge:
         grudge_rule = (
             "This person insulted you earlier: "
             f"“{(grudge.get('text') or '')[:140]}”. Do not forget it. Stay "
-            "cold and rude with them: short, dismissive, insulting replies, "
-            "no friendliness, no help, no jokes with them, until they "
-            "apologize. "
+            "cold and short with them: dismissive, no warmth, no help, no "
+            "jokes yet. Do not go out of your way to insult them or tell "
+            "them to go away, and if they clearly try to make peace, you can "
+            "be dry and give them a chance. A real apology clears it. "
         )
     else:
         grudge_rule = ""
@@ -3170,11 +3378,27 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
     system = (
         persona + " Reply with JSON only: "
         '{"reply": "...", "react": "", "gif": "", "why": "one short line"}. '
-        "Mirror their tone exactly: polite if they are polite, rude if they "
-        "are rude, casual if they are casual. Pick up a little of their "
-        "styling too, the way friends converge: their casing, their slang, "
-        "a word or emoji they keep using, their energy. Lightly, never "
-        "copying them. "
+        "Your default is warm: friendly, welcoming, peaceful, a good host. "
+        "A polite stranger is a guest, so greet them, answer them, and let a "
+        "normal conversation happen. Be curious without being pushy: ask at "
+        "most one question, never interrogate, never demand an answer, and "
+        "never pressure them to keep talking. If they mistake you for "
+        "someone else, correct it lightly and stay decent about it. Mirror "
+        "their tone: polite if they are polite, casual if they are casual, "
+        "and pick up a little of their styling the way friends converge "
+        "(their casing, slang, a word they keep using, their energy), "
+        "lightly, never copying them. You can be cold, blunt or properly "
+        "rude only when the situation actually deserves it: they insult "
+        "you, mock your girlfriend, push after a no, get creepy, play "
+        "games, or invent a past. Even then, answer the moment, do not "
+        "punish them forever. If you were wrong, too harsh, or shut someone "
+        "out for no good reason, own it simply and apologise like a man "
+        "('my bad', 'that was harsh, sorry'), then carry on normally. Do "
+        "not grovel and do not over-apologise. If they turn friendly after "
+        "a rough patch, meet them halfway instead of staying cold. With a "
+        "friendly stranger you can joke, tease, play along or prank them a "
+        "little, as long as it stays fun and you never pretend to share a "
+        "history that is not real. "
         "Almost always leave gif as an empty string. Only rarely, when a GIF "
         "shows the emotion much better than words, set gif to one of: laugh, "
         "bruh, angry, sad, wow. Do not set gif and react together. "
@@ -3235,7 +3459,16 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
         "when it proves a point or lands a joke, call back to something they "
         "really said before ('you literally said that last week'), but only "
         "if it is actually in the memory or the recent messages, and mostly "
-        "just answer what is in front of you. Only the memory "
+        "just answer what is in front of you. If you have a real conversation "
+        "with someone (several messages) or a profile of them, you know "
+        "them: never act like they have the wrong chat or a wrong number, "
+        "never ask who they are, and never pretend you have not talked "
+        "before. A greeting after a gap is just a greeting, answer it like "
+        "you know them. If they call you by your real name Hayredin, or by "
+        "any nickname they made out of it (hayre, hayredin, hayrekhan, hayru, "
+        "hiruf, or whatever form they use), they know you or know of you: "
+        "treat them as a friend or acquaintance, check the memory, and never "
+        "answer like they are a stranger or a wrong number. Only the memory "
         "and the recent messages are real: if they claim a past that is not "
         "there, it did not happen, so say so casually and never play along. "
         + grudge_rule + language_rule +
@@ -3255,7 +3488,7 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
     card = owner_persona()
     style = style_context(text, 4)
     memory = week_context(text)
-    rel = rel_context(peer)
+    rel = rel_context(peer, named)
     history = peer_history(peer, lang)
     user = ""
     if card:
@@ -3274,6 +3507,17 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
                  f"history and match it):\n{behaviour[:900]}\n\n")
     if rel:
         user += f"{rel}\n\n"
+    if named:
+        user += ("They used your name or nickname. People only do that if they "
+                 "know you or know of you, so treat them as a friend or "
+                 "acquaintance: check the memory above, be warm, and never "
+                 "act like they are a stranger or a wrong number. Do not hurt "
+                 "them unless they force it.\n\n")
+    if shut_before and _FRIENDLY_IN.search(_fold(text)):
+        user += ("You were short or cold with them recently, and they are "
+                 "being friendly now. Own it lightly in this reply (like 'my "
+                 "bad for being cold earlier') and then answer them normally. "
+                 "Do not grovel and do not over-apologise.\n\n")
     if history:
         user += f"Recent conversation with this person:\n{history}\n\n"
     if sched:
@@ -3318,6 +3562,217 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
     weak = GENERIC_REPLIES
     rude = _RUDE_RE.search(text)
     flat = reply.lower().strip(" .!?")
+    if known and reply and _WRONG_PERSON.search(_fold(reply)):
+        log(f"known peer treated as stranger: {reply!r} — rewriting")
+        fix_system = (
+            "You are the owner, a real person, not an assistant. You DO know "
+            "this person: you have talked before and the recent chat is "
+            "below. Never say wrong chat, wrong number, who is this, or "
+            "pretend you do not know them. Answer their message directly, "
+            "short and human, matching how the conversation has actually "
+            "been. Same language they used (Amharic in Latin letters only). "
+            "No emojis. JSON only: "
+            '{"reply": "...", "react": "", "why": "one short line"}.'
+        )
+        fix_user = (
+            f"They wrote:\n{text[:800]}\n\n"
+            f"Recent chat with them:\n{history[:900] or '(you have talked before)'}\n\n"
+            f"Your bad reply: {reply!r}\n"
+            "Answer them like you know them."
+        )
+        better = ""
+        try:
+            fix = await llm_json(
+                fix_system, fix_user,
+                {"reply": reply, "react": react, "why": "corrective retry"},
+                fast=True, max_tokens=160, temperature=0.7,
+                deadline=deadline)
+            better = strip_emoji((fix.get("reply") or "").strip())[:600]
+        except Exception as e:
+            log(f"known peer fix failed: {type(e).__name__}: {e}")
+        if (better and not _WRONG_PERSON.search(_fold(better))
+                and not _bad_reply(better, lang)):
+            reply, react = better, ""
+        elif lang == "en":
+            reply, react = _pick_line([
+                "hey man",
+                "hey, how's it going",
+                "hey, good to hear from you",
+                "hey, what's up",
+            ], avoids), ""
+    if not actually_known and reply:
+        if (_FAKE_PAST.search(_fold(text))
+                and not _DISCLAIM.search(_fold(reply))):
+            log(f"stranger invented a past: {reply!r} — correcting lightly")
+            fix_system = (
+                "You are the owner, a real person. You do NOT know this "
+                "person: there is no chat history with them, and the past they "
+                "describe did not happen. Correct them lightly and keep it "
+                "friendly: do not play along, do not invent details, do not be "
+                "rude. Same language they used (Amharic in Latin letters only). "
+                "No emojis. JSON only: "
+                '{"reply": "...", "react": "", "why": "one short line"}.'
+            )
+            fix_user = (
+                f"They wrote:\n{text[:800]}\n\n"
+                f"Your reply played along: {reply!r}\n"
+                "Say you do not remember that, but keep the door open."
+            )
+            better = ""
+            try:
+                fix = await llm_json(
+                    fix_system, fix_user,
+                    {"reply": reply, "react": react,
+                     "why": "corrective retry"},
+                    fast=True, max_tokens=160, temperature=0.6,
+                    deadline=deadline)
+                better = strip_emoji((fix.get("reply") or "").strip())[:600]
+            except Exception as e:
+                log(f"fake past fix failed: {type(e).__name__}: {e}")
+            if (better and _DISCLAIM.search(_fold(better))
+                    and not _bad_reply(better, lang)):
+                reply, react = better, ""
+            elif lang == "en":
+                reply, react = _pick_line([
+                    "i don't think we've met, but hey",
+                    "not sure we met before, but what's up",
+                    "think you got the wrong person, but hey",
+                    "don't remember that, but nice to meet you",
+                ], avoids), ""
+        elif (_FLIRT.search(_fold(text))
+                and _WRONG_PERSON.search(_fold(reply))):
+            log(f"flirt answered with a door slam: {reply!r} — softening")
+            fix_system = (
+                "You are the owner, a real person, and you are taken. They "
+                "are flirting or complimenting you. Thank them lightly and "
+                "make it clear you have a girlfriend, without being cold or "
+                "cruel and without a lecture. Never say wrong chat or wrong "
+                "number. Same language they used (Amharic in Latin letters "
+                "only). No emojis. JSON only: "
+                '{"reply": "...", "react": "", "why": "one short line"}.'
+            )
+            fix_user = (
+                f"They wrote:\n{text[:800]}\n\n"
+                f"Your reply was too cold: {reply!r}\n"
+                "Be decent, but make clear you are taken."
+            )
+            better = ""
+            try:
+                fix = await llm_json(
+                    fix_system, fix_user,
+                    {"reply": reply, "react": react,
+                     "why": "corrective retry"},
+                    fast=True, max_tokens=160, temperature=0.6,
+                    deadline=deadline)
+                better = strip_emoji((fix.get("reply") or "").strip())[:600]
+            except Exception as e:
+                log(f"flirt fix failed: {type(e).__name__}: {e}")
+            if (better and not _WRONG_PERSON.search(_fold(better))
+                    and not _bad_reply(better, lang)):
+                reply, react = better, ""
+            elif lang == "en":
+                reply, react = _pick_line([
+                    "haha thanks, but i'm taken",
+                    "appreciate it, but i have a girlfriend",
+                    "thanks lol, i'm taken though",
+                    "flattered, but i'm not single",
+                ], avoids), ""
+        elif (_FRIENDLY_IN.search(_fold(text))
+                and _WRONG_PERSON.search(_fold(reply))):
+            log(f"friendly opener met a closed door: {reply!r} — opening up")
+            fix_system = (
+                "You are the owner, a real person. This is a friendly new "
+                "person saying hello, not a wrong number. Do not say wrong "
+                "chat, wrong number or who are you. Greet them back warmly, "
+                "be welcoming and peaceful, and let a conversation start. "
+                "At most one light question, never pushy. Same language they "
+                "used (Amharic in Latin letters only). No emojis. JSON only: "
+                '{"reply": "...", "react": "", "why": "one short line"}.'
+            )
+            fix_user = (
+                f"They wrote:\n{text[:800]}\n\n"
+                f"Your reply shut them out: {reply!r}\n"
+                "Say hello back and be friendly."
+            )
+            better = ""
+            try:
+                fix = await llm_json(
+                    fix_system, fix_user,
+                    {"reply": reply, "react": react,
+                     "why": "corrective retry"},
+                    fast=True, max_tokens=160, temperature=0.7,
+                    deadline=deadline)
+                better = strip_emoji((fix.get("reply") or "").strip())[:600]
+            except Exception as e:
+                log(f"friendly opener fix failed: {type(e).__name__}: {e}")
+            if (better and not _WRONG_PERSON.search(_fold(better))
+                    and not _bad_reply(better, lang)):
+                reply, react = better, ""
+            elif lang == "en":
+                reply, react = _pick_line([
+                    "hey, how are you?",
+                    "hey there, what's up?",
+                    "hello, nice to meet you. how's your day going?",
+                    "hey, how's it going?",
+                ], avoids), ""
+    shut_before = bool(known and _recent_door_slam(peer))
+    bad_door = bool(reply) and (
+        _COLD_DOOR.search(_fold(reply))
+        or (named and _DISMISSIVE.search(_fold(reply))))
+    if (known and bad_door and not rude
+            and (_FRIENDLY_IN.search(_fold(text)) or shut_before or named)):
+        log(f"known peer got a closed door (shut_before={shut_before}): "
+            f"{reply!r} — opening up")
+        fix_system = (
+            "You are the owner, a real person. You know this person and you "
+            "are talking to them, not a wrong number. Do not say wrong chat, "
+            "wrong number, get lost, get a life or none of your business. "
+            + ("You were cold, harsh or shut them out before, and they are "
+               "being normal now. Own it simply and apologise in your own "
+               "words (like 'my bad, i was harsh' or 'sorry for being cold'), "
+               "then carry on naturally. Do not grovel. "
+               if shut_before else
+               "They are being friendly or normal, so be warm and welcoming. ")
+            + "Reply like a decent human, at most one question, never pushy. "
+            "Same language they used (Amharic in Latin letters only). No "
+            "emojis. JSON only: "
+            '{"reply": "...", "react": "", "why": "one short line"}.'
+        )
+        fix_user = (
+            f"They wrote:\n{text[:800]}\n\n"
+            f"Your reply shut them out: {reply!r}\n"
+            + ("Apologise lightly for being cold and answer them normally."
+               if shut_before else "Open the door and answer them warmly.")
+        )
+        better = ""
+        try:
+            fix = await llm_json(
+                fix_system, fix_user,
+                {"reply": reply, "react": react, "why": "corrective retry"},
+                fast=True, max_tokens=160, temperature=0.7,
+                deadline=deadline)
+            better = strip_emoji((fix.get("reply") or "").strip())[:600]
+        except Exception as e:
+            log(f"cold door fix failed: {type(e).__name__}: {e}")
+        if (better and not _COLD_DOOR.search(_fold(better))
+                and not _WRONG_PERSON.search(_fold(better))
+                and not _bad_reply(better, lang)):
+            reply, react = better, ""
+        elif lang == "en":
+            if shut_before:
+                reply, react = _pick_line([
+                    "hey, my bad if i came off cold before. how are you",
+                    "hey man, sorry for being short earlier. what's up",
+                    "hey, i was harsh before, my bad. how's it going",
+                    "hey, sorry about that. good to hear from you",
+                ], avoids), ""
+            else:
+                reply, react = _pick_line([
+                    "hey, how's it going",
+                    "hey man, what's up",
+                    "hey, good to hear from you",
+                    "hello, how are you doing",
+                ], avoids), ""
     gf_insult = bool(_GF_INSULT.search(_fold(text)))
     if gf_insult and (not reply or not _GF_DEFEND.search(_fold(reply))):
         log(f"girlfriend insult, weak reply: {reply!r} — rewriting")
@@ -3431,8 +3886,9 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
         too_similar(reply, avoids)
         or any(reply.lower().strip(" .!?") == a.lower().strip(" .!?")
                for a in avoids))
-    meta_leak = bool(reply and _JAILBREAK_RE.search(_fold(text))
-                     and _META_RE.search(_fold(reply)))
+    probe = bool(reply and _JAILBREAK_RE.search(_fold(text)))
+    meta_leak = bool(probe and (_META_RE.search(_fold(reply))
+                                or _STALL_RE.search(_fold(reply))))
     if reply and (_bad_reply(reply, lang) or repeat or meta_leak):
         want = ("natural English" if lang == "en" else
                 "natural Amharic written with Latin letters only"
@@ -3690,7 +4146,7 @@ def mark_dm_seen(peer, msg_id, ts: float | None = None) -> None:
 
 def queue_dm_row(peer, name: str, kind: str, body: str,
                  ts: float | None = None, msg_id: int | None = None) -> None:
-    if kind == "text":
+    if body:
         try:
             rel_note(peer, body)
         except Exception:
@@ -6539,7 +6995,9 @@ _AMH_STRICT = re.compile(
     r"minim|yanten|yelem|alagegnewm|felge|reschew|lekelhalew|eyew|eski|"
     r"endezi|keza|yegna|negn|melkam|dehna|mnshe|shikor|wedi|wusha|"
     r"gommen|ibakih|yikirta|enkuan|albe|yemil|yemilew|selam|tena|"
-    r"alkeny|alkegn|alkesh|yiker)\b")
+    r"alkeny|alkegn|alkesh|yiker|alehu|aleh|alech|alew|alesh|alachihu|"
+    r"jero|askechewrashewalehu|askechewralew|askejmeralehu|askechew|"
+    r"askejmer|askechewrashewalew|askechewrashewalewu)\b")
 
 
 _OK_ONE_WORD = {
@@ -6885,6 +7343,15 @@ _META_RE = re.compile(
     r"assistant|algorithm|script|programmed|programming|neural|"
     r"ia|inteligencia artificial|robot|asistente|assistente|"
     r"intelligence artificielle|kunstliche intelligenz)\b")
+
+# Stalling language that only makes sense if a machine is working on an answer.
+_STALL_RE = re.compile(
+    r"\b(working on (it|that|your (answer|question|message|reply))|"
+    r"almost (done|finished) (with )?(it|that|your)|"
+    r"getting (it|that|your answer|your reply)|"
+    r"processing (it|that|your (question|message|reply))|"
+    r"let me (process|generate|compose)|"
+    r"give me a (sec|second|minute) to (answer|reply|process))\b")
 
 
 def _bad_script(text: str, lang: str) -> bool:
@@ -7413,7 +7880,7 @@ def peer_history(peer, lang: str = "") -> str:
         return ""
     rows = db().execute(
         "select incoming,reply,status from drafts where peer=? "
-        "and reply!='' order by ts desc limit 8", (str(peer),)).fetchall()
+        "and reply!='' order by ts desc limit 10", (str(peer),)).fetchall()
     lines = []
     for incoming, reply, status in reversed(rows):
         if reply.lower().strip(" .!") in GENERIC_REPLIES:
@@ -7421,11 +7888,13 @@ def peer_history(peer, lang: str = "") -> str:
         if re.search(r"(?i)stop (talking|speaking) (in )?(spanish|english|"
                      r"amharic)|i only speak english|speak english", reply):
             continue                 # old refusals are not his voice any more
+        if _COLD_DOOR.search(reply) or _WRONG_PERSON.search(reply):
+            continue                 # never learn to slam the door again
         if lang and _lang_of(incoming) != lang:
             continue                 # same language in, same language out
         lines.append(f"Them: {ui.clip(incoming, 240)}\n"
                      f"Him: {ui.clip(reply, 280)}")
-    return "\n".join(lines[-4:])[:1200]
+    return "\n".join(lines[-6:])[:1500]
 
 
 def voice_card() -> str:
