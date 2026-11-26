@@ -1876,7 +1876,11 @@ def main() -> None:
         if text.split()[0].lower() == "/ask":
             question = text[4:].strip()
             if not question:
-                await event.respond("Usage: `/ask do we have class tomorrow?`")
+                assistant.ASKING.add(uid)
+                await event.respond(
+                    "Ask me anything — send your question as the next "
+                    "message. For example: when do we have the wireless "
+                    "exam?")
                 return
             await assistant.chat(WORKER, uid, question, event)
             return
@@ -1910,7 +1914,8 @@ def main() -> None:
         if cmd in ("/ai", "/assistant", "/feed", "/sources", "/prefs", "/digest",
                    "/style", "/memory", "/remember", "/forget", "/reset",
                    "/drafts", "/today", "/yesterday", "/history", "/schedule",
-                   "/discover", "/scan", "/checkin", "/topics", "/dm"):
+                   "/discover", "/scan", "/checkin", "/topics", "/changes",
+                   "/dm"):
             if await assistant.command(event, cmd, text.split()[1:]):
                 return
         if cmd == "/menu":

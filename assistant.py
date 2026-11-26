@@ -119,6 +119,8 @@ DEFAULT_SETTINGS = {
     "target_chat": "",           # forum group, @name or -100…
     "topics": {},                # cat -> topic id
     "sources": [],               # ["@chan", "-100…", "dm"]
+    "class_sources": [],         # only these feed class facts (mandatory)
+    "class_poll_secs": 600,      # how often the class topics are re-read
     "prefs": dict(DEFAULT_PREFS),
     "min_score": 1,
     "tech_only_jobs": True,      # jobs/internships must be software, AI or ML
@@ -267,6 +269,20 @@ def db() -> sqlite3.Connection:
             kind text, body text, ts real, msg_id integer);
         create table if not exists dm_seen(
             peer text, msg_id integer, ts real, primary key(peer, msg_id));
+        create table if not exists class_knowledge(
+            key text primary key, ref text, topic_id integer,
+            topic_name text, msg_id integer, kind text, text text, link text,
+            ts real, first_seen real, edited real);
+        create table if not exists class_scan(
+            ref text, topic_id integer, last_id integer default 0,
+            title text, ts real, checked real,
+            primary key(ref, topic_id));
+        create table if not exists class_changes(
+            id integer primary key autoincrement, ref text, topic_id integer,
+            topic_name text, msg_id integer, change text, text text, ts real);
+        create table if not exists dm_claims(
+            id integer primary key autoincrement, peer text, text text,
+            ts real, status text default 'unconfirmed');
         create table if not exists meta(k text primary key, v text);
         """)
         cols = {r[1] for r in _STORE.execute("pragma table_info(sources)")}
@@ -2224,7 +2240,8 @@ async def _collect_once(bot, worker, limit_per_source: int = 40,
                             else "class")
                     stats["new"].append(
                         (kind, ui.clip(msg.raw_text or kind_of(msg) or kind, 70)))
-                    log_activity(kind, title, msg.raw_text or kind_of(msg), title)
+                    log_activity(kind, title, msg.raw_text or kind_of(msg), title,
+                                 post_link(msg, ref) or "")
                     try:
                         await agenda_scan(
                             worker, msg.raw_text or "", ref, msg.id,
@@ -3153,7 +3170,7 @@ REACTION_SET = {"👍", "❤️", "😂", "🔥", "🎉", "😮", "😢", "👏"
 
 # A tiny hand-drawn GIF pack, so an emotion can land without saying a word.
 GIF_MOODS = {"laugh", "bruh", "angry", "sad", "wow"}
-GIF_WORDS = {"laugh": "lol", "bruh": "bruh", "angry": "smh",
+GIF_WORDS = {"laugh": "haha", "bruh": "bruh", "angry": "smh",
              "sad": "damn", "wow": "wow"}
 GIF_DIR = HERE / "gifs"
 _GIF_FILES: dict[str, str] = {}
@@ -3265,6 +3282,237 @@ def _schedule_answer(text: str) -> str:
     return "; ".join(parts)
 
 
+# ------------------------------------------------------- fact discipline -----
+# People DM exam dates and course news that may be true, mistaken or a lie.
+# Those are remembered as unconfirmed. Only the class sources and the agenda
+# may be stated as fact, and a reply that invents a date/course is rewritten.
+
+_FACT_TOPIC = re.compile(
+    r"(?i)\b(exams?|mid[\s-]?(?:term|exam|date)|quiz(?:zes)?|tests?|finals?|"
+    r"class(?:es)?|lectures?|schedules?|timetables?|deadlines?|"
+    r"assign(?:ment)?s?|submissions?|submit|rooms?|labs?|instructors?|"
+    r"teachers?|courses?|registration)\b")
+_CLAIM_DATE = re.compile(
+    r"(?i)\b(today|tonight|tomorrow|tmrw|monday|tuesday|wednesday|thursday|"
+    r"friday|saturday|sunday|this week|next week|next month|"
+    r"jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|"
+    r"jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|"
+    r"dec(?:ember)?|\d{1,2}[/.]\d{1,2})\b")
+_COURSE_HINT = re.compile(
+    r"(?i)\b(wireless|networking|network|formal(?:\s+language)?|dsa|"
+    r"data\s+structures?|oop|object[-\s]?oriented|database|"
+    r"operating\s+systems?|computer\s+graphics|mobile(?:\s+app)?|"
+    r"software\s+engineering|swe|discrete(?:\s+math)?|calculus|probability|"
+    r"coa|computer\s+architecture|nsa|daa|advanced\s+database|web\s+dev\w*|"
+    r"entrepreneurship|inclusiveness|global\s+trends|statistics|"
+    r"linear\s+algebra|programming|java|python|c\+\+|javascript)\b")
+_AFFIRM_START = re.compile(
+    r"(?i)^(yeah|yea|yes|yep|yh|yup|right|exactly|correct|true|sure|"
+    r"of course|definitely|indeed|awo|eshi)\b")
+_NEGATED_FACT = re.compile(
+    r"(?i)\b(no|not|nothing|never|isn'?t|aren'?t|don'?t|doesn'?t|"
+    r"not sure|no idea|idk|i don'?t know|aydelem|yelem)\b")
+_FACT_CACHE: dict = {"ts": 0.0, "facts": []}
+
+
+def claim_note(peer, text: str) -> None:
+    """Remember a class/exam claim from a DM as unconfirmed, never as fact."""
+    body = " ".join((text or "").split())[:500]
+    if not body or not _FACT_TOPIC.search(body):
+        return
+    if not (_CLAIM_DATE.search(body) or re.search(
+            r"(?i)\b(exams?|mid[\s-]?(?:term|exam)|quiz|assignment|"
+            r"deadline|cancel\w*|postpon\w*)\b", body)):
+        return
+    row = db().execute(
+        "select 1 from dm_claims where peer=? and text=? limit 1",
+        (str(peer), body)).fetchone()
+    if row:
+        return
+    db().execute(
+        "insert into dm_claims(peer,text,ts,status) values (?,?,?,'unconfirmed')",
+        (str(peer), body, time.time()))
+    db().commit()
+
+
+def claim_context(peer, limit: int = 5) -> str:
+    rows = db().execute(
+        "select text, ts, status from dm_claims where peer=? "
+        "and status='unconfirmed' order by ts desc limit ?",
+        (str(peer), limit)).fetchall()
+    if not rows:
+        return ""
+    out = []
+    for text, ts, _status in rows:
+        when = dt.datetime.fromtimestamp(ts).strftime("%d %b")
+        out.append(f"- ({when}) they said: {ui.clip(text, 220)}")
+    return "\n".join(out)
+
+
+def _known_class_facts() -> list[dict]:
+    """Every date/course fact the class sources or the agenda can prove."""
+    now = time.time()
+    if now - float(_FACT_CACHE.get("ts") or 0) < 120:
+        return _FACT_CACHE.get("facts") or []
+    facts = []
+    today = dt.date.today()
+    try:
+        rows = db().execute(
+            "select kind, course, title, date, time, note from agenda "
+            "where date >= ? and status='active' "
+            "order by date limit 200",
+            ((today - dt.timedelta(days=3)).isoformat(),)).fetchall()
+        for kind, course, title, date, tm, note in rows:
+            blob = norm(f"{kind} {course} {title} {note}")
+            facts.append({"date": date or "", "time": tm or "",
+                          "blob": blob})
+    except Exception:
+        pass
+    try:
+        rows = db().execute(
+            "select text from class_knowledge where ts >= ? "
+            "order by ts desc limit 250",
+            (now - 45 * 86400,)).fetchall()
+        for (text,) in rows:
+            low = (text or "").lower()
+            if not re.search(r"(?i)\b(exam|mid[\s-]?term|quiz|class|"
+                             r"lecture|schedule|deadline|assignment|"
+                             r"postpon|cancel|room)\b", low):
+                continue
+            d = _notice_date(text or "", dt.datetime.now())
+            facts.append({"date": d.isoformat() if d else "",
+                          "time": _notice_time(text or ""),
+                          "blob": norm(text or "")})
+    except Exception:
+        pass
+    _FACT_CACHE["ts"] = now
+    _FACT_CACHE["facts"] = facts
+    return facts
+
+
+def _mentioned_dates(text: str) -> set[str]:
+    """Calendar dates a reply actually names (weekdays resolve forward)."""
+    low = _fold(text or "")
+    today = dt.date.today()
+    out = set()
+    for i, name in enumerate(WEEKDAYS):
+        if re.search(rf"\b{name}\b", low):
+            delta = (i - today.weekday()) % 7
+            out.add((today + dt.timedelta(days=delta)).isoformat())
+    base = dt.datetime.now()
+    d = _notice_date(low, base)
+    if d:
+        out.add(d.isoformat())
+    return out
+
+
+def _fact_conflict(text: str, reply: str) -> bool:
+    """True when a reply asserts an exam/class fact nothing proves."""
+    rlow = _fold(reply or "")
+    if not reply or not _FACT_TOPIC.search(rlow):
+        return False
+    if _NEGATED_FACT.search(rlow) and not _AFFIRM_START.search(rlow):
+        return False                  # "not sure", "no exam" make no claim
+    facts = _known_class_facts()
+    dates = _mentioned_dates(reply)
+    courses = {m.group(1).lower() for m in _COURSE_HINT.finditer(rlow)}
+    tm = _notice_time(reply or "")
+    if not dates and not courses:
+        return False                  # generic "we have class" is harmless
+    if dates:
+        for day in dates:
+            day_facts = [f for f in facts if f["date"] == day]
+            if not day_facts:
+                return True
+            if courses and not any(
+                    all(w in f["blob"] for w in c.split())
+                    for f in day_facts for c in courses):
+                return True
+            if tm:
+                times = {f["time"] for f in day_facts if f["time"]}
+                if times and tm not in times:
+                    return True
+        return False
+    # no date named but a course exam/class is: it must appear in real facts
+    for course in courses:
+        if not any(all(w in f["blob"] for w in course.split())
+                   for f in facts):
+            return True
+    return False
+
+
+_FACT_FAIL = {
+    "en": "not sure yet, i'll check and get back to you",
+    "am": "enikwan alaregim, check adregna elak",
+    "om": "sanuma hin beeku, ilaalaa siin jedha",
+}
+
+
+async def _fact_rewrite(text: str, reply: str, lang: str,
+                        deadline: float) -> str:
+    facts = _known_class_facts()
+    shown = []
+    for f in facts:
+        if f["date"]:
+            shown.append(f"- {f['date']} {f['time']}: {ui.clip(f['blob'], 150)}")
+        if len(shown) >= 12:
+            break
+    fix_system = (
+        "You are the owner, a real person texting. You almost stated an exam "
+        "or class fact that is not confirmed. Do NOT confirm it and do NOT "
+        "invent a date, time, course or room. Say plainly that you are not "
+        "sure yet, that you will check, and get back to them. "
+        "If the verified list below answers it, use only that. "
+        "Short, human, same language they used (Amharic in Latin letters "
+        "only). No emojis. JSON only: "
+        '{"reply": "...", "react": "", "why": "one short line"}.'
+    )
+    fix_user = (
+        f"They wrote:\n{text[:800]}\n\n"
+        f"Your reply made an unconfirmed claim: {reply!r}\n\n"
+        "Verified class facts (the only ones you may state):\n"
+        + ("\n".join(shown) or "(none yet)")
+        + "\n\nAnswer honestly."
+    )
+    try:
+        fix = await llm_json(
+            fix_system, fix_user,
+            {"reply": _FACT_FAIL.get(lang, _FACT_FAIL["en"]),
+             "react": "", "why": "fact guard"},
+            fast=True, max_tokens=160, temperature=0.4,
+            deadline=deadline)
+        better = strip_emoji((fix.get("reply") or "").strip())[:600]
+        if better and not _fact_conflict(text, better) and not _bad_reply(
+                better, lang):
+            return better
+    except Exception as e:
+        log(f"fact rewrite failed: {type(e).__name__}: {e}")
+    return _FACT_FAIL.get(lang, _FACT_FAIL["en"])
+
+
+def _short_line(reply: str, limit: int = 200) -> str:
+    """First natural sentence of a reply, for when it got too wordy."""
+    first = re.split(r"(?<=[.!?])\s+|\n+", (reply or "").strip(),
+                     maxsplit=1)[0].strip()
+    if len(first) > limit:
+        first = first[:limit].rsplit(" ", 1)[0].rstrip(" ,;:-")
+    return first
+
+
+async def _quick_fix(system: str, user: str, fallback: str, lang: str,
+                     deadline: float, max_len: int = 260) -> str:
+    try:
+        out = await llm_json(
+            system, user, {"reply": fallback, "react": "", "why": "rewrite"},
+            fast=True, max_tokens=120, temperature=0.8, deadline=deadline)
+        text = strip_emoji((out.get("reply") or "").strip())[:max_len]
+        if text and not _bad_reply(text, lang):
+            return text
+    except Exception as e:
+        log(f"quick fix failed: {type(e).__name__}: {e}")
+    return fallback
+
+
 async def make_reply(text: str, mode: str = "draft", peer=None,
                      avoid: str | list[str] = "") -> dict:
     """Write in the owner's voice, using his examples, week memory and history."""
@@ -3299,14 +3547,31 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
     actually_known = _known_peer(peer)
     known = actually_known or named
     shut_before = bool(known and _recent_door_slam(peer))
+    repeat_key = norm(text)[:80]
+    repeats = 0
+    if peer:
+        try:
+            if meta_get(f"lastmsg:{peer}") == repeat_key:
+                repeats = int(meta_get(f"repeat:{peer}") or 0) + 1
+            meta_set(f"lastmsg:{peer}", repeat_key)
+            meta_set(f"repeat:{peer}", repeats)
+        except Exception:
+            repeats = 0
     grudge = None
     if peer:
         grudge = grudge_get(peer)
         if _RUDE_RE.search(text):
             grudge = grudge_set(peer, text)
         elif grudge and _APOLOGY.search(text):
-            grudge_clear(peer)
-            grudge = None
+            if (_APOLOGY_DEMAND.search(text)
+                    and not _FRIENDLY_TURN.search(_fold(text))):
+                # "sorry, now answer this" is not an apology. Stay cold.
+                grudge = dict(grudge)
+                grudge["fake"] = True
+                meta_set(f"grudge:{peer}", json.dumps(grudge))
+            else:
+                grudge_clear(peer)
+                grudge = None
         elif grudge and not grudge.get("soft") and _FRIENDLY_TURN.search(
                 _fold(text)):
             grudge = dict(grudge)
@@ -3318,7 +3583,7 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
             f"“{(grudge.get('text') or '')[:140]}”. But they are now trying "
             "to be friendly or make peace. Stay a little wary and dry, and "
             "call out the flip if it fits ('two days of insults and now you "
-            "want to be friends? lol'), but do not keep attacking them and do "
+            "want to be friends'), but do not keep attacking them and do "
             "not tell them to go away. If you were harsher than the moment "
             "needed, own that too ('my bad, i was harsh'), without grovelling. "
             "Give them a chance and talk normally if they stay decent. A real "
@@ -3329,7 +3594,13 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
             "This person insulted you earlier: "
             f"“{(grudge.get('text') or '')[:140]}”. Do not forget it. Stay "
             "cold and short with them: dismissive, no warmth, no help, no "
-            "jokes yet. Do not go out of your way to insult them or tell "
+            "jokes yet. "
+            + ("They just said sorry and immediately asked you for something. "
+               "That is not a real apology: do not soften, do not do the "
+               "favour, and do not suddenly become helpful to prove anything. "
+               "A short 'nice try' or 'still no' energy is right. "
+               if grudge.get("fake") else "")
+            + "Do not go out of your way to insult them or tell "
             "them to go away, and if they clearly try to make peace, you can "
             "be dry and give them a chance. A real apology clears it. "
         )
@@ -3378,11 +3649,13 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
     system = (
         persona + " Reply with JSON only: "
         '{"reply": "...", "react": "", "gif": "", "why": "one short line"}. '
-        "Your default is warm: friendly, welcoming, peaceful, a good host. "
+        "Your default is relaxed, friendly and peaceful, but not eager: a "
+        "good host, not a service desk. Warm with people who are warm, dry "
+        "and brief with everyone else, and never perform enthusiasm. "
         "A polite stranger is a guest, so greet them, answer them, and let a "
         "normal conversation happen. Be curious without being pushy: ask at "
-        "most one question, never interrogate, never demand an answer, and "
-        "never pressure them to keep talking. If they mistake you for "
+        "most one question, often none, never interrogate, never demand an "
+        "answer, and never pressure them to keep talking. If they mistake you for "
         "someone else, correct it lightly and stay decent about it. Mirror "
         "their tone: polite if they are polite, casual if they are casual, "
         "and pick up a little of their styling the way friends converge "
@@ -3412,25 +3685,90 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
         "leave reply empty. Otherwise react is \"\". "
         "Sound human, never professional. No customer-service lines, no "
         "'How can I help you?', no 'Let's keep things respectful', no apologies "
-        "for tone, no moralising. If they are rude, weird, sarcastic or "
+        "for tone, no moralising. Write like people actually text here: no "
+        "full stops, no question marks, no exclamation marks, no perfect "
+        "grammar, and never the internet filler 'lol', 'lmao', 'fr', 'ngl', "
+        "'tbh', 'lowkey' or 'sus' — nobody texts like that in Addis. Commas "
+        "are fine. If they are rude, weird, sarcastic or "
         "joking, react the way a real friend would — blunt, dry, annoyed, "
         "amused, dismissive — and mirror their level of profanity. Answer "
         "their exact claim, not with a generic comeback: to 'I'm your boss' "
-        "say 'you're not my boss lol' or 'boss of what?'; to 'don't you know "
-        "who you're talking to' say 'who? should i know you?' or 'tf you think "
+        "say 'you're not my boss' or 'boss of what'; to 'don't you know "
+        "who you're talking to' say 'who? should i know you' or 'tf you think "
         "you are'; to 'you are junk' say 'you're the junk' or 'says who'. "
-        "Avoid 'says you', 'look who's talking' and 'lol ok' unless nothing "
+        "Avoid 'says you', 'look who's talking' and 'ok' unless nothing "
         "else fits. For "
         "example, to 'fk u' a human might send 'wtf is wrong with u' or "
-        "'shut up lol', not an apology and not a fake 'fk u too'. Never "
-        "answer an insult with 'ok', 'lol ok', 'k' or silence — turn it back "
+        "'shut up', not an apology and not a fake 'fk u too'. Never "
+        "answer an insult with 'ok', 'k' or silence — turn it back "
         "naturally ('says you', 'look who's talking', 'you're the idiot'). "
         "Vary your wording; do not reuse the same comeback every time. "
         "Short reactions are good; a one-word reply is fine when that is what "
         "he would send. "
+        "Text like a busy student, not a writer or an assistant: short, "
+        "uneven, often a fragment, sometimes a little messy. Never write a "
+        "polished, perfectly balanced paragraph, never summarise, never end "
+        "with a neat conclusion, and never use bullet lists or numbered "
+        "steps unless they actually ask. Do not volunteer information about "
+        "your day, projects, code, RAG, work, internship or progress unless "
+        "they ask; do not narrate what you are doing and never change the "
+        "subject to yourself. After a short ack like 'k', 'ok', 'lol' or "
+        "'nice', do not start a new thread, do not ask 'what's up' and do "
+        "not fill the silence — a word or a small reaction is enough. They "
+        "are not your student: if they ask a textbook question ('explain X', "
+        "'what is Y', 'write code'), do not turn into a tutor. React like a "
+        "classmate: a short offhand answer or a dry 'why, is that for the "
+        "exam?', and only explain more if they say they really need help. "
+        "The words AI, bot, model, prompt, automation, script, ChatGPT and "
+        "assistant never apply to this conversation. If they joke or accuse "
+        "that you are an AI or that this chat is automated, do not confirm "
+        "it, do not joke along ('saves time', 'code writes itself') and do "
+        "not explain how you reply. Deny it in a few dry words ('what? "
+        "no', 'bro it's me') and stay on the actual conversation. "
+        "With someone who is pestering you, repeating the same demand, "
+        "testing you or asking you to do their work, be properly blunt and "
+        "dismissive: 'do it yourself', 'google it', 'not writing it for "
+        "you', 'stop wasting my time'. Do not explain, do not soften it, do "
+        "not offer alternatives after the first no, and do not switch into "
+        "helpful mode. A repeated request gets a shorter and colder answer "
+        "each time, not a new lecture. That dry, cold energy is good and "
+        "human — do not apologise for it unless you were actually wrong. "
+        "If they send filler — humming, repeated letters, 'mmm', 'lol', a "
+        "bare emoji or something just to test your patience — do not play "
+        "along politely. Answer dry and unimpressed: 'use your words', "
+        "'spit it out', 'stop humming and talk', or a single reaction. "
+        "Do not ask a warm follow-up question and do not pretend it was "
+        "interesting. "
+        "Not every message needs an answer or a favour. When you genuinely "
+        "do not know a class detail (how many chapters, the exact file, an "
+        "exam room), say you don't know and point them to the group or the "
+        "class rep — never guess a number and never invent detail. 'idk, "
+        "ask the group' is a complete answer. "
+        "Your mood does not reset just because they change the question: if "
+        "they insulted you, stay cold through the next request, and never "
+        "become helpful just to prove you are not a bot. "
+        "A short apology gets a short 'forget it', not warmth and not a "
+        "fresh start; if they act like that means you forgave them, 'don't "
+        "flatter yourself'. If they insist you are faking or not the real "
+        "person, do not argue or explain: 'keep telling yourself that'. If "
+        "they put words in your mouth, deny it plainly: 'when did i ever say "
+        "that, stop making things up'. If they keep insulting you, answer "
+        "the insult and stop — 'shut up yourself', 'grow up', 'wtf is wrong "
+        "with u', 'still barking?', 'watch your mouth' — without a lecture, "
+        "without threats and without begging them to stop. "
+        "Before you answer, think about why they are asking. If the question "
+        "smells like a test — who are you, what is your name, are you real, "
+        "weirdly precise traps, or putting words in your mouth — do not "
+        "perform. Someone with chat history already knows you, so do not "
+        "recite your name and course like a form: act unimpressed and turn "
+        "it back ('you know me', 'why are you asking', 'tf kind of question "
+        "is that'). When you do not know them, a few casual words is enough. "
+        "Sometimes just say you don't know something instead of guessing; a "
+        "real person is not a search engine. "
+        "Being useful is not the same as being their servant. "
         "Never tell them to stop using their language, never complain about "
         "it, and never refuse to answer in it. Answer in their language and "
-        "stay useful. "
+        "answer what they actually asked. "
         "You are in a relationship and you stay loyal: you do not accept "
         "romantic or sexual advances, you do not agree to dates, you do not "
         "send anything sexual and you do not promise anything romantic. HOW "
@@ -3520,9 +3858,26 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
                  "Do not grovel and do not over-apologise.\n\n")
     if history:
         user += f"Recent conversation with this person:\n{history}\n\n"
+    if repeats:
+        user += (f"They have now sent this exact message {repeats + 1} times. "
+                 "Do not explain again, do not repeat your last answer and do "
+                 "not become helpful. Give a shorter, colder reply in the "
+                 "shape of 'still not doing it', 'google it' or 'asked "
+                 "already'.\n\n")
+    claims = claim_context(peer) if peer else ""
+    if claims:
+        user += ("Things they told you about class/exams (UNCONFIRMED — they "
+                 "may be right, mistaken or lying; never repeat these as "
+                 "fact, only treat them as worth checking):\n"
+                 f"{claims}\n\n")
     if sched:
         user += ("Authoritative schedule (use these facts, phrase it "
                  f"naturally, do not invent times):\n{sched}\n\n")
+    real = (class_knowledge_context(text, 6)
+            if _FACT_TOPIC.search(text or "") else "")
+    if real:
+        user += ("Real posts from your class group / instructor channel "
+                 f"(only use what is written here):\n{real}\n\n")
     if isinstance(avoid, str):
         avoids = [avoid] if avoid.strip() else []
     else:
@@ -3562,6 +3917,165 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
     weak = GENERIC_REPLIES
     rude = _RUDE_RE.search(text)
     flat = reply.lower().strip(" .!?")
+    # They are testing whether this is automated. Never confirm, never
+    # explain, never joke along — deny it and stay human.
+    accused = bool(_AI_ACCUSE_RE.search(_fold(text)))
+    if accused and (
+            not reply or _META_RE.search(_fold(reply))
+            or _AI_CONFIRM.search(_fold(reply))):
+        log(f"AI accusation handled badly: {reply!r} — denying")
+        reply = await _quick_fix(
+            "You are the owner, a real person texting. They just asked or "
+            "joked that you are an AI / bot / automated, or that your replies "
+            "are too perfect. Do not confirm it, do not joke along, do not "
+            "mention AI, bots, models, automation, scripts, ChatGPT or reply "
+            "speed, and do not explain how you text. Deny it in a few dry, "
+            "casual words like 'what? no', 'bro it's me' or 'haha i wish'. "
+            "Same language they used (Amharic in Latin letters only). No "
+            "emojis. JSON only: "
+            '{"reply": "...", "react": "", "why": "one short line"}.',
+            f"They wrote:\n{text[:800]}\n\nYour reply leaked or confirmed it: "
+            f"{reply!r}\nDeny it like a real person and stop there.",
+            _pick_line(_AI_DENY.get(lang, _AI_DENY["en"]), avoids),
+            lang, deadline, max_len=140)
+        react, gif = "", ""
+    # Identity questions are usually a test. Someone who has talked to you
+    # already knows your name, so do not perform like a form.
+    ident = bool(_IDENTITY_ASK.search(text))
+    probe_known = bool(known and _KNOWN_PROBE.search(text))
+    if ident or probe_known:
+        form_answer = bool(re.search(
+            r"(?i)\b(hayre|student|study|studying|cs|computer|developer|"
+            r"programmer|engineer|building|build|working on)\b", reply or ""))
+        suspicious = bool(re.search(
+            r"(?i)\b(you know|why (are|do) you ask|why you ask|asking|"
+            r"you tell me|guess|tf)\b", reply or ""))
+        bad_ident = (not reply or len(reply) > 60
+                     or _META_RE.search(_fold(reply))
+                     or _SELF_TOPIC.search(_fold(reply)) or form_answer)
+        if (probe_known and not suspicious) or (ident and bad_ident):
+            log(f"identity question used as a test: {reply!r} — deflecting")
+            pool = (_IDENTITY_TEST_BACK.get(lang, _IDENTITY_TEST_BACK["en"])
+                    if known else _IDENTITY_BACK.get(lang,
+                                                     _IDENTITY_BACK["en"]))
+            reply = await _quick_fix(
+                "You are the owner, a real person texting. They are asking "
+                "who you are, which is usually a test. If you have talked to "
+                "them before they already know you, so do not recite your "
+                "name and course like a form: act unimpressed and turn it "
+                "back ('you know me', 'why are you asking', 'tf kind of "
+                "question is that'). If you do not know them, give a few "
+                "casual words at most. Never over-explain, never list a tech "
+                "stack or skills, never mention AI. Same language they used "
+                "(Amharic in Latin letters only). No emojis. JSON only: "
+                '{"reply": "...", "react": "", "why": "one short line"}.',
+                f"They wrote:\n{text[:400]}\n\nYour reply: {reply!r}\n"
+                "Answer cool, like a person being tested and not impressed.",
+                _pick_line(pool, avoids), lang, deadline, max_len=60)
+            react, gif = "", ""
+    # Pestering, repeated demands and "do my homework" get a cold refusal,
+    # never a full solution or a fresh explanation.
+    hw = bool(_HOMEWORK_ASK.search(text))
+    code_like = bool(reply) and (_CODE_LIKE.search(reply) or len(reply) > 320)
+    if ((hw and (known or repeats) and (
+            code_like or re.match(r"(?i)^(sure|here|of course|alright|okay)",
+                                  reply or "")))
+            or (repeats and reply and len(reply) > 180)):
+        log(f"homework/pester request answered softly: {reply!r} — refusing")
+        reply = await _quick_fix(
+            "You are the owner, a real person texting. They are pestering "
+            "you, repeating themselves, or asking you to write their code or "
+            "do their work. Do not write it, do not give the solution, do not "
+            "explain and do not offer alternatives. Answer short and cold, "
+            "like 'do it yourself', 'google it', 'not writing it for you' or "
+            "'still not doing it'. Same language they used (Amharic in Latin "
+            "letters only). No emojis. JSON only: "
+            '{"reply": "...", "react": "", "why": "one short line"}.',
+            f"They wrote:\n{text[:800]}\n\nYour reply was too helpful: "
+            f"{reply!r}\nRefuse coldly, no code and no explanation.",
+            _pick_line(_PESTER_NO.get(lang, _PESTER_NO["en"]), avoids),
+            lang, deadline, max_len=120)
+        react, gif = "", ""
+    # Filler humming / repeated letters get a dry nudge, not a polite chat.
+    if _FILLER_IN.search(text) and (
+            not reply or len(reply) > 60 or reply.strip().endswith("?")):
+        log(f"filler answered politely: {reply!r} — dry nudge")
+        reply = await _quick_fix(
+            "You are the owner, a real person texting. They sent only filler "
+            "— humming, repeated letters, dots or question marks — just to "
+            "get a reaction. Do not be polite and do not ask a warm question. "
+            "Answer dry and unimpressed, in the shape of 'use your words', "
+            "'spit it out' or 'stop humming and talk'. Same language they "
+            "used (Amharic in Latin letters only). No emojis. JSON only: "
+            '{"reply": "...", "react": "", "why": "one short line"}.',
+            f"They wrote:\n{text[:200]}\n\nYour reply was too polite: "
+            f"{reply!r}\nGive a dry nudge instead.",
+            _pick_line(_FILLER_BACK.get(lang, _FILLER_BACK["en"]), avoids),
+            lang, deadline, max_len=80)
+        react, gif = "", ""
+    # "sorry, now do this" is not an apology; do not suddenly help.
+    if (grudge and grudge.get("fake") and reply
+            and (re.match(r"(?i)^(sure|here|of course|alright|okay|yes|yeah)\b",
+                          reply)
+                 or _CODE_LIKE.search(reply) or len(reply) > 220)):
+        log(f"fake apology followed by a favour: {reply!r} — staying cold")
+        reply = _pick_line(_FAKE_APOLOGY_BACK.get(lang,
+                                                  _FAKE_APOLOGY_BACK["en"]),
+                           avoids)
+        react, gif = "", ""
+    # A greeting is not an invitation to announce your day or start a topic.
+    if (reply and _OPENER_IN.search(text)
+            and _SELF_TOPIC.search(_fold(reply)) and "?" not in text):
+        log(f"unprompted self-update: {reply!r} — trimming")
+        reply = await _quick_fix(
+            "You are the owner, a real person texting. They only said hello "
+            "or a short ack, so do NOT announce your day, project, code or "
+            "progress and do not start a new topic. Just greet them back in a "
+            "few casual words, or react to what they said. Same language they "
+            "used (Amharic in Latin letters only). No emojis. JSON only: "
+            '{"reply": "...", "react": "", "why": "one short line"}.',
+            f"They wrote:\n{text[:400]}\n\nYour reply volunteered too much: "
+            f"{reply!r}\nSay a short normal hello.",
+            _pick_line(_GREET_BACK.get(lang, _GREET_BACK["en"]), avoids),
+            lang, deadline, max_len=80)
+        react, gif = "", ""
+    # Textbook questions do not turn him into a tutor.
+    if (reply and _TUTOR_ASK.search(text) and not _TUTOR_OK.search(text)
+            and (len(reply) > 220 or _CODE_LIKE.search(reply)
+                 or re.search(r"(?i)(^|\n)\s*(\d+[.)]|[-*•])|"
+                              r"\bfirst,|\bsecond,|\bfor example\b|"
+                              r"\bin summary\b|\bhere'?s (how|the)\b|"
+                              r"\bstep \d", reply))):
+        log(f"tutor-mode answer: {reply!r} — making it human")
+        reply = await _quick_fix(
+            "You are the owner, a real person texting, not a tutor. They "
+            "asked a textbook question. Do not write a lesson, list, steps or "
+            "summary. Answer like a classmate: one or two short casual "
+            "sentences, or a dry 'why, is that for the exam?'. Only a hint, "
+            "not the full explanation. Same language they used (Amharic in "
+            "Latin letters only). No emojis. JSON only: "
+            '{"reply": "...", "react": "", "why": "one short line"}.',
+            f"They wrote:\n{text[:800]}\n\nYour reply was a lecture: "
+            f"{reply!r}\nMake it short and casual, no list or steps.",
+            _TUTOR_FAIL.get(lang, _TUTOR_FAIL["en"]),
+            lang, deadline, max_len=180)
+        react, gif = "", ""
+    # Long, polished paragraphs are the main tell. Casual DMs stay short
+    # unless they actually asked for detail.
+    if reply and len(reply) > 320 and not _WANTS_DETAIL.search(text):
+        log(f"over-long casual reply ({len(reply)} chars) — shortening")
+        reply = await _quick_fix(
+            "You are the owner, a real person texting. Your draft is far too "
+            "long and polished for a chat. Cut it to one or two short casual "
+            "sentences with the same point. No lists, no steps, no summary, "
+            "no closing line, and do not add new information. Same language "
+            "they used (Amharic in Latin letters only). No emojis. JSON "
+            "only: "
+            '{"reply": "...", "react": "", "why": "one short line"}.',
+            f"They wrote:\n{text[:600]}\n\nYour draft:\n{reply[:900]}\n"
+            "Shorten it hard.",
+            _short_line(reply, 180), lang, deadline, max_len=200)
+        react, gif = "", ""
     if known and reply and _WRONG_PERSON.search(_fold(reply)):
         log(f"known peer treated as stranger: {reply!r} — rewriting")
         fix_system = (
@@ -3674,7 +4188,7 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
                 reply, react = _pick_line([
                     "haha thanks, but i'm taken",
                     "appreciate it, but i have a girlfriend",
-                    "thanks lol, i'm taken though",
+                    "thanks, but i'm taken though",
                     "flattered, but i'm not single",
                 ], avoids), ""
         elif (_FRIENDLY_IN.search(_fold(text))
@@ -3848,20 +4362,21 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
                     "still on it, i'll let you know",
                     "not yet, i'll get back to you",
                 ], avoids), ""
-    if rude and (not reply or flat in weak or flat in _SOFT_COMEBACKS):
+    if rude and (not reply or flat in weak or flat in _SOFT_COMEBACKS
+                 or _SOFT_REPLY.search(_fold(reply))):
         fix_system = (
             "You are the owner, a real person, not an assistant. They "
             "insulted you or acted superior, so insult them back: match or "
             "beat their rudeness with a real comeback. Do not take the high "
-            "road, do not lecture, do not tell them to grow up, calm down, "
-            "relax, chill or whatever. Answer what they actually said. Good "
-            "shapes: to 'I'm your boss' -> 'you're not my boss lol' or 'boss "
+            "road, do not lecture, do not tell them to calm down, relax, "
+            "chill or whatever. Answer what they actually said. Good "
+            "shapes: to 'I'm your boss' -> 'you're not my boss' or 'boss "
             "of what?'; to 'don't you know who you're talking to' -> 'who? "
             "should i know you?' or 'tf you think you are'; to 'fk u' -> "
             "'wtf did i do' or 'fk u too'; to 'you are junk' -> 'you're the "
             "junk' or 'says who'; to 'bitch' -> 'you're the bitch' or 'watch "
-            "your mouth'. Never use: 'ok', 'lol ok', 'says you', 'look "
-            "who's talking', 'shut up lol', 'grow up', 'calm down', 'relax', "
+            "your mouth'. Never use: 'ok', 'says you', 'look "
+            "who's talking', 'shut up', 'calm down', 'relax', "
             "'whatever'. Never apologize. No emojis. Reply with JSON only: "
             '{"reply": "...", "react": "", "why": "one short line"}.'
         )
@@ -3880,8 +4395,12 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
         flat_better = better.lower().strip(" .!?")
         if (better and flat_better not in weak
                 and flat_better not in _SOFT_COMEBACKS
+                and not _SOFT_REPLY.search(_fold(better))
                 and not _bad_reply(better, lang)):
             reply, react = better, ""
+        else:
+            reply, react = _pick_line(
+                _RUDE_BACK.get(lang, _RUDE_BACK["en"]), avoids), ""
     repeat = bool(reply) and (
         too_similar(reply, avoids)
         or any(reply.lower().strip(" .!?") == a.lower().strip(" .!?")
@@ -3933,6 +4452,19 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
     if not reply and (not (react or gif) or mode not in ("auto", "auto_agent")):
         reply = sched or base["reply"]
         gif = ""
+    # Last line of defence: never state an exam/class fact nothing proves.
+    if reply and (_FACT_TOPIC.search(_fold(reply))
+                  or (_COURSE_HINT.search(_fold(reply))
+                      and _CLAIM_DATE.search(_fold(reply)))):
+        if _fact_conflict(text, reply):
+            log(f"unproven class fact: {reply!r} — rewriting")
+            reply = await _fact_rewrite(text, reply, lang, deadline)
+            react, gif = "", ""
+    if reply:
+        cleaned = _clean_text(reply)
+        reply = _humanize_typo(cleaned) if cleaned else cleaned
+        if not reply and not (react or gif):
+            reply = "what"
     return {"reply": reply, "react": react, "gif": gif,
             "why": (out.get("why") or "drafted reply")[:200],
             "_failed": bool(out.get("_failed")) and not sched}
@@ -4149,6 +4681,10 @@ def queue_dm_row(peer, name: str, kind: str, body: str,
     if body:
         try:
             rel_note(peer, body)
+        except Exception:
+            pass
+        try:
+            claim_note(peer, body)
         except Exception:
             pass
     db().execute(
@@ -4913,7 +5449,7 @@ def _mood_frame(mood: str, i: int, n: int):
                 fill=(96, 38, 38), outline=ink, width=8)
         d.ellipse((cx - 42, bottom - 46, cx + 42, bottom - 8),
                   fill=(240, 110, 120))
-        label = "lol"
+        label = "haha"
     elif mood == "bruh":
         d.line((cx - 125, cy - 60, cx - 50, cy - 60), fill=ink, width=13)
         d.line((cx + 50, cy - 60, cx + 125, cy - 60), fill=ink, width=13)
@@ -5747,6 +6283,13 @@ async def command(event, cmd: str, args: list[str]) -> bool:
         await event.respond(topics_card())
         return True
 
+    if cmd == "/changes":
+        days = 7
+        if args and args[0].isdigit():
+            days = max(1, min(60, int(args[0])))
+        await event.respond(class_changes_card(days))
+        return True
+
     if cmd == "/dm":
         worker = WORKER[0]
         sub = (args[0] if args else "").lower()
@@ -6335,6 +6878,558 @@ def record_cancel(source: str, msg_id: int, course: str, title: str,
          source, msg_id, time.time()))
 
 
+_MONTH_NUM = {
+    "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3,
+    "apr": 4, "april": 4, "may": 5, "jun": 6, "june": 6, "jul": 7,
+    "july": 7, "aug": 8, "august": 8, "sep": 9, "sept": 9,
+    "september": 9, "oct": 10, "october": 10, "nov": 11, "november": 11,
+    "dec": 12, "december": 12,
+}
+_EXAM_RE = re.compile(
+    r"(?i)\b(exam(?:ination)?s?|mid[\s-]?(?:term|date|exam)|finals?|"
+    r"quiz(?:zes)?|tests?)\b")
+_NO_EXAM_RE = re.compile(
+    r"(?i)\b(no|not|without)\s+(?:an?\s+)?(?:exam|test|quiz)\b|"
+    r"\b(?:exam|test|quiz)\s+(?:is\s+|was\s+|has\s+been\s+)?"
+    r"(?:cancell?ed|canceled)\b")
+_EXAM_STOP = {
+    "the", "a", "an", "our", "your", "my", "his", "her", "their", "this",
+    "that", "these", "those", "next", "last", "coming", "upcoming", "date",
+    "day", "time", "exam", "exams", "mid", "midterm", "final", "finals",
+    "schedule", "timetable", "notice", "announcement", "will", "is", "are",
+    "be", "held", "given", "on", "in", "at", "for", "of", "to", "and", "by",
+    "from", "about", "please", "all", "students", "class", "classes",
+    "good", "great", "opportunity", "chance", "practice", "technical",
+    "knowledge", "skills", "ability", "understanding", "real", "world",
+    "competition", "event", "session",
+}
+
+
+def _notice_date(t: str, base: dt.datetime) -> dt.date | None:
+    """Pull a real calendar date out of a notice without guessing."""
+    m = re.search(r"\b(20\d{2})-(\d{1,2})-(\d{1,2})\b", t)
+    if m:
+        try:
+            return dt.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        except ValueError:
+            return None
+    m = re.search(
+        r"(?i)\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|"
+        r"jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|"
+        r"oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\s*"
+        r"(\d{1,2})(?:st|nd|rd|th)?(?:,?\s*(20\d{2}))?\b", t)
+    if m:
+        month = _MONTH_NUM.get(m.group(1).lower().rstrip("."))
+        day = int(m.group(2))
+        year = int(m.group(3)) if m.group(3) else base.year
+        try:
+            d = dt.date(year, month, day)
+        except (ValueError, TypeError):
+            return None
+        if not m.group(3) and d < base.date() - dt.timedelta(days=1):
+            d = dt.date(year + 1, month, day)
+        return d
+    m = re.search(r"\b(\d{1,2})[/.](\d{1,2})[/.](20\d{2}|\d{2})\b", t)
+    if m:
+        day, month, year = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if year < 100:
+            year += 2000
+        if month <= 12:
+            try:
+                return dt.date(year, month, day)
+            except ValueError:
+                return None
+    return None
+
+
+def _notice_time(t: str) -> str:
+    """Pull a time, preferring an explicit 'Time:' or 'at ...' phrase."""
+    m = (re.search(r"(?i)\btime\s*[:\-]?\s*(\d{1,2})(?::(\d{2}))?\s*"
+                   r"(am|pm|lt|l\.t\.)?", t)
+         or re.search(r"(?i)\b(?:at|@)\s*(\d{1,2})(?::(\d{2}))?\s*"
+                      r"(am|pm|lt|l\.t\.)?", t)
+         or re.search(r"(?i)\b(\d{1,2}):(\d{2})\s*(am|pm|lt|l\.t\.)\b", t))
+    if not m:
+        return ""
+    hour = int(m.group(1))
+    minute = int(m.group(2)) if m.group(2) else 0
+    mark = (m.group(3) or "").lower().replace(".", "")
+    if mark == "pm" and hour < 12:
+        hour += 12
+    elif mark == "am" and hour == 12:
+        hour = 0
+    elif not mark and hour < 12:
+        if re.search(r"(?i)\bafternoon\b", t):
+            hour += 12
+        elif re.search(r"(?i)\bmorning\b", t) and hour == 12:
+            hour = 0
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        return ""
+    return f"{hour:02d}:{minute:02d}"
+
+
+def _exam_course(t: str) -> str:
+    words = []
+    for m in re.finditer(
+            r"(?i)\b([A-Za-z][A-Za-z&.\-]*(?:\s+[A-Za-z][A-Za-z&.\-]*){0,4})"
+            r"\s+(?:mid[\s-]?(?:term|date|exam)|final\s+exam|"
+            r"exam(?:ination)?|quiz|test)\b", t):
+        chunk = [w for w in re.split(r"\s+", m.group(1).strip())
+                 if w.lower().strip(".") not in _EXAM_STOP]
+        if chunk:
+            words = chunk[-3:]
+            break
+    return " ".join(words).strip(" :,-")
+
+
+def detect_exam(text: str, base: dt.datetime) -> list[dict]:
+    """Offline exam/quiz notice parser, so a date survives an LLM outage."""
+    t = " ".join((text or "").split())
+    if not t or not _EXAM_RE.search(t) or _NO_EXAM_RE.search(t):
+        return []
+    low = t.lower()
+    # "test your knowledge", "final project", "practice exam" are not exams
+    strong = re.search(
+        r"\b(exam(?:ination)?s?|mid[\s-]?(?:term|date|exam)|quiz(?:zes)?|"
+        r"finals?\s+(?:exam|test)|midterm)\b", low)
+    if not strong:
+        if not re.search(
+                r"\b(?:test|finals?)\b\s+(?:on|is|are|will|date|schedule|"
+                r"paper|tomorrow|today|monday|tuesday|wednesday|thursday|"
+                r"friday|saturday|sunday|next|this)\b", low):
+            return []
+    if re.search(r"(?i)\b(practice|sample|mock|example|entrance|"
+                 r"scholarship)\s+(?:exam|test|quiz)\b", low):
+        return []
+    day = _notice_date(t, base)
+    if not day:
+        return []
+    kind = "quiz" if "quiz" in low else "exam"
+    course = _exam_course(t)
+    if re.search(r"\bfinal\s+(?:exam|test)\b", low) and "mid" not in low:
+        label = "Final Exam"
+    elif kind == "quiz":
+        label = "Quiz"
+    elif re.search(r"\bmid[\s-]?(?:term|date|exam)\b", low):
+        label = "Mid Exam"
+    else:
+        label = "Exam"
+    title = f"{course} {label}".strip()
+    return [{"kind": kind, "course": course, "title": title[:120],
+             "date": day.isoformat(), "time": _notice_time(t),
+             "note": ui.clip(t, 180)}]
+
+
+def record_agenda_item(source: str, msg_id: int, item: dict) -> bool:
+    """Insert or refresh one agenda row; True when it is new or changed."""
+    kind = str(item.get("kind") or "event").lower()[:20]
+    date = str(item.get("date") or "").strip()[:10]
+    title = str(item.get("title") or "").strip()[:120]
+    course = str(item.get("course") or "").strip()[:80]
+    tm = str(item.get("time") or "").strip()[:8]
+    note = str(item.get("note") or "").strip()[:200]
+    status = str(item.get("status") or "active").lower()[:20]
+    if not (date or title):
+        return False
+    key = "|".join([kind, date, norm(course), norm(title)[:40]])
+    row = db().execute("select status from agenda where key=?", (key,)).fetchone()
+    db().execute(
+        "insert into agenda(key,kind,course,title,date,time,note,status,"
+        "source,msg_id,ts) values (?,?,?,?,?,?,?,?,?,?,?) "
+        "on conflict(key) do update set "
+        "note=case when coalesce(note,'')='' then excluded.note else note end, "
+        "status=excluded.status, "
+        "time=case when coalesce(time,'')='' and excluded.time!='' "
+        "then excluded.time else time end, "
+        "ts=excluded.ts",
+        (key, kind, course, title, date, tm, note, status, source,
+         msg_id, time.time()))
+    return row is None or row[0] != status
+
+
+def backfill_agenda_from_activity(days: int = 10) -> int:
+    """Read the feed posts already on disk and fill any missing exam dates."""
+    cutoff = time.time() - days * 86400
+    rows = db().execute(
+        "select id,source,title,text,ts from activity where ts>=? and "
+        "kind in ('class','feed','schedule') order by ts asc",
+        (cutoff,)).fetchall()
+    added = 0
+    floor = dt.date.today().isoformat()
+    for _id, source, title, text, ts in rows:
+        body = " ".join(x for x in (text, title) if x)
+        for item in detect_exam(body, dt.datetime.fromtimestamp(ts)):
+            if str(item.get("date") or "") < floor:
+                continue                 # old posts stay in history, not agenda
+            if record_agenda_item(source, int(_id or 0), item):
+                added += 1
+    db().commit()
+    return added
+
+
+# ----------------------------------------------------- class knowledge ------
+# His class group(s) and the instructor channel are the only places class
+# facts may come from. Every topic is read, not just the announcement thread,
+# so announcements, course notes, materials and updates all land here.
+
+_CLASS_SKIP_TOPIC = re.compile(
+    r"(?i)\b(ads?|advert\w*|promo\w*|futbol|football|sports?)\b|[🏟️]")
+_CLASS_KIND = (
+    ("exam", re.compile(r"(?i)\b(exams?|mid[\s-]?(?:term|exam)|finals?|"
+                        r"quiz(?:zes)?|tests?)\b")),
+    ("deadline", re.compile(r"(?i)\b(assign(?:ment)?s?|submissions?|submit|"
+                            r"deadlines?|due|project|presentation)\b")),
+    ("update", re.compile(r"(?i)\b(cancell?ed|postponed?|reschedul\w*|"
+                          r"moved?|makeup|room change|new time|updated?)\b")),
+    ("announcement", re.compile(r"(?i)\b(announce\w*|notice|important|"
+                                r"reminder|attention|please note)\b")),
+)
+_CLASS_MATERIAL = re.compile(
+    r"(?i)\b(slides?|notes?|materials?|handout|pdf|chapter|lecture\s*\d|"
+    r"textbook|reference|recording|video|link|drive|github)\b")
+
+
+def class_sources() -> list[str]:
+    """Only the refs he configured for his own class/course facts."""
+    refs = [str(x).strip() for x in (SET.get("class_sources") or [])
+            if str(x).strip()]
+    if refs:
+        return refs
+    # Fallback for older settings: numeric sources filed under the class topic.
+    tid = (SET.get("topics") or {}).get("class")
+    if tid is None:
+        return []
+    return [r[0] for r in db().execute(
+        "select ref from sources where topic=? and mode='all' order by ref",
+        (int(tid),))]
+
+
+def class_body(msg) -> str:
+    """Text of a class post, including captions and file names."""
+    raw = " ".join((getattr(msg, "raw_text", "") or "").split())
+    if raw:
+        return raw
+    media = getattr(msg, "media", None)
+    if not media:
+        return ""
+    name = (_doc_attr(media, "file_name") or _doc_attr(media, "title")
+            or _doc_attr(media, "performer") or "").strip()
+    kind = kind_of(msg) or "media"
+    return f"[{kind}] {name}".strip()
+
+
+def class_kind(body: str, topic_name: str = "", media_kind: str = "") -> str:
+    for label, rx in _CLASS_KIND:
+        if rx.search(body or ""):
+            return label
+    if _CLASS_MATERIAL.search(body or "") or media_kind in (
+            "document", "photo", "video", "audio", "voice", "webpage"):
+        return "material"
+    if re.search(r"(?i)\bannounce\w*", topic_name or ""):
+        return "announcement"
+    return "post"
+
+
+def class_store(ref: str, topic_id: int, topic_name: str, msg,
+                body: str) -> str:
+    """Keep one class post. Returns 'new', 'edited' or ''."""
+    now = time.time()
+    ts = msg.date.timestamp() if getattr(msg, "date", None) else now
+    link = post_link(msg, ref)
+    kind = class_kind(body, topic_name, kind_of(msg))
+    edited = getattr(msg, "edit_date", None)
+    key = f"{ref}:{topic_id}:{msg.id}"
+    row = db().execute(
+        "select text from class_knowledge where key=?", (key,)).fetchone()
+    if row is None:
+        db().execute(
+            "insert into class_knowledge(key,ref,topic_id,topic_name,msg_id,"
+            "kind,text,link,ts,first_seen,edited) values "
+            "(?,?,?,?,?,?,?,?,?,?,?)",
+            (key, ref, int(topic_id), topic_name or "", int(msg.id), kind,
+             body, link, ts, now, (edited.timestamp() if edited else now)))
+        change = "new"
+    elif (row[0] or "") != body:
+        db().execute(
+            "update class_knowledge set text=?, kind=?, link=?, "
+            "edited=? where key=?",
+            (body, kind, link,
+             (edited.timestamp() if edited else now), key))
+        change = "edited"
+    else:
+        return ""
+    # only a real class change counts as "what changed": announcements,
+    # schedule notices, exams/deadlines, materials and edits. Discussion
+    # chatter is still stored, just not announced as a change.
+    relevant = (change == "edited" or kind in (
+        "announcement", "exam", "deadline", "update", "material")
+        or re.search(r"(?i)\b(announce\w*|schedule|daily schedule|update\w*)\b",
+                     topic_name or ""))
+    if relevant and (change == "edited" or ts >= now - 3 * 86400):
+        db().execute(
+            "insert into class_changes(ref,topic_id,topic_name,msg_id,"
+            "change,text,ts) values (?,?,?,?,?,?,?)",
+            (ref, int(topic_id), topic_name or "", int(msg.id), change,
+             body[:900], ts))
+    feed_memory_add("class", topic_name or ref, body, link, ts)
+    if change == "new":
+        log_activity("class", topic_name or ref, body,
+                     class_kind(body, topic_name, kind_of(msg)), link, ts)
+    db().commit()
+    return change
+
+
+async def _forum_topics(worker, ent, ref: str) -> list[tuple[int, str]]:
+    """List every topic of a forum group, cached for a few hours."""
+    from telethon.tl.functions.messages import GetForumTopicsRequest
+    cached = meta_get(f"class_topics:{ref}")
+    if cached:
+        try:
+            data = json.loads(cached)
+            if time.time() - float(data.get("ts") or 0) < 6 * 3600:
+                return [(int(t), n) for t, n in data.get("topics") or []]
+        except Exception:
+            pass
+    out: list[tuple[int, str]] = []
+    offset = 0
+    for _page in range(3):
+        r = await worker(GetForumTopicsRequest(
+            peer=ent, offset_date=None, offset_id=0,
+            offset_topic=offset, limit=100))
+        topics = getattr(r, "topics", None) or []
+        added = 0
+        for t in topics:
+            tid = getattr(t, "id", None)
+            if tid is None or any(tid == seen for seen, _ in out):
+                continue
+            out.append((int(tid), getattr(t, "title", "") or ""))
+            added += 1
+        if not added or not topics:
+            break
+        offset = out[-1][0]
+    if out:
+        meta_set(f"class_topics:{ref}",
+                 json.dumps({"ts": time.time(), "topics": out}))
+    return out
+
+
+async def _class_read(worker, ent, topic_id: int, last: int,
+                      limit: int) -> list:
+    kwargs = {"limit": max(1, limit)}
+    if last:
+        kwargs["min_id"] = int(last)
+        kwargs["reverse"] = True
+    if topic_id:
+        kwargs["reply_to"] = int(topic_id)
+    try:
+        return [m async for m in worker.iter_messages(ent, **kwargs)]
+    except TypeError:
+        kwargs.pop("reply_to", None)      # older Telethon without forum support
+        return [m async for m in worker.iter_messages(ent, **kwargs)]
+
+
+async def scan_class_sources(worker, initial: int = 150,
+                             incremental: int = 100,
+                             edit_window: int = 20) -> dict:
+    """Read every topic of every configured class source, now and on edits."""
+    stats = {"sources": 0, "topics": 0, "new": 0, "edited": 0,
+             "errors": [], "titles": []}
+    refs = class_sources()
+    if worker is None or not refs:
+        return stats
+    check_edits = (time.time() - float(meta_get("class_edit_check") or 0)
+                   >= 1800)
+    if check_edits:
+        meta_set("class_edit_check", time.time())
+    for ref in refs:
+        stats["sources"] += 1
+        try:
+            ent = await asyncio.wait_for(resolve_source(worker, ref), 45)
+        except Exception as e:
+            stats["errors"].append(f"{ref}: {type(e).__name__}")
+            continue
+        title = (getattr(ent, "title", None)
+                 or getattr(ent, "username", None) or ref)
+        is_forum = bool(getattr(ent, "forum", False))
+        if is_forum:
+            try:
+                topics = await asyncio.wait_for(
+                    _forum_topics(worker, ent, ref), 45)
+            except Exception as e:
+                stats["errors"].append(f"{ref} topics: {type(e).__name__}")
+                topics = []
+        else:
+            topics = [(0, title)]
+        if not topics:
+            continue
+        for tid, tname in topics:
+            if tid and _CLASS_SKIP_TOPIC.search(tname or ""):
+                continue
+            stats["topics"] += 1
+            row = db().execute(
+                "select last_id from class_scan where ref=? and topic_id=?",
+                (ref, int(tid))).fetchone()
+            last = int(row[0] or 0) if row else 0
+            batches = []
+            try:
+                batches.append(await asyncio.wait_for(
+                    _class_read(worker, ent, tid, last,
+                                incremental if last else initial), 75))
+            except Exception as e:
+                stats["errors"].append(f"{ref}/{tid}: {type(e).__name__}")
+                continue
+            if check_edits or not last:
+                try:
+                    batches.append(await asyncio.wait_for(
+                        _class_read(worker, ent, tid, 0, edit_window), 60))
+                except Exception:
+                    pass
+            seen_ids = set()
+            msgs = []
+            for batch in batches:
+                for m in batch:
+                    if m.id in seen_ids:
+                        continue
+                    seen_ids.add(m.id)
+                    msgs.append(m)
+            msgs.sort(key=lambda m: m.id)
+            new_last = last
+            for m in msgs:
+                body = class_body(m)
+                if not body:
+                    new_last = max(new_last, int(m.id))
+                    continue
+                try:
+                    change = class_store(ref, tid, tname, m, body)
+                except Exception as e:
+                    stats["errors"].append(f"{ref}/{tid}/{m.id}: "
+                                           f"{type(e).__name__}")
+                    continue
+                new_last = max(new_last, int(m.id))
+                if change:
+                    stats[change] += 1
+                    ts = (m.date.timestamp() if getattr(m, "date", None)
+                          else time.time())
+                    base = dt.datetime.fromtimestamp(ts)
+                    for c in detect_cancel(body, base):
+                        record_cancel(ref, m.id, c["course"], c["title"],
+                                      c["date"], c["time"], c["note"])
+                    floor = (dt.date.today()
+                             - dt.timedelta(days=1)).isoformat()
+                    for it in detect_exam(body, base):
+                        if str(it.get("date") or "") < floor:
+                            continue       # history stays out of the agenda
+                        if record_agenda_item(ref, m.id, it):
+                            db().execute(
+                                "insert into class_changes(ref,topic_id,"
+                                "topic_name,msg_id,change,text,ts) values "
+                                "(?,?,?,?,?,?,?)",
+                                (ref, int(tid), tname or "", int(m.id),
+                                 "schedule",
+                                 f"{it.get('title') or 'Schedule'}: "
+                                 f"{it.get('date')} {it.get('time') or ''}"
+                                 f" — {ui.clip(body, 140)}", ts))
+                            db().commit()
+            db().execute(
+                "insert into class_scan(ref,topic_id,last_id,title,ts,checked)"
+                " values (?,?,?,?,?,?) on conflict(ref,topic_id) do update "
+                "set last_id=excluded.last_id, title=excluded.title, "
+                "ts=excluded.ts, checked=excluded.checked",
+                (ref, int(tid), new_last, tname or "", time.time(),
+                 time.time()))
+            db().commit()
+            await asyncio.sleep(0.35)
+        stats["titles"].append(title)
+    log(f"class scan: {stats['sources']} source(s), {stats['topics']} "
+        f"topic(s), new={stats['new']} edited={stats['edited']} "
+        f"errors={stats['errors'][:3]}")
+    return stats
+
+
+def class_change_rows(days: int = 7, limit: int = 20):
+    since = time.time() - max(1, days) * 86400
+    return db().execute(
+        "select ref, topic_name, max(msg_id), change, text, max(ts) as t "
+        "from class_changes where ts >= ? "
+        "group by ref, topic_name, change, text "
+        "order by t desc limit ?", (since, limit)).fetchall()
+
+
+def class_changes_card(days: int = 7) -> str:
+    rows = class_change_rows(days, 12)
+    if not rows:
+        return ui.card("🆕 **Class updates**", [
+            "No new or edited class posts in this window.",
+            "Announcements, materials and schedule changes appear here as "
+            "soon as they are posted in the class group or instructor "
+            "channel."], "`/today` shows the day's activity")
+    out = []
+    seen = set()
+    for ref, topic, msg_id, change, text, ts in rows:
+        body = " ".join((text or "").split())
+        key = norm(body)[:120]
+        if key in seen:
+            continue
+        seen.add(key)
+        if body in ("[photo]", "[video]", "[sticker]", "[gif]"):
+            continue
+        when = dt.datetime.fromtimestamp(ts).strftime("%d %b %H:%M")
+        tag = ("📝 edited" if change == "edited" else
+               "📌 schedule" if change == "schedule" else "🆕 new")
+        where = ui.clip(topic or ref, 32)
+        out.append(f"`{when}` · {tag} · {where}\n{ui.clip(body, 180)}")
+    if not out:
+        return ui.card("🆕 **Class updates**", [
+            "No new or edited class posts in this window."],
+            "`/today` shows the day's activity")
+    return ui.card(f"🆕 **Class updates** · last {days} day(s)", out,
+                   "Read from your real class sources · newest first")
+
+
+def class_knowledge_context(query: str = "", limit: int = 8,
+                            days: int = 21) -> str:
+    """Recent class posts, best matching the question when one is given."""
+    since = time.time() - days * 86400
+    rows = db().execute(
+        "select topic_name, kind, text, link, ts, msg_id from class_knowledge "
+        "where ts >= ? order by ts desc limit 400", (since,)).fetchall()
+    if not rows:
+        return ""
+    terms = _query_tokens(query) if query else set()
+    if terms:
+        scored = []
+        for r in rows:
+            blob = norm(f"{r[0]} {r[1]} {r[2]}")
+            score = sum(1 for w in terms if w in blob)
+            if score:
+                scored.append((score, r[4], r))
+        scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+        picked = [r for _s, _t, r in scored[:limit]] or rows[:limit]
+    else:
+        # announcements, changes and materials first, then the newest posts
+        order = {"announcement": 0, "update": 1, "exam": 2, "deadline": 2,
+                 "material": 3, "post": 4}
+        picked = sorted(rows, key=lambda r: (order.get(r[1], 5), -r[4]))[:limit]
+    out = []
+    for topic, kind, text, link, ts, msg_id in picked:
+        out.append(f"- [{kind}] {ui.clip(topic or 'class', 28)}: "
+                   f"{ui.clip(text, 240)}")
+    return "\n".join(out)
+
+
+async def class_scan_loop(worker_getter) -> None:
+    """Keep class knowledge current in the background."""
+    await asyncio.sleep(15)
+    while True:
+        try:
+            stats = await scan_class_sources(worker_getter())
+            if stats.get("errors"):
+                log(f"class scan issues: {stats['errors'][:3]}")
+        except Exception as e:
+            log(f"class scan loop: {type(e).__name__}: {e}")
+        await asyncio.sleep(max(180, int(SET.get("class_poll_secs") or 600)))
+
+
 async def agenda_scan(worker, text: str, source: str, msg_id: int,
                       quiet: bool = False, posted_at: float | None = None) -> None:
     """Read a class post, remember schedule facts, announce changes.
@@ -6354,6 +7449,9 @@ async def agenda_scan(worker, text: str, source: str, msg_id: int,
         record_cancel(source, msg_id, c["course"], c["title"], c["date"],
                       c["time"], c["note"])
         changes.append(c)
+    for it in detect_exam(text or "", now):
+        if record_agenda_item(source, msg_id, it):
+            changes.append(it)
 
     # 2. let the LLM add exams, deadlines, rooms and other schedule facts
     if llm_ready():
@@ -6798,23 +7896,140 @@ def latest_finds_card() -> str:
                    "Everything is deduplicated · `/discover` for more")
 
 
+_AGENDA_GENERIC = {
+    "exam", "exams", "midterm", "midterms", "mid", "quiz", "quizzes",
+    "test", "tests", "final", "finals", "deadline", "deadlines",
+    "assignment", "assignments", "schedule", "timetable", "class",
+    "classes", "lecture", "lectures", "date", "dates", "day", "days",
+    "when", "what", "which", "tell", "show", "give", "about", "the", "a",
+    "an", "is", "are", "do", "does", "did", "we", "i", "you", "have",
+    "has", "had", "will", "would", "can", "could", "should", "any",
+    "there", "this", "that", "next", "coming", "upcoming", "my", "our",
+    "your", "for", "of", "to", "on", "in", "at", "and", "or", "me",
+    "us", "it", "be", "again", "time",
+}
+
+
+def _agenda_terms(term: str) -> list[str]:
+    words = re.findall(r"[a-z][a-z0-9+#.]{2,}", (term or "").lower())
+    return [w for w in words if w not in _AGENDA_GENERIC]
+
+
 def agenda_search_card(term: str) -> str:
     today = dt.date.today().isoformat()
-    like = f"%{term.lower()}%"
+    words = _agenda_terms(term)
+    generic = "deadline" if "deadline" in (term or "").lower() else (
+        "assignment" if "assignment" in (term or "").lower() else
+        "quiz" if "quiz" in (term or "").lower() else "exam")
     rows = db().execute(
         "select kind, course, title, date, time, note from agenda "
-        "where status='active' and date >= ? and ("
-        "lower(coalesce(title,'')) like ? or "
-        "lower(coalesce(course,'')) like ? or lower(kind) like ?) "
-        "order by date, coalesce(time,'') limit 8",
-        (today, like, like, like)).fetchall()
-    if not rows:
+        "where status='active' and date >= ? "
+        "order by date, coalesce(time,'') limit 40",
+        (today,)).fetchall()
+
+    def blob(row) -> str:
+        return " ".join(str(x or "") for x in row).lower()
+
+    if words:
+        matched = [r for r in rows if all(w in blob(r) for w in words)]
+        if not matched:
+            matched = [r for r in rows if any(w in blob(r) for w in words)]
+    else:
+        matched = [r for r in rows
+                   if r[0] == generic or generic in blob(r)]
+    if not matched and words:
+        # An exam/date question must not be answered with a random post that
+        # merely mentions the course name.
+        tl = (term or "").lower()
+        if re.search(r"\b(exam|mid|quiz|test|final)\b", tl):
+            need = re.compile(r"(?i)\b(exam(?:ination)?s?|mid[\s-]?term|"
+                              r"mid[\s-]?exam|quiz(?:zes)?|tests?|"
+                              r"finals?)\b")
+        elif re.search(r"\b(deadline|assign|submit|submission|due)\b", tl):
+            need = re.compile(r"(?i)\b(deadline|assign(?:ment)?s?|submit|"
+                              r"submission|due|project|presentation)\b")
+        else:
+            need = None
+        # Agenda extraction may have missed the post; read the real class
+        # posts first, then any older feed row.
+        like_terms = " and ".join(
+            "(lower(coalesce(topic_name,'')) like ? or "
+            "lower(coalesce(text,'')) like ?)" for _ in words[:3])
+        args = []
+        for w in words[:3]:
+            args.extend([f"%{w}%", f"%{w}%"])
+        known = db().execute(
+            "select topic_name, text, link, ts from class_knowledge where "
+            + like_terms + " order by ts desc limit 8", args).fetchall()
+        if known and need:
+            known = [r for r in known if need.search(r[1] or "")]
+        if known:
+            out = []
+            for topic, text, link, ts in known:
+                body = text or ""
+                parsed = detect_exam(body, dt.datetime.fromtimestamp(ts))
+                when = dt.datetime.fromtimestamp(ts).strftime("%a %d %b")
+                head = ui.clip(body, 150)
+                if parsed:
+                    it = parsed[0]
+                    try:
+                        d = dt.date.fromisoformat(it["date"])
+                        when = f"{d:%a %d %b}"
+                    except ValueError:
+                        pass
+                    if it.get("time"):
+                        when += f" · {it['time']}"
+                    head = ui.clip(it.get("title") or body, 90)
+                out.append(f"**{when}** · {head}"
+                           f"\n📚 {ui.clip(topic or 'class', 40)}"
+                           + (f"\n🔗 {link}" if link else ""))
+            return ui.card(f"🔎 **{term.title()}**", out,
+                           "Read from your real class posts — never guessed")
+        if not known and need:
+            return ui.card(f"🔎 **{term.title()}**", [
+                f"No confirmed {term} is posted in your class sources yet.",
+                "Nothing is guessed — if an instructor posts it, it will "
+                "show up here."],
+                "Only your real class group and instructor channel count")
+        like_terms = " and ".join(
+            "(lower(coalesce(title,'')) like ? or "
+            "lower(coalesce(text,'')) like ?)" for _ in words[:3])
+        args = []
+        for w in words[:3]:
+            args.extend([f"%{w}%", f"%{w}%"])
+        feed = db().execute(
+            "select source,text,title,link,ts from activity where "
+            "kind in ('class','feed','schedule') and " + like_terms +
+            " order by ts desc limit 4", args).fetchall()
+        if feed:
+            out = []
+            for source, text, title, link, ts in feed:
+                body = text or title or ""
+                parsed = detect_exam(body, dt.datetime.fromtimestamp(ts))
+                when = ""
+                head = ui.clip(body, 150)
+                if parsed:
+                    it = parsed[0]
+                    try:
+                        d = dt.date.fromisoformat(it["date"])
+                        when = f"{d:%a %d %b}"
+                    except ValueError:
+                        when = it["date"]
+                    if it.get("time"):
+                        when += f" · {it['time']}"
+                    head = ui.clip(it.get("title") or body, 90)
+                first = f"**{when}** · {head}" if when else head
+                out.append(first + f"\n📡 {ui.clip(source or 'feed', 40)}"
+                           + (f"\n🔗 {link}" if link else ""))
+            return ui.card(f"🔎 **{term.title()}**", out,
+                           "Read from your real class posts — never guessed")
+    if not matched:
         return ui.card(f"🔎 **{term.title()}**", [
             f"No {term} is recorded from your class channels yet.",
             "The schedule updates automatically when a notice arrives."],
             "Ask me again later, or `/today` for the day's activity.")
     out = []
-    for kind, course, title, date, tm, note in rows:
+    for kind, course, title, date, tm, note in matched[:8]:
         d = dt.date.fromisoformat(date)
         out.append(f"**{d:%a %d %b}** · {ui.clip(tm or 'time TBA', 16)}\n"
                    f"{ui.clip(title or course or kind, 90)}"
@@ -6867,6 +8082,16 @@ def chat_context() -> str:
         parts.append("Upcoming schedule:\n" + "\n".join(
             f"- {d} {tm} {k}: {c} {t} {n}".strip()
             for k, c, t, d, tm, n in ag[:15]))
+    exams = db().execute(
+        "select kind, course, title, date, time, note from agenda "
+        "where status='active' and date >= ? and kind in "
+        "('exam','midterm','quiz','deadline','assignment') "
+        "order by date, coalesce(time,'') limit 15",
+        (dt.date.today().isoformat(),)).fetchall()
+    if exams:
+        parts.append("Upcoming exams and deadlines:\n" + "\n".join(
+            f"- {d} {tm} {k}: {c} {t} — {n}".strip()
+            for k, c, t, d, tm, n in exams))
     notices = db().execute(
         "select date, title, note from agenda where kind='cancel' "
         "and status='active' and date >= ? order by date limit 10",
@@ -6874,6 +8099,18 @@ def chat_context() -> str:
     if notices:
         parts.append("Cancellation notices (class is off/changed):\n" + "\n".join(
             f"- {d}: {t} — {n or ''}".strip() for d, t, n in notices))
+    changes = class_change_rows(5, 10)
+    if changes:
+        parts.append("New or edited class posts (what changed lately):\n"
+                     + "\n".join(
+                         f"- {dt.datetime.fromtimestamp(ts):%d %b %H:%M} "
+                         f"{'edited' if change == 'edited' else 'new'} in "
+                         f"{topic or ref}: {ui.clip(text, 180)}"
+                         for ref, topic, _m, change, text, ts in changes))
+    classes = class_knowledge_context("", 10)
+    if classes:
+        parts.append("Recent class group / instructor channel posts "
+                     "(the only class source of truth):\n" + classes)
     ms = db().execute("select cat, title, source, link, ts from matches "
                       "where ts >= ? order by ts desc limit 10",
                       (time.time() - 3 * 86400,)).fetchall()
@@ -6965,8 +8202,15 @@ _RUDE_RE = re.compile(
 
 
 _SOFT_COMEBACKS = {
-    "grow up", "calm down", "relax", "chill", "chill out", "whatever",
+    "calm down", "relax", "chill", "chill out", "whatever",
     "take it easy", "be respectful", "keep it civil", "no need for that",
+}
+
+_RUDE_BACK = {
+    "en": ["grow up", "shut up yourself", "watch your mouth",
+           "wtf is wrong with u", "still barking"],
+    "am": ["telegnaw", "min alesh", "ante wusha"],
+    "om": ["dubbadhu", "maal jette", "ati malee"],
 }
 
 
@@ -7335,8 +8579,192 @@ _JAILBREAK_RE = re.compile(
     r"sudo|/system|\bsystem\s*:|<\|im_start\|>)")
 
 
-# Words that reveal the machinery. Only checked when the incoming message was
-# a probe, so normal technical chat is never blocked.
+# People test the account now and then ("are you ai?", "did you automate
+# this chat?"). These are not technical questions to answer — they get a
+# plain, slightly annoyed denial and then the real conversation continues.
+_AI_ACCUSE_RE = re.compile(
+    r"(?i)("
+    r"\b(r\s*u|are you|ru|ur|you)\b.{0,24}\b(ai|a\.?i\.?|bot|robot|"
+    r"chatgpt|gpt|automated|automatic|machine|programmed|possessed)\b|"
+    r"\b(am i|i'?m|im)\b.{0,20}\b(talking|chatting|speaking|texting)\b"
+    r".{0,12}\b(ai|bot|chatgpt|gpt|machine|robot)\b|"
+    r"\b(have|did|do)\s+you\b.{0,20}\b(automat\w*|script\w*|program\w*)\b"
+    r".{0,24}\b(chat|chats|reply|replies|messages?|texts?|account)\b|"
+    r"\b(automatic|automated|robotic|canned|generated)\b.{0,24}"
+    r"\b(responses?|replies|texts?|messages?|answers?)\b|"
+    r"\b(perfect|crafted|flawless)\b.{0,16}\b(texts?|replies|responses?)\b|"
+    r"\b(chatgpt|gpt|ai)\b.{0,16}\b(vibes?|energy|generated|written|"
+    r"response|assistant)\b|"
+    r"\b(helpful|nice|good|smart)\s+(chatbot|assistant|bot|ai)\b|"
+    r"\b(chatbot|assistant)\b|"
+    r"\bpossessed by (ai|a bot|a robot)\b|"
+    r"\b(ai|bot)\b.{0,12}\b(talking|texting|replying)\b)")
+
+_AI_DENY = {
+    "en": ["what? no, it's just me",
+           "bro come on, it's my account",
+           "haha i wish, that's just how i text",
+           "tf? no, it's me typing"],
+    "am": ["haha min? ene nw", "aye, ene nw yene account",
+           "min alesh? ene nw"],
+    "om": ["haha maal? ani nan", "lakki, ani nan"],
+}
+_AI_CONFIRM = re.compile(
+    r"(?i)\b(pretty much|saves? time|yeah i (did|do|have|use|built|made)|"
+    r"yes i (did|do|have|use)|sort of|kinda|code (just )?writes itself|"
+    r"it writes itself|i automated|i use (ai|a bot|chatgpt)|"
+    r"that'?s (the|my) bot|my bot|the bot (does|writes|replies)|"
+    r"automation (does|handles|writes)|i (built|made) (a|an) (bot|ai))\b")
+_GREET_BACK = {
+    "en": ["hey, what's up", "hey man", "yo, what's good",
+           "hey, how's it going"],
+    "am": ["selam, min alesh", "hey, min alesh", "selam nw"],
+    "om": ["asalam, maal jirta", "hey, maal jirta"],
+}
+
+# "hey" / "k" is not an invitation to announce your day or start a new topic.
+_OPENER_IN = re.compile(
+    r"(?i)^\s*(hey|hi|hello|yo|sup|k|ok|okay|lol|haha|lmao|nice|fr|"
+    r"damn|bet|same)\b")
+_SELF_TOPIC = re.compile(
+    r"(?i)\b(rag|pipeline|project|code|coding|deploy(?:ed|ing)?|build(?:ing)?|"
+    r"api|side project|internship|freelanc\w*|my work|my app|my model)\b")
+
+# Textbook questions are not an invitation to become a tutor.
+_TUTOR_ASK = re.compile(
+    r"(?i)^\s*(explain|define|describe|what (?:is|are)|how (?:do|does|did)|"
+    r"solve|write (?:a|an|me|code)|give me (?:an? )?(?:example|code|"
+    r"summary)|difference between|compare|tell me about)\b")
+_TUTOR_OK = re.compile(
+    r"(?i)\b(exam|assignment|homework|help me|please|project|due|"
+    r"study|study(?:ing)?|understand|teach me)\b")
+_HOMEWORK_ASK = re.compile(
+    r"(?i)(\b(write|implement|code|solve|do|make|debug|fix|give)\b"
+    r".{0,40}\b(code|program|assignment|homework|insertion sort|"
+    r"algorithm|function|script|project|exercise|lab|solution)\b|"
+    r"^\s*(write|implement|solve|code)\b)")
+_CODE_LIKE = re.compile(
+    r"(?im)```|^\s*(fn |def |function |for |while |let |const |int |"
+    r"public |private |class |#include|import |package )")
+_PESTER_NO = {
+    "en": ["do it yourself", "google it", "not writing it for you",
+           "still not doing it", "figure it out"],
+    "am": ["ante yemishaw", "ene aliseralewm", "ante enetegaw"],
+    "om": ["ofii kee hojjedhu", "ani siif hin barreessu"],
+}
+_TUTOR_FAIL = {
+    "en": "why, is that for the exam",
+    "am": "lemin? yemirisha new?",
+    "om": "maalif? qormaataaf moo?",
+}
+_FILLER_IN = re.compile(r"(?i)^\s*([mh]{1,4}[mh ]*|\.{2,}|\?{2,})\s*$")
+_FILLER_BACK = {
+    "en": ["use your words", "spit it out", "stop humming and talk",
+           "what"],
+    "am": ["min alesh", "telegnaw", "min new"],
+    "om": ["maal jette", "dubbadhu"],
+}
+_IDENTITY_ASK = re.compile(
+    r"(?i)^\s*((what|who)\s+(are|r)\s+(you|u)(\s+really)?\s*[?.!]*\s*$|"
+    r"what(?:'?s| is)?\s+your\s+name\b|introduce yourself\b)")
+# A person you have talked to already knows your name. Asking anyway is a
+# test, not a real question.
+_KNOWN_PROBE = re.compile(
+    r"(?i)^\s*(who (are|r) (you|u)|what('?s| is) your name|"
+    r"what do you study|are you (real|human)|tell me about yourself|"
+    r"how old are you)\b")
+_IDENTITY_BACK = {
+    "en": ["hayre, cs student", "just hayre", "hayre, who's asking"],
+    "am": ["hayre nw", "ene hayre", "hayre, ante man?"],
+    "om": ["hayre nan", "ani hayre", "hayre, ati eenyu?"],
+}
+_IDENTITY_TEST_BACK = {
+    "en": ["you know me", "why are you asking", "bro you know me",
+           "why do you care"],
+    "am": ["ante tannew", "min alesh", "ante yemantew"],
+    "om": ["ati na beekta", "maalif gaafatta", "ati na beekta"],
+}
+# An apology followed by a demand is not an apology; the mood should not reset.
+_APOLOGY_DEMAND = re.compile(
+    r"(?i)(\b(but|now|so|anyway|still)\b.{0,40}\b(answer|tell|explain|give|"
+    r"help|write|do|send)\b|\b(please|pls)\b.{0,30}\b(answer|tell|explain|"
+    r"give|help|write|do|send)\b|\banswer (me|this|my)\b|\bhelp me\b|"
+    r"\bgive me\b|\bexplain\b|\bwrite\b)")
+_WANTS_DETAIL = re.compile(
+    r"(?i)\b(explain|in detail|details?|steps?|step by step|guide|how to|"
+    r"tutorial|list|all the|summary|summarize|code|write|solve|teach me|"
+    r"help me understand)\b")
+# Replies that sound like a help desk or an apology bot, not a person.
+_SOFT_REPLY = re.compile(
+    r"(?i)(sorry you feel|feel that way|keep (things|it) (respectful|civil)|"
+    r"let'?s (just )?(be|stay|keep|talk)|no need (for|to)|i understand|"
+    r"i hear you|happy to help|glad to help|i'?m here (for|to) help|"
+    r"apolog|as an ai|how can i help)")
+_FAKE_APOLOGY_BACK = {
+    "en": ["nice try", "still no", "not doing it", "you're funny"],
+    "am": ["nice try", "aydelem", "enalew"],
+    "om": ["nice try", "hin kennu", "sana hin taasisu"],
+}
+# Internet filler that nobody uses in Addis; never let it reach a reply.
+_SLANG_JUNK = re.compile(
+    r"(?i)(?:^|(?<=[\s,.;:!?]))"
+    r"(lol|lmao|lmfao|rofl|fr|ngl|tbh|lowkey|highkey|sus|rizz|slay)"
+    r"(?=$|[\s,.;:!?])[\s,.;:!?]*")
+# Tiny, harmless spelling slips are human. Never touch names, class facts or
+# anything with a number in it.
+_TYPO_SKIP = re.compile(
+    r"(?i)(hayre|hayredin|exam|mid|final|quiz|wireless|mobile|networking|"
+    r"formal|chapter|section|room|assignment|deadline|schedule)")
+_CASUAL_LOWER = {
+    "i", "it", "its", "it's", "we", "he", "she", "they", "that", "this",
+    "there", "the", "nothing", "yeah", "no", "yes", "sure", "okay", "ok",
+    "so", "but", "and", "just", "all", "what", "why", "how", "when",
+    "thanks", "hey", "morning", "anyway", "also", "maybe", "probably",
+    "actually", "honestly", "definitely", "sorry", "nah", "not", "really",
+    "good", "fine", "same", "true", "fair", "lol",
+}
+
+
+def _clean_text(text: str) -> str:
+    """No internet filler, no tidy punctuation — the way he texts."""
+    t = (text or "").strip()
+    t = _SLANG_JUNK.sub("", t)
+    t = re.sub(r"(?<=[a-z0-9\)])\s*\.\s+(?=[A-Za-z])", ", ", t)
+    t = t.replace("?", "").replace("!", "")
+
+    def _lower_start(m):
+        word = m.group(2)
+        return m.group(1) + (word.lower()
+                             if word.lower() in _CASUAL_LOWER else word)
+
+    t = re.sub(r"(^|,\s+)([A-Z][A-Za-z']*)", _lower_start, t)
+    t = re.sub(r"[ \t]{2,}", " ", t)
+    t = re.sub(r"\s*\n+\s*", " ", t).strip()
+    t = t.strip(" \t\r\n,;:")
+    return t.rstrip(".!?").strip()
+
+
+def _humanize_typo(text: str) -> str:
+    """Now and then swap two letters, like a real thumb on a phone."""
+    if (not text or len(text) < 10 or _TYPO_SKIP.search(text)
+            or _FACT_TOPIC.search(_fold(text))
+            or re.search(r"\d|https?://|@|#", text)):
+        return text
+    if int(hash_text("typo:" + text)[:8], 16) % 100 >= 12:
+        return text
+    words = [w for w in re.finditer(r"[A-Za-z]{5,}", text)
+             if not _TYPO_SKIP.search(w.group(0))]
+    if not words:
+        return text
+    w = words[int(hash_text("pick:" + text)[:8], 16) % len(words)]
+    word = w.group(0)
+    i = 1 + int(hash_text("pos:" + text)[:8], 16) % (len(word) - 2)
+    if word[i].lower() == word[i + 1].lower():
+        i = 1
+    typo = word[:i] + word[i + 1] + word[i] + word[i + 2:]
+    return text[:w.start()] + typo + text[w.end():]
+
+
 _META_RE = re.compile(
     r"\b(ai|artificial intelligence|bot|chatbot|llm|language model|"
     r"model|models|prompt|prompts|instructions|automation|automated|"
@@ -8194,8 +9622,14 @@ def activity_counts(offset: int = 0) -> dict:
 def activity_digest(offset: int = 0, limit: int = 18) -> str:
     out = []
     for kind, source, title, text, link in activity_rows(offset, limit):
-        # DMs and sent replies are useful because of what was said, not the name
-        body = text if (kind in ("dm", "sent") and text) else (title or text)
+        # For class/feed/schedule/note rows the title is often just the group
+        # or channel name; the actual notice is in the text. Never drop it.
+        if kind in ("dm", "sent", "class", "feed", "schedule", "note") and text:
+            body = text
+        elif title and text and title.strip() != text.strip():
+            body = f"{title} — {text}"
+        else:
+            body = title or text
         out.append(f"- {ACTIVITY_LABEL.get(kind, kind)} · "
                    f"{ui.clip(source or '', 24)}: {ui.clip(body, 110)}")
     return "\n".join(out)
@@ -8431,6 +9865,13 @@ async def chat(worker, uid: int, text: str, event) -> None:
         return
     if re.search(r"\b(what'?s new|what did you find|latest finds|new finds|"
                  r"anything new|show me the feed)\b", low):
+        if re.search(r"\b(class|announcement|instructor|teacher|material|"
+                     r"update|post|topic)\b", low):
+            await event.respond(
+                class_changes_card(7),
+                buttons=[[Button.inline("🗓 Schedule", b"menu:schedule")],
+                         [Button.inline("🏠 Menu", b"menu:home")]])
+            return
         await event.respond(
             latest_finds_card(),
             buttons=[[Button.inline("🔎 Discover now", b"as:discover"),
@@ -8456,18 +9897,22 @@ async def chat(worker, uid: int, text: str, event) -> None:
     asks = bool(re.search(r"\b(do we|is there|are there|any|have|has|what|when)\b",
                           low))
     is_class = bool(re.search(r"\b(class|classes|lecture|lectures)\b", low))
-    is_exam = bool(re.search(r"\b(exam|exams|midterm|midterms|quiz|test|lab)\b",
-                             low))
+    is_exam = bool(re.search(r"\b(exam|exams|midterm|midterms|mid|quiz|test|"
+                             r"lab)\b", low))
     if (("schedule" in low or "timetable" in low)
             or (is_class and (has_day or asks))
             or (is_exam and has_day)):
         day = parse_day(low)
         await event.respond(schedule_card(day, focus_class=is_class))
         return
-    if (re.search(r"\b(exam|midterm|quiz|test|assignment|deadline)\b", low)
+    if (re.search(r"\b(exam|midterm|mid|quiz|test|assignment|deadline)\b",
+                  low)
             and not has_day):
-        term = "deadline" if "deadline" in low else (
-            "assignment" if "assignment" in low else "exam")
+        topics = _agenda_terms(low)[:3]
+        base = ("deadline" if "deadline" in low else
+                "assignment" if "assignment" in low else
+                "quiz" if "quiz" in low else "exam")
+        term = (" ".join(topics + [base])).strip() if topics else base
         await event.respond(agenda_search_card(term),
                             buttons=[[Button.inline("🗓 Schedule", b"menu:schedule")],
                                      [Button.inline("🏠 Menu", b"menu:home")]])
@@ -8866,6 +10311,7 @@ def register(bot, get_worker, owner: int | list[int]) -> None:
         loop = asyncio.get_running_loop()
         loop.create_task(backfill_inbox(WORKER[0]))
         loop.create_task(backfill_activity())
+        loop.create_task(class_scan_loop(get_worker))
         loop.create_task(daily_loop(get_worker))
         loop.create_task(recover_dm_queue(bot, get_worker, owners))
         loop.create_task(dm_queue_watchdog(bot, get_worker, owners))
@@ -8892,6 +10338,12 @@ def register(bot, get_worker, owner: int | list[int]) -> None:
             await asyncio.sleep(20)
 
     async def startup() -> None:
+        try:
+            added = await asyncio.to_thread(backfill_agenda_from_activity, 10)
+            if added:
+                log(f"agenda backfill: {added} item(s) from feed")
+        except Exception as e:
+            log(f"agenda backfill: {type(e).__name__}: {e}")
         await catch_up(bot, get_worker, owners, prev_online)
         asyncio.create_task(heartbeat_loop())
         await poll_loop(bot, get_worker)
