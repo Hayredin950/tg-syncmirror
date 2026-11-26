@@ -3764,7 +3764,10 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
         "it back ('you know me', 'why are you asking', 'tf kind of question "
         "is that'). When you do not know them, a few casual words is enough. "
         "Sometimes just say you don't know something instead of guessing; a "
-        "real person is not a search engine. "
+        "real person is not a search engine. Never accept a confident "
+        "premise just because they said it ('when did you say that', 'how "
+        "many chapters', 'you promised me') — check it or say idk instead of "
+        "answering a trap to seem useful. "
         "Being useful is not the same as being their servant. "
         "Never tell them to stop using their language, never complain about "
         "it, and never refuse to answer in it. Answer in their language and "
@@ -4059,6 +4062,24 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
             f"{reply!r}\nMake it short and casual, no list or steps.",
             _TUTOR_FAIL.get(lang, _TUTOR_FAIL["en"]),
             lang, deadline, max_len=180)
+        react, gif = "", ""
+    # Never invent a count (chapters, files, slides) just to answer.
+    if (reply and _COUNT_ASK.search(text)
+            and re.search(r"(?i)\b(\d+|one|two|three|four|five|six|seven|"
+                          r"eight|nine|ten|eleven|twelve)\b", reply)):
+        log(f"invented a count: {reply!r} — refusing to guess")
+        reply = await _quick_fix(
+            "You are the owner, a real person texting. They want an exact "
+            "number of chapters, files or slides. You do not actually know "
+            "it, so do not guess a number and do not make one up. Answer "
+            "short and casual: 'idk, ask the group', 'not sure, check the "
+            "group' or 'all of them up to now'. Same language they used "
+            "(Amharic in Latin letters only). No emojis. JSON only: "
+            '{"reply": "...", "react": "", "why": "one short line"}.',
+            f"They wrote:\n{text[:400]}\n\nYour reply guessed a number: "
+            f"{reply!r}\nDo not guess.",
+            _pick_line(_COUNT_NO.get(lang, _COUNT_NO["en"]), avoids),
+            lang, deadline, max_len=80)
         react, gif = "", ""
     # Long, polished paragraphs are the main tell. Casual DMs stay short
     # unless they actually asked for detail.
@@ -8704,6 +8725,16 @@ _FAKE_APOLOGY_BACK = {
     "en": ["nice try", "still no", "not doing it", "you're funny"],
     "am": ["nice try", "aydelem", "enalew"],
     "om": ["nice try", "hin kennu", "sana hin taasisu"],
+}
+_COUNT_ASK = re.compile(
+    r"(?i)\bhow many (chapters|files|slides|pages|topics|units|weeks|"
+    r"questions|exams?)\b|\b(which|what) (chapters|files|slides|pages|"
+    r"topics|units)\b")
+_COUNT_NO = {
+    "en": ["idk, ask the group", "not sure, check the group",
+           "all of them up to now"],
+    "am": ["idk, groupun tiyew", "alaregim, groupun check adrig"],
+    "om": ["hin beeku, garee gaafadhu", "sana hin beeku, garee ilaali"],
 }
 # Internet filler that nobody uses in Addis; never let it reach a reply.
 _SLANG_JUNK = re.compile(
