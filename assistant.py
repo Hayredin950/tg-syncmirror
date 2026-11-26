@@ -4079,7 +4079,7 @@ async def _flush_peer_locked(bot, worker, owners, p: str) -> None:
                 await update_inbox(worker, _id)
                 await refresh_summary(worker)
                 err = ""
-            else:
+            elif not reply:
                 err = "empty reply"
             if not err:
                 meta_set(f"auto_ts:{p}", time.time())
