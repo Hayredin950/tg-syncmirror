@@ -301,7 +301,7 @@ def log(msg: str) -> None:
     print(f"[ai] {time.time():.0f} {msg}", flush=True)
 
 
-def recent_replies(peer, n: int = 8) -> list[str]:
+def recent_replies(peer, n: int = 20) -> list[str]:
     raw = meta_get(f"recent_replies:{peer}") or "[]"
     try:
         arr = json.loads(raw)
@@ -310,13 +310,88 @@ def recent_replies(peer, n: int = 8) -> list[str]:
     return [x for x in arr if isinstance(x, str) and x.strip()][:n]
 
 
+_SIM_STOP = {
+    "the", "a", "an", "and", "or", "but", "to", "of", "in", "on", "at",
+    "for", "is", "are", "was", "were", "be", "been", "it", "this", "that",
+    "i", "you", "u", "me", "my", "your", "we", "just", "so", "now", "lol",
+    "haha", "hey", "yeah", "oh", "up", "out", "do", "did", "what", "with",
+}
+
+
+def _sim_tokens(text: str) -> set[str]:
+    return {w for w in re.findall(r"[^\W\d_]+", _fold(text))
+            if w not in _SIM_STOP and len(w) > 1}
+
+
+def _shingles(text: str, n: int = 4) -> set[tuple]:
+    words = re.findall(r"[^\W\d_]+", _fold(text))
+    return {tuple(words[i:i + n]) for i in range(max(0, len(words) - n + 1))}
+
+
+def too_similar(reply: str, avoids, threshold: float = 0.8) -> bool:
+    """Same answer twice, even worded slightly differently, is suspicious."""
+    a = _sim_tokens(reply)
+    if len(a) < 1:
+        return False
+    sa = _shingles(reply)
+    for old in avoids or []:
+        b = _sim_tokens(old)
+        if not b:
+            continue
+        if sa & _shingles(old):
+            return True               # a whole phrase repeated word for word
+        shared = len(a & b)
+        if not shared:
+            continue
+        small, big = (a, b) if len(a) <= len(b) else (b, a)
+        if len(small) <= 2 and len(big) <= 5 and small <= big:
+            return True               # same short comeback, just padded
+        # short comebacks ("stop it" / "stop it, i told you") repeat easily
+        limit = 0.5 if len(a) <= 3 and len(b) <= 3 else threshold
+        if shared / len(a | b) >= limit:
+            return True
+    return False
+
+
+_GF_INSULT = re.compile(
+    r"(?i)\b(she (doesn'?t|does not) deserve|leave her|dump her|"
+    r"forget (about )?her|she won'?t know|she wont know|"
+    r"she will not know|not good (enough )?for you|you deserve better|"
+    r"she'?s (nothing|trash|ugly|fat|stupid|boring)|"
+    r"your (girlfriend|gf) is (ugly|fat|stupid|trash|nothing|boring))\b")
+_GF_DEFEND = re.compile(
+    r"(?i)\b(don'?t (talk|speak) about (her|my)|watch (your|ur) mouth|"
+    r"keep her name|my (girl|girlfriend)|back off|she'?s (my|mine)|"
+    r"not up for discussion|respect (her|that)|disrespect (her|my)|"
+    r"her name)\b")
+_TASK_ASK = re.compile(
+    r"(?i)\b(assignment|homework|project|task|report|lab|notes|exam|"
+    r"coursework)\b")
+_DID_ASK = re.compile(
+    r"(?i)\b(did you|have you|are you done|you done|did u|have u|"
+    r"finish(ed)?|submit(ted)?|complete(d)?|upload(ed)?)\b")
+_COMPLETION = re.compile(
+    r"(?i)\b(i (already )?(finished|did|submitted|completed|sent)|"
+    r"(finished|did|submitted|completed|sent) (it|them)|"
+    r"all done|i'?m done|im done|yes,? i (did|finished)|"
+    r"yeah,? (i )?(did|finished)|already (finished|did|submitted|sent))\b")
+
+
+def _pick_line(options: list[str], avoids) -> str:
+    """Pick a fallback that he has not just used."""
+    used = [a for a in (avoids or []) if isinstance(a, str)]
+    pool = [o for o in options if not too_similar(o, used)
+            and o.lower().strip() not in {u.lower().strip() for u in used}]
+    return random.choice(pool or list(options))
+
+
 def remember_reply(peer, reply: str) -> None:
     reply = (reply or "").strip()
     if not reply:
         return
-    arr = [reply] + [x for x in recent_replies(peer)
+    arr = [reply] + [x for x in recent_replies(peer, 24)
                      if x.lower() != reply.lower()]
-    meta_set(f"recent_replies:{peer}", json.dumps(arr[:8]))
+    meta_set(f"recent_replies:{peer}", json.dumps(arr[:24]))
     meta_set(f"last_reply:{peer}", reply)
 
 
@@ -600,6 +675,278 @@ async def refresh_peer_profile(worker, peer, force: bool = False) -> None:
         meta_set(f"peer_profile:{peer}", summary)
         meta_set(key, time.time())
         log(f"peer profile: {peer} {len(texts)} messages")
+
+
+# --------------------------------------------------- relationship memory ---
+# What he actually remembers about a person: the shape of the relationship,
+# the emotional beats, promises and claims. Built from the real chat, with an
+# LLM summary, and injected into every reply so he is never ignorant of his
+# own history.
+
+_REL_AFFECTION = re.compile(
+    r"(?i)\b(i (really )?(love|like|adore) (you|u)|love u|like u|"
+    r"i'?m in love|in love with you|i have a crush|crush on you|"
+    r"i miss (you|u)|miss u|be my (girl|man|boy|baby|love)|"
+    r"date me|marry me|go out with me|i want you|"
+    r"te amo|te quiero|me gustas|je t'aime|ich liebe dich)\b")
+_REL_STRONG = re.compile(
+    r"(?i)\b(i (really )?love (you|u)|love u|i'?m in love|in love with you|"
+    r"marry me|i want you|te amo|je t'aime|ich liebe dich)\b")
+_REL_CLAIM = re.compile(
+    r"(?i)\b(you (said|told|promised|swore)|we (said|agreed|talked about|"
+    r"discussed|planned)|remember (when|that|how|the)|last (time|week|night|"
+    r"month)|the other day|don'?t you remember|you forgot)\b")
+_REL_CONFLICT = re.compile(
+    r"(?i)\b(you lied|you cheated|you ignored me|you left me|you changed)\b")
+_AFFECTION_WORD = {"none": "no romantic signal",
+                   "light": "flirts a little",
+                   "strong": "has clear romantic feelings for you"}
+_REL_LOCK: dict[str, asyncio.Lock] = {}
+
+
+def _rel_lock(peer) -> asyncio.Lock:
+    key = str(peer)
+    lock = _REL_LOCK.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _REL_LOCK[key] = lock
+    return lock
+
+
+def rel_load(peer) -> dict:
+    raw = meta_get(f"peer_mem:{peer}") or ""
+    try:
+        data = json.loads(raw) if raw else {}
+    except (TypeError, ValueError):
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    data.setdefault("summary", "")
+    data.setdefault("beats", [])
+    data.setdefault("affection", "none")
+    data.setdefault("reciprocated", False)
+    data.setdefault("goal", "")
+    data.setdefault("updated", 0)
+    return data
+
+
+def _beat_key(text: str) -> str:
+    return re.sub(r"\W+", "", (text or "").lower())[:80]
+
+
+def _beat(data: dict, kind: str, text: str) -> None:
+    text = " ".join((text or "").split())[:220]
+    if not text:
+        return
+    key = _beat_key(text)
+    for b in data.get("beats") or []:
+        if _beat_key(b.get("text") or "") == key:
+            return
+    data.setdefault("beats", []).append(
+        {"ts": time.time(), "kind": kind, "text": text})
+
+
+def rel_save(peer, data: dict) -> None:
+    beats = [b for b in (data.get("beats") or []) if isinstance(b, dict)]
+    seen, clean = set(), []
+    for b in sorted(beats, key=lambda x: float(x.get("ts") or 0),
+                    reverse=True):
+        key = _beat_key(b.get("text") or "")
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        clean.append(b)
+        if len(clean) >= 24:
+            break
+    data["beats"] = list(reversed(clean))
+    meta_set(f"peer_mem:{peer}", json.dumps(data, ensure_ascii=False))
+
+
+def rel_note(peer, text: str) -> dict:
+    """Record the emotional signals in a message, with no LLM call."""
+    data = rel_load(peer)
+    before = json.dumps(data.get("beats") or [])
+    t = text or ""
+    if _REL_STRONG.search(t):
+        data["affection"] = "strong"
+        _beat(data, "affection", t)
+    elif _REL_AFFECTION.search(t):
+        if data.get("affection") != "strong":
+            data["affection"] = "light"
+        _beat(data, "affection", t)
+    if _REL_CLAIM.search(t):
+        _beat(data, "claim", t)
+    if _REL_CONFLICT.search(t):
+        _beat(data, "conflict", t)
+    data.setdefault("updated", time.time())
+    if json.dumps(data.get("beats") or []) != before:
+        rel_save(peer, data)
+    return data
+
+
+def rel_context(peer) -> str:
+    """The block that tells him what he already knows about this person."""
+    if not peer:
+        return ""
+    data = rel_load(peer)
+    summary = (data.get("summary") or "").strip()
+    beats = data.get("beats") or []
+    seen_them = bool(db().execute(
+        "select 1 from drafts where peer=? limit 1", (str(peer),)).fetchone())
+    if not summary and not beats:
+        if seen_them:
+            return ""
+        return ("You do not know this person at all: no chat history, no past "
+                "conversation. Do not pretend you do, do not play along with "
+                "a shared past that never happened, and do not be romantic "
+                "with a stranger.")
+    lines = ["What you actually remember about this person:"]
+    if summary:
+        lines.append(summary[:1000])
+    for b in beats[-6:]:
+        when = dt.datetime.fromtimestamp(
+            float(b.get("ts") or 0)).strftime("%d %b")
+        lines.append(f"- {when} ({b.get('kind') or 'note'}): "
+                     f"{b.get('text')}")
+    aff = data.get("affection") or "none"
+    if aff != "none":
+        said = ("You already told them you felt the same back then."
+                if data.get("reciprocated")
+                else "You have never said it back.")
+        lines.append(f"They {_AFFECTION_WORD[aff]}. {said}")
+    lines.append("This memory is the truth. Anything about your past that is "
+                 "not here or in the recent messages did not happen: say so "
+                 "casually instead of playing along, and never invent shared "
+                 "history.")
+    return "\n".join(lines)[:1800]
+
+
+async def refresh_peer_memory(worker, peer, force: bool = False) -> bool:
+    """Summarise the real relationship from the chat, with an LLM."""
+    if worker is None or not peer:
+        return False
+    key = f"peer_mem_ts:{peer}"
+    try:
+        last = float(meta_get(key) or 0)
+    except (TypeError, ValueError):
+        last = 0.0
+    if not force and time.time() - last < 6 * 3600:
+        return False
+    async with _rel_lock(peer):
+        try:
+            ent = await asyncio.wait_for(worker.get_entity(int(peer)), 10)
+        except Exception:
+            return False
+        lines: list[str] = []
+        try:
+            async for m in worker.iter_messages(ent, limit=180):
+                if getattr(m, "fwd_from", None):
+                    continue
+                text = " ".join((m.message or "").split())
+                if not text or re.fullmatch(r"(?i)https?://\S+|t\.me/\S+",
+                                            text):
+                    continue
+                who = "Me" if m.out else "Them"
+                lines.append(f"{who}: {text[:280]}")
+                if len(lines) >= 90:
+                    break
+        except Exception as e:
+            log(f"rel memory read: {type(e).__name__}: {e}")
+            return False
+        if len(lines) < 4:
+            return False
+        transcript = "\n".join(reversed(lines))
+        old = rel_load(peer)
+        system = (
+            "You maintain a private memory of one person in the user's "
+            "Telegram life. Read the chat and reply with JSON only: "
+            '{"summary": "...", "beats": [{"kind": "affection|claim|promise|'
+            'plan|conflict|fact", "text": "..."}], "affection": "none|light|'
+            'strong", "reciprocated": true|false, "goal": "friend|family|'
+            'work|classmate|romantic-interest|stranger"}. '
+            "summary: 2-4 short sentences, who they are to him, what they "
+            "talk about, the emotional state. Only what the messages show; "
+            "never invent. affection = how the OTHER person feels about him. "
+            "reciprocated = whether HE ever said he feels the same. beats: at "
+            "most 5 of the most important moments, short."
+        )
+        user = (f"Previous memory: {json.dumps(old, ensure_ascii=False)[:1200]}"
+                f"\n\nChat (oldest first):\n{transcript[:6000]}")
+        try:
+            out = await llm_json(system, user, {}, fast=False,
+                                 max_tokens=420, temperature=0.2,
+                                 deadline=time.time() + 60)
+        except Exception as e:
+            log(f"rel memory llm: {type(e).__name__}: {e}")
+            return False
+        if not isinstance(out, dict) or not out:
+            return False
+        data = old
+        if isinstance(out.get("summary"), str) and out["summary"].strip():
+            data["summary"] = " ".join(out["summary"].split())[:900]
+        for b in out.get("beats") or []:
+            if isinstance(b, dict) and b.get("text"):
+                _beat(data, str(b.get("kind") or "fact")[:12], str(b["text"]))
+        rank = {"none": 0, "light": 1, "strong": 2}
+        aff = out.get("affection")
+        if aff in rank and rank[aff] >= rank.get(data.get("affection"), 0):
+            data["affection"] = aff
+        data["reciprocated"] = (bool(out.get("reciprocated"))
+                                or bool(data.get("reciprocated")))
+        if out.get("goal"):
+            data["goal"] = str(out["goal"])[:24]
+        data["updated"] = time.time()
+        rel_save(peer, data)
+        meta_set(key, time.time())
+        log(f"rel memory: {peer} affection={data['affection']} "
+            f"recip={data['reciprocated']} beats={len(data['beats'])}")
+        return True
+
+
+async def backfill_rel_memory(worker, days: int = 21) -> dict:
+    """Refresh the relationship memory of everyone he talked to lately."""
+    if worker is None:
+        return {"peers": 0, "updated": 0}
+    cutoff = time.time() - max(1, days) * 86400
+    peers: list[int] = []
+    try:
+        async with _PROFILE_SCAN_LOCK:
+            async for d in worker.iter_dialogs():
+                if not getattr(d, "is_user", False):
+                    continue
+                ent = getattr(d, "entity", None)
+                if ent is None or getattr(ent, "bot", False):
+                    continue
+                if int(getattr(ent, "id", 0)) in (777000, 1087968824):
+                    continue
+                when = getattr(d, "date", None)
+                if when and when.timestamp() < cutoff:
+                    continue
+                peers.append(int(ent.id))
+    except Exception as e:
+        log(f"rel backfill dialogs: {type(e).__name__}: {e}")
+    done = 0
+    for peer in peers:
+        try:
+            if await refresh_peer_memory(worker, peer):
+                done += 1
+        except Exception as e:
+            log(f"rel backfill {peer}: {type(e).__name__}")
+        await asyncio.sleep(1.5)
+    log(f"rel memory: {done}/{len(peers)} refreshed")
+    return {"peers": len(peers), "updated": done}
+
+
+async def rel_memory_loop(get_worker) -> None:
+    await asyncio.sleep(120)
+    while True:
+        worker = get_worker()
+        if worker is not None:
+            try:
+                await backfill_rel_memory(worker, days=21)
+            except Exception as e:
+                log(f"rel loop: {type(e).__name__}: {e}")
+        await asyncio.sleep(3 * 3600)
 
 
 def short_duration(seconds: float) -> str:
@@ -2624,12 +2971,44 @@ GIF_WORDS = {"laugh": "lol", "bruh": "bruh", "angry": "smh",
              "sad": "damn", "wow": "wow"}
 GIF_DIR = HERE / "gifs"
 _GIF_FILES: dict[str, str] = {}
-_EMOJI_RE = re.compile(
-    r"[\U0001F300-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u200D]")
+_EMOJI_RUN = re.compile(
+    r"(?:[\U0001F300-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u200D])+")
+_EMOJI_BASE = re.compile(
+    r"[\U0001F300-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF]")
+_EMOJI_KEEP_RATE = 0.12
 
 
-def strip_emoji(text: str) -> str:
-    out = _EMOJI_RE.sub("", text or "")
+def _first_emoji_span(text: str):
+    """Start/end of one visual emoji, including modifiers and ZWJ pieces."""
+    m = _EMOJI_BASE.search(text)
+    if not m:
+        return None
+    i, j = m.start(), m.end()
+    while j < len(text):
+        ch = text[j]
+        if ch in ("\ufe0f", "\u200d"):
+            j += 1
+        elif "\U0001F3FB" <= ch <= "\U0001F3FF":
+            j += 1
+        elif text[j - 1] == "\u200d" and _EMOJI_BASE.match(ch):
+            j += 1
+        else:
+            break
+    return i, j
+
+
+def strip_emoji(text: str, allow_one: bool = False) -> str:
+    """Drop emoji, or now and then let exactly one through like a person."""
+    text = text or ""
+    if allow_one and random.random() < _EMOJI_KEEP_RATE:
+        span = _first_emoji_span(text)
+        if span:
+            i, j = span
+            head = _EMOJI_RUN.sub("", text[:i])
+            tail = _EMOJI_RUN.sub("", text[j:])
+            return re.sub(r"[ \t]{2,}", " ",
+                          head + text[i:j] + tail).strip()
+    out = _EMOJI_RUN.sub("", text)
     return re.sub(r"[ \t]{2,}", " ", out).strip()
 
 
@@ -2792,13 +3171,19 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
         persona + " Reply with JSON only: "
         '{"reply": "...", "react": "", "gif": "", "why": "one short line"}. '
         "Mirror their tone exactly: polite if they are polite, rude if they "
-        "are rude, casual if they are casual. "
+        "are rude, casual if they are casual. Pick up a little of their "
+        "styling too, the way friends converge: their casing, their slang, "
+        "a word or emoji they keep using, their energy. Lightly, never "
+        "copying them. "
         "Almost always leave gif as an empty string. Only rarely, when a GIF "
         "shows the emotion much better than words, set gif to one of: laugh, "
         "bruh, angry, sad, wow. Do not set gif and react together. "
         "Write in the normal script of the language you answer in, except "
         "Amharic, which is always Latin letters. Never use Ethiopic script. "
-        "Never put emojis in the reply text. If a reaction says it better "
+        "Usually no emoji at all. Now and then, only when the vibe really "
+        "calls for it, one emoji in the reply is fine — the same kind they "
+        "use, never more than one, never in every reply, and never together "
+        "with a reaction. If a reaction says it better "
         "than words, set react to one of 👍 ❤️ 😂 🔥 🎉 😮 😢 👏 🤔 💯 🙏 and "
         "leave reply empty. Otherwise react is \"\". "
         "Sound human, never professional. No customer-service lines, no "
@@ -2822,19 +3207,55 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
         "Never tell them to stop using their language, never complain about "
         "it, and never refuse to answer in it. Answer in their language and "
         "stay useful. "
+        "You are in a relationship and you stay loyal: you do not accept "
+        "romantic or sexual advances, you do not agree to dates, you do not "
+        "send anything sexual and you do not promise anything romantic. HOW "
+        "you say it is yours to decide, like any real man, not a policy. "
+        "If they insult, mock or dismiss your girlfriend, that is a line: "
+        "defend her in the same breath ('don't talk about her like that', "
+        "'watch your mouth about her'), turn cold, do not stay neutral and do "
+        "not let it slide with a flat 'stop'. Once you can be light, funny or kind about it. If they keep "
+        "pushing after a no, ignore it, get disrespectful, play the victim "
+        "or try to guilt you, you are free to be blunt, cold or properly "
+        "rude — do not be a pushover and do not soften it for their sake. "
+        "Never lecture and never sound like a rulebook. You can still tease "
+        "and joke when the vibe is fine, just do not lead them on. When the "
+        "vibe invites it you can play, flirt lightly, tease, clown around or "
+        "even prank-lie to trick them for fun — not often, and never about "
+        "their real feelings or anything you would have to keep. The second "
+        "they take it seriously, drop it and be straight. You only "
+        "ever say 'I love you' to your girlfriend: if anyone else says it, "
+        "especially early, you do not say it back — deflect, joke, or say "
+        "you are not there yet. Liking someone once is not love and you "
+        "never rush that. If the memory shows you already said something "
+        "romantic in the past, do not deny it; acknowledge it and do not "
+        "escalate. Use the memory in normal chat too: when they ask about "
+        "something you already discussed, answer from what actually "
+        "happened, not as if you hear it for the first time. Now and then, "
+        "when it proves a point or lands a joke, call back to something they "
+        "really said before ('you literally said that last week'), but only "
+        "if it is actually in the memory or the recent messages, and mostly "
+        "just answer what is in front of you. Only the memory "
+        "and the recent messages are real: if they claim a past that is not "
+        "there, it did not happen, so say so casually and never play along. "
         + grudge_rule + language_rule +
         "The real replies are tone samples only: never reuse their words or "
         "content, even when the topic looks similar. Always write a fresh "
         "answer to the incoming message. "
         "Max 3 short sentences unless his examples are longer. No invented "
-        "promises, prices or facts. If you cannot answer, say you will check "
-        "and come back. If the message asks about his schedule, classes, exams "
+        "promises, prices or facts. Never claim you did, finished, submitted "
+        "or sent something unless the memory or the messages actually say "
+        "so. If you do not actually know something about his own work, "
+        "plans or day (it is not in the memory), do not make it up: say you "
+        "are still on it, not yet, or say you will check. If you cannot "
+        "answer, say you will check and come back. If the message asks about his schedule, classes, exams "
         "or deadlines, answer from the weekly memory below."
     )
     profile = (SET.get("profile") or "").strip()
     card = owner_persona()
     style = style_context(text, 4)
     memory = week_context(text)
+    rel = rel_context(peer)
     history = peer_history(peer, lang)
     user = ""
     if card:
@@ -2851,6 +3272,8 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
     if behaviour:
         user += ("How this person behaves (study their manner from this "
                  f"history and match it):\n{behaviour[:900]}\n\n")
+    if rel:
+        user += f"{rel}\n\n"
     if history:
         user += f"Recent conversation with this person:\n{history}\n\n"
     if sched:
@@ -2881,10 +3304,13 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
         gif = ""
     if gif:
         react = ""                      # one expression, not both
-    reply = strip_emoji((out.get("reply") or "").strip())[:1200]
+    reply = strip_emoji((out.get("reply") or "").strip(),
+                       allow_one=True)[:1200]
     if gif and peer and not gif_allowed(peer):
         reply = reply or GIF_WORDS.get(gif, "")
         gif = ""
+    if react or gif:
+        reply = strip_emoji(reply)      # one expression, not both
     filler = {"lol", "lol ok", "lmao", "haha", "ok", "okay", "k", "nice",
               "wow", "damn", "same", "fr", "true"}
     if react and reply.lower().strip(" .!") in filler:
@@ -2892,6 +3318,81 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
     weak = GENERIC_REPLIES
     rude = _RUDE_RE.search(text)
     flat = reply.lower().strip(" .!?")
+    gf_insult = bool(_GF_INSULT.search(_fold(text)))
+    if gf_insult and (not reply or not _GF_DEFEND.search(_fold(reply))):
+        log(f"girlfriend insult, weak reply: {reply!r} — rewriting")
+        fix_system = (
+            "You are the owner, a real person, not an assistant. They just "
+            "insulted, mocked or dismissed his girlfriend. Defend her in the "
+            "reply: short, cold, direct, in your own words. Say something in "
+            "the shape of 'don't talk about her like that' or 'watch your "
+            "mouth about my girl' — not a flat 'stop' or 'drop it'. Do not "
+            "lecture, do not apologize, no emojis. Reply in the same language "
+            "they used (Amharic in Latin letters only). JSON only: "
+            '{"reply": "...", "react": "", "why": "one short line"}.'
+        )
+        fix_user = (f"They wrote:\n{text[:800]}\n\n"
+                    f"Your first reply was weak: {reply!r}\n"
+                    "Defend her and shut it down.")
+        better = ""
+        try:
+            fix = await llm_json(
+                fix_system, fix_user,
+                {"reply": reply, "react": react, "why": "corrective retry"},
+                fast=True, max_tokens=160, temperature=0.7,
+                deadline=deadline)
+            better = strip_emoji((fix.get("reply") or "").strip())[:600]
+        except Exception as e:
+            log(f"girlfriend fix failed: {type(e).__name__}: {e}")
+        if (better and _GF_DEFEND.search(_fold(better))
+                and not _bad_reply(better, lang)):
+            reply, react = better, ""
+        elif lang == "en":
+            reply, react = _pick_line([
+                "don't talk about her like that",
+                "watch your mouth about my girl",
+                "keep her name out of your mouth",
+                "back off, don't talk about her",
+            ], avoids), ""
+    if (_TASK_ASK.search(text) and _DID_ASK.search(text)
+            and _COMPLETION.search(reply)):
+        evidence = " ".join(x for x in (rel, history) if x)
+        if not _COMPLETION.search(evidence):
+            log(f"invented task status: {reply!r} — rewriting")
+            fix_system = (
+                "You are the owner, a real person texting. They asked whether "
+                "you did, finished, submitted or sent something, and your "
+                "memory does not actually say. Do NOT claim you did, "
+                "finished, submitted or sent it. Say you are not done yet, "
+                "still on it, or that you will check and get back. Short, "
+                "human, no emojis, same language they used (Amharic in Latin "
+                "letters only). JSON only: "
+                '{"reply": "...", "react": "", "why": "one short line"}.'
+            )
+            fix_user = (f"They wrote:\n{text[:800]}\n\n"
+                        f"Your first reply invented a status: {reply!r}\n"
+                        "Answer without claiming it is done.")
+            better = ""
+            try:
+                fix = await llm_json(
+                    fix_system, fix_user,
+                    {"reply": reply, "react": react,
+                     "why": "corrective retry"},
+                    fast=True, max_tokens=160, temperature=0.6,
+                    deadline=deadline)
+                better = strip_emoji((fix.get("reply") or "").strip())[:600]
+            except Exception as e:
+                log(f"task status fix failed: {type(e).__name__}: {e}")
+            if (better and not _COMPLETION.search(better)
+                    and not _bad_reply(better, lang)):
+                reply, react = better, ""
+            elif lang == "en":
+                reply, react = _pick_line([
+                    "not yet, still on it",
+                    "not done yet, still working on it",
+                    "still on it, i'll let you know",
+                    "not yet, i'll get back to you",
+                ], avoids), ""
     if rude and (not reply or flat in weak or flat in _SOFT_COMEBACKS):
         fix_system = (
             "You are the owner, a real person, not an assistant. They "
@@ -2926,9 +3427,10 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
                 and flat_better not in _SOFT_COMEBACKS
                 and not _bad_reply(better, lang)):
             reply, react = better, ""
-    repeat = bool(reply) and any(
-        reply.lower().strip(" .!?") == a.lower().strip(" .!?")
-        for a in avoids)
+    repeat = bool(reply) and (
+        too_similar(reply, avoids)
+        or any(reply.lower().strip(" .!?") == a.lower().strip(" .!?")
+               for a in avoids))
     meta_leak = bool(reply and _JAILBREAK_RE.search(_fold(text))
                      and _META_RE.search(_fold(reply)))
     if reply and (_bad_reply(reply, lang) or repeat or meta_leak):
@@ -2943,7 +3445,9 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
             fix_system = (
                 "You are the owner, a real person texting a friend. The last "
                 "reply was not understandable: gibberish, a dead token, mixed "
-                "languages or assistant talk. Write a fresh reply in "
+                "languages or assistant talk. He is taken: never say 'I love "
+                "you', never accept a romantic offer, never invent a shared "
+                "past. Write a fresh reply in "
                 f"{want} only — a real sentence a person would text. Never "
                 "repeat the bad reply or reuse its words. Never "
                 "say 'How can I help you', never apologize, never offer help, "
@@ -2966,7 +3470,9 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
                     break
             except Exception as e:
                 log(f"language fix failed: {type(e).__name__}: {e}")
-        reply, react = (fixed or sched or
+        probe_fail = ("haha what are you on about"
+                      if _JAILBREAK_RE.search(_fold(text)) else "")
+        reply, react = (fixed or sched or probe_fail or
                         _LANG_FAIL.get(lang, "huh")), ""
     if not reply and (not (react or gif) or mode not in ("auto", "auto_agent")):
         reply = sched or base["reply"]
@@ -3184,6 +3690,11 @@ def mark_dm_seen(peer, msg_id, ts: float | None = None) -> None:
 
 def queue_dm_row(peer, name: str, kind: str, body: str,
                  ts: float | None = None, msg_id: int | None = None) -> None:
+    if kind == "text":
+        try:
+            rel_note(peer, body)
+        except Exception:
+            pass
     db().execute(
         "insert into dm_queue(peer,user_name,kind,body,ts,msg_id) "
         "values (?,?,?,?,?,?)",
@@ -3361,6 +3872,15 @@ async def flush_peer(bot, worker, owners, peer) -> None:
             log(f"burst reschedule: {type(e).__name__}: {e}")
 
 
+async def _rel_after_flush(worker, peer) -> None:
+    """Keep the relationship memory current without slowing the reply."""
+    try:
+        await asyncio.sleep(4)
+        await refresh_peer_memory(worker, peer)
+    except Exception as e:
+        log(f"rel refresh: {type(e).__name__}: {e}")
+
+
 async def _flush_peer_locked(bot, worker, owners, p: str) -> None:
     async with _peer_lock(p):
         limit = max(1, int(SET.get("burst_max_msgs") or 15))
@@ -3413,7 +3933,7 @@ async def _flush_peer_locked(bot, worker, owners, p: str) -> None:
                 info = {"reply": "one sec, let me get back to you",
                         "react": "", "why": "llm timeout", "_failed": True}
         unsigned = (info.get("reply") or "").strip()
-        recent = recent_replies(p)
+        recent = recent_replies(p, 20)
         if (unsigned and mode in ("auto", "auto_agent")
                 and any(unsigned.lower() == r.lower() for r in recent)):
             log(f"dm repeat: {p} — asking for a different reply")
@@ -3564,6 +4084,7 @@ async def _flush_peer_locked(bot, worker, owners, p: str) -> None:
             if not err:
                 meta_set(f"auto_ts:{p}", time.time())
                 remember_reply(p, unsigned)
+                asyncio.create_task(_rel_after_flush(worker, p))
             card = auto_receipt(_id, mode, err)
             buttons = [[Button.inline("⚙️ This person",
                                       f"as:pmshow:{p}".encode()),
@@ -6061,7 +6582,8 @@ _LANG_NAME = {
 }
 
 _LANG_STOPS = {
-    "en": set("""the and you your with this that have from was were are what
+    "en": set("""i love like miss know think want need good bad sure fine
+        okay the and you your with this that have from was were are what
         when where which how why who can could would should about there here
         his her they them not but all will just get got now today tomorrow
         like know want dont im ive is it to of in on at for be do did does me
@@ -6246,7 +6768,7 @@ def _lang_of(text: str) -> str:
     ranked = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
     best, best_score = ranked[0]
     tied = len(ranked) > 1 and ranked[1][1] == best_score
-    if tied and best_score >= 1 and _HAS_LD:
+    if tied and best_score >= 1 and en_hits < best_score and _HAS_LD:
         try:
             guess = _ld_detect(text).split("-")[0]
             if guess in _LANG_NAME and guess not in ("en", "ca"):
@@ -6284,6 +6806,10 @@ _BOT_PHRASES = re.compile(
     r"happy to help|here to help|assist you|don't hesitate|"
     r"i'm here to help|how are you today|"
     r"processing (it|your)|generating (a )?response|"
+    r"getting (it|that|your answer) (now|ready)|"
+    r"getting (it|that) for you|let me (process|generate|compose)|"
+    r"working on (your|the) (answer|reply|response)|"
+    r"(answer|reply) (is )?coming|"
     r"just loading|still loading|it'?s loading|computing|calculating|"
     r"running (it|that) now|almost done (loading|processing)|"
     r"one moment please|please wait|i only speak english|"
@@ -6372,8 +6898,11 @@ def _bad_script(text: str, lang: str) -> bool:
 
 
 # Letters that never occur in English words: a Nordic/German slip.
-_NORDIC_LETTERS = re.compile(r"[\u00e5\u00e4\u00f6\u00f8\u00e6\u0153\u00df"
-                             r"\u00c5\u00c4\u00d6\u00d8\u00c6\u0152]")
+_NORDIC_LETTERS = re.compile(
+    r"[\u00e5\u00e4\u00f6\u00f8\u00e6\u0153\u00df"
+    r"\u00c5\u00c4\u00d6\u00d8\u00c6\u0152"
+    r"\u0107\u010d\u0161\u017e\u0111\u0142\u0144\u015b\u017a\u017c"
+    r"\u011f\u0131\u015f\u0219\u021b\u0151\u0171]")
 
 
 def _bad_reply(reply: str, lang: str) -> bool:
@@ -6381,6 +6910,7 @@ def _bad_reply(reply: str, lang: str) -> bool:
     text = (reply or "").strip()
     if not text:
         return False
+    words = re.findall(r"[a-zA-Z']+", text.lower())
     if _bad_script(text, lang):
         return True
     folded = _fold(text)
@@ -6390,17 +6920,27 @@ def _bad_reply(reply: str, lang: str) -> bool:
     if lang == "en" and _AMH_STRICT.search(text):
         return True
     if lang in ("en", "am") and _NORDIC_LETTERS.search(text):
-        return True                      # Swedish/German text slipped in
-    words = re.findall(r"[a-zA-Z']+", text.lower())
+        return True                      # a foreign alphabet slipped in
+    if lang == "en" and not re.search(r"https?://|@\w+", text):
+        en_hits = _lang_hint(text, "en")
+        if _lang_of(text) not in ("en", "am"):
+            if en_hits == 0 or (len(words) >= 5
+                                and en_hits / max(1, len(words)) < 0.2):
+                return True              # identifies as another language
     if len(words) == 1:
         word = words[0]
         if word in _OK_ONE_WORD:
             return False
         if len(word) <= 3 or not re.search(r"[aeiouy]", word):
             return True
-    if lang not in ("en", "am") and len(words) >= 3:
-        if _lang_hint(text, lang) == 0 and _lang_of(text) == "en":
-            return True
+    if lang != "am" and len(words) >= 2:
+        det = _lang_of(text)
+        if det != lang and det in _LANG_NAME:
+            if det != "en" and _lang_hint(text, det) >= 1:
+                return True          # clearly written in another language
+            if (det == "en" and lang != "en" and len(words) >= 3
+                    and _lang_hint(text, lang) == 0):
+                return True          # should have been their language
     return False
 
 
@@ -7890,6 +8430,7 @@ def register(bot, get_worker, owner: int | list[int]) -> None:
     asyncio.create_task(attach())
     asyncio.create_task(style_bootstrap(get_worker))
     asyncio.create_task(peer_profile_loop(get_worker))
+    asyncio.create_task(rel_memory_loop(get_worker))
     asyncio.create_task(startup())
     log(f"registered: dm={'on' if SET.get('dm_enabled') else 'off'} "
         f"feed={'on' if SET.get('collect_enabled') else 'off'} "
