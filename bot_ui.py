@@ -116,6 +116,7 @@ def welcome_text() -> str:
 SESSIONS: dict[int, dict] = {}
 BUSY = False
 RUNNING: dict[int, dict] = {}      # uid -> state of the live job
+_SAFE_EDIT: list = [None]          # set by run(); lets module helpers edit
 LAST_JOB: dict[int, dict] = {}     # uid -> state of the last job
 JOBS: dict[int, list] = {}         # uid -> recent history rows
 VERIFY_CACHE: dict[int, dict] = {} # uid -> last on-demand check
@@ -460,6 +461,315 @@ async def show_jobs(event) -> None:
 
 async def show_settings(event) -> None:
     await event.respond(*settings_payload())
+
+
+# ------------------------------------------------------- command centre -----
+
+CMD_DESC = {
+    "ask": "ask about class, exams, assignments or the day",
+    "changes": "newest class posts from your real sources",
+    "today": "what happened today",
+    "yesterday": "what happened yesterday",
+    "schedule": "the week's schedule and exams",
+    "history": "the last five days",
+    "dm": "DM reply modes and per-person settings",
+    "drafts": "pending replies waiting for you",
+    "waiting": "people still waiting for an answer",
+    "ai": "assistant status and the master switches",
+    "style": "how replies sound",
+    "memory": "what the assistant keeps about you",
+    "feed": "feed status and switches",
+    "sources": "which channels and groups it reads",
+    "prefs": "topics the feed should look for",
+    "digest": "what was collected in the last day",
+    "discover": "scan public sources right now",
+    "topics": "topic health in your forum",
+    "checkin": "send the daily check-in to your DM",
+    "status": "mirror status and the current job",
+    "jobs": "recent mirror jobs",
+    "settings": "mirror defaults",
+    "mirror": "start a new mirror job",
+    "cancel": "stop the running job or clear a mode",
+    "reset": "clear this chat's history",
+    "remember": "save a fact for answers and drafts",
+    "forget": "remove a saved fact",
+    "help": "how the bot works",
+    "menu": "the main menu",
+}
+
+CMD_GROUPS = [
+    ("class", "📚", "Class", "exams, assignments, updates, schedule", [
+        ("❓", "Ask", "ask"),
+        ("🆕", "Changes", "changes"),
+        ("📅", "Today", "today"),
+        ("📆", "Yesterday", "yesterday"),
+        ("🗓", "Schedule", "schedule"),
+        ("🗂", "History", "history"),
+    ]),
+    ("dm", "💬", "DMs", "reply modes, drafts and memory", [
+        ("✉️", "DM modes", "dm"),
+        ("📥", "Drafts", "drafts"),
+        ("⏳", "Waiting", "waiting"),
+        ("🤖", "Assistant", "ai"),
+        ("🗣", "Style", "style"),
+        ("🧠", "Memory", "memory"),
+    ]),
+    ("feed", "📡", "Feed", "sources, preferences and discovery", [
+        ("📡", "Feed status", "feed"),
+        ("📚", "Sources", "sources"),
+        ("⚙️", "Preferences", "prefs"),
+        ("📊", "Digest", "digest"),
+        ("🔎", "Discover", "discover"),
+        ("🗂", "Topics", "topics"),
+        ("☀️", "Check-in", "checkin"),
+    ]),
+    ("system", "⚙️", "System", "mirror jobs, settings and this chat", [
+        ("📊", "Status", "status"),
+        ("🧾", "Jobs", "jobs"),
+        ("⚙️", "Settings", "settings"),
+        ("⚡", "Mirror", "mirror"),
+        ("✖️", "Cancel", "cancel"),
+        ("🔄", "Reset chat", "reset"),
+        ("🧠", "Remember", "remember"),
+        ("🗑", "Forget", "forget"),
+        ("❓", "Help", "help"),
+        ("🏠", "Menu", "menu"),
+    ]),
+]
+
+
+def commands_home_text() -> str:
+    rows = [f"{icon} **{title}** — {desc}"
+            for _gid, icon, title, desc, _cmds in CMD_GROUPS]
+    return ui.card("🧭 **Commands**", rows,
+                   "Tap a group to open it · every command has buttons")
+
+
+def commands_home_buttons():
+    return [
+        [Button.inline("📚 Class", b"cmd:grp:class"),
+         Button.inline("💬 DMs", b"cmd:grp:dm")],
+        [Button.inline("📡 Feed", b"cmd:grp:feed"),
+         Button.inline("⚙️ System", b"cmd:grp:system")],
+        [Button.inline("📊 Status", b"cmd:run:status"),
+         Button.inline("❓ Help", b"cmd:run:help")],
+        [Button.inline("🏠 Menu", b"menu:home")],
+    ]
+
+
+def commands_group(gid: str):
+    group = next((g for g in CMD_GROUPS if g[0] == gid), None)
+    if group is None:
+        return commands_home_text(), commands_home_buttons()
+    _gid, icon, title, desc, cmds = group
+    lines = [f"**{cmd}** — {CMD_DESC.get(cmd, '')}"
+             for _i, _n, cmd in cmds]
+    buttons, row = [], []
+    for _icon, name, cmd in cmds:
+        row.append(Button.inline(f"{_icon} {name}", f"cmd:run:{cmd}".encode()))
+        if len(row) == 2:
+            buttons.append(row)
+            row = []
+    if row:
+        buttons.append(row)
+    buttons.append([Button.inline("⬅️ Commands", b"cmd:home"),
+                    Button.inline("🏠 Menu", b"menu:home")])
+    return ui.card(f"{icon} **{title}**", lines,
+                   f"{desc} · tap a command below"), buttons
+
+
+class _CbProxy:
+    """Callback event that answers like a message, so handlers can edit."""
+
+    def __init__(self, event):
+        self._event = event
+        self.client = event.client
+        self.sender_id = event.sender_id
+        self.chat_id = getattr(event, "chat_id", None)
+
+    async def respond(self, text, buttons=None):
+        await safe_edit(self._event, text, buttons=buttons)
+        return self._event
+
+    async def edit(self, *a, **k):
+        return await self._event.edit(*a, **k)
+
+
+async def run_command_button(event, name: str) -> None:
+    """Run one command from the command centre, rendered as a card."""
+    uid = event.sender_id or 0
+
+    async def safe_edit(ev, text, buttons=None):
+        fn = _SAFE_EDIT[0]
+        if fn is not None:
+            return await fn(ev, text, buttons=buttons)
+        try:
+            return await ev.edit(text, buttons=buttons)
+        except Exception:
+            return None
+    back = [[Button.inline("⬅️ Commands", b"cmd:home"),
+             Button.inline("🏠 Menu", b"menu:home")]]
+
+    if name == "ask":
+        await safe_edit(event, assistant.ask_card(), buttons=assistant.ask_buttons())
+        return
+    if name == "changes":
+        await safe_edit(event, assistant.class_changes_card(7),
+                        buttons=[[Button.inline("🗓 Schedule", b"cmd:run:schedule"),
+                                  Button.inline("📅 Today", b"cmd:run:today")],
+                                 [Button.inline("⬅️ Commands", b"cmd:home")]])
+        return
+    if name in ("today", "yesterday"):
+        off = 0 if name == "today" else 1
+        await safe_edit(event, assistant.day_card(off),
+                        buttons=[[Button.inline("📅 Today", b"cmd:run:today"),
+                                  Button.inline("📅 Yesterday", b"cmd:run:yesterday")],
+                                 [Button.inline("🗂 History", b"cmd:run:history"),
+                                  Button.inline("⬅️ Commands", b"cmd:home")]])
+        return
+    if name == "history":
+        await safe_edit(event, assistant.history_card(), buttons=[
+            [Button.inline("📅 Today", b"cmd:run:today"),
+             Button.inline("📅 Yesterday", b"cmd:run:yesterday")],
+            [Button.inline("⬅️ Commands", b"cmd:home"),
+             Button.inline("🏠 Menu", b"menu:home")]])
+        return
+    if name == "schedule":
+        await safe_edit(event, assistant.schedule_card(dt.date.today()), buttons=[
+            [Button.inline("📚 Class today", b"ask:class:0"),
+             Button.inline("📚 Class tomorrow", b"ask:class:1")],
+            [Button.inline("🗓 Tomorrow", b"ask:sched:1"),
+             Button.inline("⬅️ Commands", b"cmd:home")]])
+        return
+    if name == "dm":
+        await safe_edit(event, assistant.dm_card(), buttons=assistant.dm_buttons())
+        return
+    if name == "drafts":
+        await safe_edit(event, assistant.drafts_card(),
+                        buttons=assistant.drafts_buttons())
+        return
+    if name == "waiting":
+        await safe_edit(event, assistant.waiting_card(),
+                        buttons=assistant.drafts_buttons())
+        return
+    if name in ("ai", "feed"):
+        await safe_edit(event, assistant.status_card(),
+                        buttons=assistant.kb_status())
+        return
+    if name == "style":
+        await safe_edit(event, assistant.style_card(),
+                        buttons=assistant.style_buttons())
+        return
+    if name == "memory":
+        await safe_edit(event, assistant.memory_card(),
+                        buttons=assistant.memory_buttons())
+        return
+    if name == "sources":
+        await safe_edit(event, assistant.sources_card(), buttons=[
+            [Button.inline("🔎 Discover", b"cmd:run:discover"),
+             Button.inline("⚙️ Preferences", b"cmd:run:prefs")],
+            [Button.inline("⬅️ Commands", b"cmd:home")]])
+        return
+    if name == "prefs":
+        await safe_edit(event, assistant.prefs_card(), buttons=[
+            [Button.inline("📚 Sources", b"cmd:run:sources"),
+             Button.inline("📊 Digest", b"cmd:run:digest")],
+            [Button.inline("⬅️ Commands", b"cmd:home")]])
+        return
+    if name == "digest":
+        await safe_edit(event, assistant.digest_text(), buttons=[
+            [Button.inline("🔄 Refresh", b"cmd:run:digest"),
+             Button.inline("📡 Feed", b"cmd:run:feed")],
+            [Button.inline("⬅️ Commands", b"cmd:home")]])
+        return
+    if name == "topics":
+        await safe_edit(event, assistant.topics_card(), buttons=[
+            [Button.inline("🔎 Discover", b"as:discover"),
+             Button.inline("📚 Sources", b"cmd:run:sources")],
+            [Button.inline("⬅️ Commands", b"cmd:home")]])
+        return
+    if name == "reset":
+        await safe_edit(event, ui.card("🔄 **Reset conversation**", [
+            "This clears our chat history. Memories, schedule, drafts and the "
+            "feed are untouched."]),
+            buttons=[[Button.inline("✅ Clear history", b"sty:resetok")],
+                     [Button.inline("⬅️ Commands", b"cmd:home")]])
+        return
+    if name == "remember":
+        await safe_edit(event, ui.card("🧠 **Remember**", [
+            "Send `/remember <fact>` and I keep it in mind.",
+            "Example: `/remember I prefer remote ML internships in Europe`",
+        ], "It shapes answers, drafted replies and daily briefs."),
+            buttons=[[Button.inline("🧠 Memory", b"cmd:run:memory")],
+                     [Button.inline("⬅️ Commands", b"cmd:home")]])
+        return
+    if name == "forget":
+        await safe_edit(event, ui.card("🗑 **Forget**", [
+            "Send `/forget <text>` to remove one fact, or `/forget all`.",
+            "`/memory` lists everything first.",
+        ], "Only saved facts are touched — nothing else is deleted."),
+            buttons=[[Button.inline("🧠 Memory", b"cmd:run:memory")],
+                     [Button.inline("⬅️ Commands", b"cmd:home")]])
+        return
+    if name == "help":
+        await safe_edit(event, ui.help_card(), buttons=ui.kb_help())
+        return
+    if name == "menu":
+        await safe_edit(event, welcome_text(), buttons=ui.kb_main(BUSY))
+        return
+    if name == "status":
+        text, buttons = status_payload(uid)
+        await safe_edit(event, text, buttons=list(buttons) + back)
+        return
+    if name == "jobs":
+        text, buttons = jobs_payload(uid)
+        await safe_edit(event, text, buttons=list(buttons) + back)
+        return
+    if name == "settings":
+        text, buttons = settings_payload()
+        await safe_edit(event, text, buttons=list(buttons) + back)
+        return
+    if name == "discover":
+        await event.answer("Scanning now…")
+        asyncio.create_task(assistant.discover_report(
+            event.client, WORKER, uid, force=True))
+        await safe_edit(event, ui.card("🔎 **Discovery started**", [
+            "Reading free public sources now.",
+            "Best finds land in the feed topics; a report comes here."],
+            "Nothing is posted twice."), buttons=back)
+        return
+    if name == "checkin":
+        await event.answer("Sending…")
+        await assistant.post_checkin(WORKER, event.client)
+        await safe_edit(event, ui.card("☀️ **Check-in**", [
+            "Sent to your DM with the bot." if WORKER
+            else "No linked account yet — link your account first."],
+            "`/today` shows what is happening."), buttons=back)
+        return
+    if name == "mirror":
+        await event.answer()
+        await ask_start(_CbProxy(event))
+        return
+    if name == "cancel":
+        await event.answer("Cancelled")
+        cancel_countdown(uid)
+        SESSIONS.pop(uid, None)
+        assistant.EDITING.pop(uid, None)
+        assistant.clear_ask(uid)
+        if BUSY and RUNNING.get(uid) is not None:
+            RUNNING[uid]["stop"] = True
+            msg = "Stopping after the current post — delivered posts are kept."
+        else:
+            msg = "Nothing is running. Modes cleared."
+        await safe_edit(event, ui.card("✖️ **Cancelled**", [msg],
+                                       "Anything already delivered stays."),
+                        buttons=back)
+        return
+    # fallback: route through the assistant command handler
+    proxy = _CbProxy(event)
+    if not await assistant.command(proxy, f"/{name}", []):
+        await safe_edit(event, commands_home_text(),
+                        buttons=commands_home_buttons())
 
 
 LINK_RE = re.compile(r"^(https?://)?(www\.)?(t\.me|telegram\.me|telegram\.dog|tx\.me)/", re.I)
@@ -1911,11 +2221,15 @@ def main() -> None:
         if cmd == "/help":
             await event.respond(ui.help_card(), buttons=ui.kb_help())
             return
+        if cmd in ("/commands", "/cmds", "/cmd"):
+            await event.respond(commands_home_text(),
+                                buttons=commands_home_buttons())
+            return
         if cmd in ("/ai", "/assistant", "/feed", "/sources", "/prefs", "/digest",
-                   "/style", "/memory", "/remember", "/forget", "/reset",
-                   "/drafts", "/today", "/yesterday", "/history", "/schedule",
-                   "/discover", "/scan", "/checkin", "/topics", "/changes",
-                   "/dm"):
+                   "/style", "/voice", "/memory", "/remember", "/forget",
+                   "/reset", "/drafts", "/today", "/yesterday", "/history",
+                   "/schedule", "/discover", "/scan", "/checkin", "/topics",
+                   "/changes", "/dm", "/waiting", "/unanswered"):
             if await assistant.command(event, cmd, text.split()[1:]):
                 return
         if cmd == "/menu":
@@ -2079,6 +2393,8 @@ def main() -> None:
                 print(f"[ui] edit failed: {type(e).__name__}: {e}", flush=True)
             return None
 
+    _SAFE_EDIT[0] = safe_edit
+
     @client.on(events.CallbackQuery)
     async def on_button(event):
         uid = event.sender_id or 0
@@ -2086,6 +2402,19 @@ def main() -> None:
             await event.answer("Not authorized", alert=True)
             return
         data = event.data.decode()
+        if data.startswith("cmd:"):
+            parts = data.split(":")
+            if len(parts) == 2 and parts[1] == "home":
+                await safe_edit(event, commands_home_text(),
+                                buttons=commands_home_buttons())
+                return
+            if len(parts) == 3 and parts[1] == "grp":
+                text, buttons = commands_group(parts[2])
+                await safe_edit(event, text, buttons=buttons)
+                return
+            if len(parts) == 3 and parts[1] == "run":
+                await run_command_button(event, parts[2])
+                return
         if assistant.claims_cb(data):
             await assistant.handle_cb(event, event.client, WORKER, uid)
             return

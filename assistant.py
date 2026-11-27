@@ -3543,6 +3543,8 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
         "simply him typing on his phone. Never confuse the two."
     )
     lang = _lang_of(text)
+    if lang not in _ALLOWED_REPLY_LANGS:
+        lang = "en"                      # English or his Amharic mix only
     named = _called_by_name(text)
     actually_known = _known_peer(peer)
     known = actually_known or named
@@ -3714,7 +3716,12 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
         "they ask; do not narrate what you are doing and never change the "
         "subject to yourself. After a short ack like 'k', 'ok', 'lol' or "
         "'nice', do not start a new thread, do not ask 'what's up' and do "
-        "not fill the silence — a word or a small reaction is enough. They "
+        "not fill the silence — a word or a small reaction is enough. "
+        "Never echo their greeting or greet twice: when they only say hi, "
+        "answer briefly and move it forward with one concrete thing, or a "
+        "dry 'what do you want'. If the chat stalls on 'nothing' or 'good', "
+        "do not ask 'what's up' again — make a statement, tease them, or ask "
+        "one specific thing. They "
         "are not your student: if they ask a textbook question ('explain X', "
         "'what is Y', 'write code'), do not turn into a tutor. React like a "
         "classmate: a short offhand answer or a dry 'why, is that for the "
@@ -3772,6 +3779,9 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
         "Never tell them to stop using their language, never complain about "
         "it, and never refuse to answer in it. Answer in their language and "
         "answer what they actually asked. "
+        "Only English or his Amharic-in-Latin mix is allowed. Never switch "
+        "to Polish, Spanish, Indonesian, Dutch, French or any other "
+        "language, even if you can — nobody here texts like that. "
         "You are in a relationship and you stay loyal: you do not accept "
         "romantic or sexual advances, you do not agree to dates, you do not "
         "send anything sexual and you do not promise anything romantic. HOW "
@@ -4025,6 +4035,12 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
         reply = _pick_line(_FAKE_APOLOGY_BACK.get(lang,
                                                   _FAKE_APOLOGY_BACK["en"]),
                            avoids)
+        react, gif = "", ""
+    # A greeting is not an invitation to echo the same greeting again.
+    if reply and _pure_greet(text) and _pure_greet(reply):
+        log(f"echoed greeting: {reply!r} — moving it on")
+        pool = _GREET_ADVANCE_KNOWN if known else _GREET_ADVANCE
+        reply = _pick_line(pool.get(lang, pool["en"]), avoids)
         react, gif = "", ""
     # A greeting is not an invitation to announce your day or start a topic.
     if (reply and _OPENER_IN.search(text)
@@ -4934,13 +4950,14 @@ async def _flush_peer_locked(bot, worker, owners, p: str) -> None:
             "order by ts desc limit 1", (p,)).fetchone()
         previous = existing[3] if existing else ""
         context = _merge_incoming(previous, combined) if previous else combined
+        recent = recent_replies(p, 20)
         if mode == "notify":
             info = {"reply": "", "why": "notify only"}
         else:
             try:
                 async with _flush_sem():
                     info = await asyncio.wait_for(
-                        make_reply(context, mode, p), 50)
+                        make_reply(context, mode, p, avoid=recent), 50)
             except asyncio.TimeoutError:
                 log(f"dm reply timeout: {p}")
                 info = {"reply": "one sec, let me get back to you",
@@ -6230,6 +6247,23 @@ def digest_text() -> str:
     ], "`/ai` opens the assistant card.")
 
 
+def _home_buttons():
+    return [[Button.inline("🏠 Menu", b"menu:home")]]
+
+
+def _sources_buttons():
+    return [[Button.inline("🔎 Discover now", b"as:discover"),
+             Button.inline("⚙️ Preferences", b"cmd:run:prefs")],
+            [Button.inline("🏠 Menu", b"menu:home")]]
+
+
+def _day_buttons():
+    return [[Button.inline("📅 Today", b"hist:0"),
+             Button.inline("📅 Yesterday", b"hist:1")],
+            [Button.inline("🗂 5 days", b"hist:all"),
+             Button.inline("🏠 Menu", b"menu:home")]]
+
+
 async def command(event, cmd: str, args: list[str]) -> bool:
     """Handle /ai, /feed, /sources, /prefs, /digest. True = handled."""
     bot = event.client
@@ -6301,14 +6335,22 @@ async def command(event, cmd: str, args: list[str]) -> bool:
         return True
 
     if cmd == "/topics":
-        await event.respond(topics_card())
+        await event.respond(
+            topics_card(),
+            buttons=[[Button.inline("🔎 Discover now", b"as:discover"),
+                      Button.inline("📚 Sources", b"as:sources")],
+                     [Button.inline("🏠 Menu", b"menu:home")]])
         return True
 
     if cmd == "/changes":
         days = 7
         if args and args[0].isdigit():
             days = max(1, min(60, int(args[0])))
-        await event.respond(class_changes_card(days))
+        await event.respond(
+            class_changes_card(days),
+            buttons=[[Button.inline("❓ Ask about class", b"menu:ask"),
+                      Button.inline("🗓 Schedule", b"menu:schedule")],
+                     [Button.inline("🏠 Menu", b"menu:home")]])
         return True
 
     if cmd == "/dm":
@@ -6452,20 +6494,28 @@ async def command(event, cmd: str, args: list[str]) -> bool:
             await event.respond("No linked account yet — the feed needs one.")
             return True
         asyncio.create_task(discover_report(bot, worker, uid, force=True))
-        await event.respond("🔎 Looking for fresh material now — I will report "
-                            "here and post the best items as @"
-                            f"{BOT_USERNAME}.")
+        await event.respond(
+            "🔎 Looking for fresh material now — I will report here and post "
+            f"the best items as @{BOT_USERNAME}.",
+            buttons=[[Button.inline("📚 Sources", b"as:sources"),
+                      Button.inline("🏠 Menu", b"menu:home")]])
         return True
 
     if cmd == "/checkin":
         await post_checkin(WORKER[0], bot)
-        await event.respond("☀️ Sent your check-in to your DM with the bot."
-                            if WORKER[0] else "No linked account yet.")
+        await event.respond(
+            "☀️ Sent your check-in to your DM with the bot."
+            if WORKER[0] else "No linked account yet.",
+            buttons=[[Button.inline("🏠 Menu", b"menu:home")]])
         return True
 
     if cmd == "/sources":
         if not args or args[0] in ("list", "ls"):
-            await event.respond(sources_card())
+            await event.respond(
+                sources_card(),
+                buttons=[[Button.inline("🔎 Discover now", b"as:discover"),
+                          Button.inline("⚙️ Preferences", b"cmd:run:prefs")],
+                         [Button.inline("🏠 Menu", b"menu:home")]])
             return True
         action, ref = args[0], (args[1] if len(args) > 1 else "")
         rest = [a.lower() for a in args[2:]]
@@ -6490,21 +6540,33 @@ async def command(event, cmd: str, args: list[str]) -> bool:
                     db().execute("update sources set topic=? where ref=?",
                                  (topics.get("class"), ref))
                     db().commit()
-            await event.respond(sources_card())
+            await event.respond(
+                sources_card(),
+                buttons=[[Button.inline("🔎 Discover now", b"as:discover"),
+                          Button.inline("⚙️ Preferences", b"cmd:run:prefs")],
+                         [Button.inline("🏠 Menu", b"menu:home")]])
             return True
         if action == "mode" and ref and mode:
             db().execute("update sources set mode=? where ref=?", (mode, ref))
             db().commit()
-            await event.respond(sources_card())
+            await event.respond(
+                sources_card(),
+                buttons=[[Button.inline("🔎 Discover now", b"as:discover"),
+                          Button.inline("⚙️ Preferences", b"cmd:run:prefs")],
+                         [Button.inline("🏠 Menu", b"menu:home")]])
             return True
         if action == "remove" and ref:
             db().execute("delete from sources where ref=?", (ref,))
             db().commit()
             SET["sources"] = [r[0] for r in db().execute("select ref from sources")]
             save()
-            await event.respond(sources_card())
+            await event.respond(
+                sources_card(),
+                buttons=[[Button.inline("🔎 Discover now", b"as:discover"),
+                          Button.inline("⚙️ Preferences", b"cmd:run:prefs")],
+                         [Button.inline("🏠 Menu", b"menu:home")]])
             return True
-        await event.respond(sources_card())
+        await event.respond(sources_card(), buttons=_sources_buttons())
         return True
 
     if cmd == "/prefs":
@@ -6519,11 +6581,19 @@ async def command(event, cmd: str, args: list[str]) -> bool:
             else:
                 prefs[cat] = [w for w in target if w not in words]
             save()
-        await event.respond(prefs_card())
+        await event.respond(
+            prefs_card(),
+            buttons=[[Button.inline("📚 Sources", b"cmd:run:sources"),
+                      Button.inline("📊 Digest", b"cmd:run:digest")],
+                     [Button.inline("🏠 Menu", b"menu:home")]])
         return True
 
     if cmd == "/digest":
-        await event.respond(digest_text())
+        await event.respond(
+            digest_text(),
+            buttons=[[Button.inline("🔄 Refresh", b"cmd:run:digest"),
+                      Button.inline("📡 Feed", b"cmd:run:feed")],
+                     [Button.inline("🏠 Menu", b"menu:home")]])
         return True
 
     if cmd in ("/style", "/voice"):
@@ -6543,12 +6613,19 @@ async def command(event, cmd: str, args: list[str]) -> bool:
             db().execute("delete from meta where k in "
                          "('style_profile','style_stats','style_learn_date')")
             db().commit()
-            await event.respond(voice_card())
+            await event.respond(voice_card(),
+                                buttons=[[Button.inline("🎛 Settings",
+                                                        b"cmd:run:style")],
+                                         [Button.inline("🏠 Menu",
+                                                        b"menu:home")]])
             return True
         if sub in ("settings", "ui", "tone"):
             await event.respond(style_card(), buttons=style_buttons())
             return True
-        await event.respond(voice_card())
+        await event.respond(voice_card(),
+                            buttons=[[Button.inline("🎛 Settings",
+                                                    b"cmd:run:style")],
+                                     [Button.inline("🏠 Menu", b"menu:home")]])
         return True
 
     if cmd == "/schedule":
@@ -6567,15 +6644,18 @@ async def command(event, cmd: str, args: list[str]) -> bool:
         return True
 
     if cmd == "/today":
-        await event.respond(day_card(0))
+        await event.respond(day_card(0), buttons=_day_buttons())
         return True
 
     if cmd == "/yesterday":
-        await event.respond(day_card(1))
+        await event.respond(day_card(1), buttons=_day_buttons())
         return True
 
     if cmd == "/history":
-        await event.respond(history_card())
+        await event.respond(history_card(),
+                            buttons=[[Button.inline("📅 Today", b"hist:0"),
+                                      Button.inline("📅 Yesterday", b"hist:1")],
+                                     [Button.inline("🏠 Menu", b"menu:home")]])
         return True
 
     if cmd == "/memory":
@@ -6588,13 +6668,17 @@ async def command(event, cmd: str, args: list[str]) -> bool:
             await event.respond(ui.card("🧠 **Remember**", [
                 "Send `/remember <fact>` and I keep it in mind.",
                 "Example: `/remember I prefer remote ML internships in Europe`",
-            ], "It shapes my answers, drafted replies and daily briefs."))
+            ], "It shapes my answers, drafted replies and daily briefs."),
+                buttons=[[Button.inline("🧠 Memory", b"cmd:run:memory"),
+                          Button.inline("🏠 Menu", b"menu:home")]])
             return True
         added = memory_add(fact)
         await event.respond(ui.card(
             "🧠 **Saved**" if added else "🧠 **Already known**",
             [f"• {ui.clip(fact, 180)}"],
-            "Use `/memory` to review or `/forget <text>` to remove."))
+            "Use `/memory` to review or `/forget <text>` to remove."),
+            buttons=[[Button.inline("🧠 Memory", b"cmd:run:memory"),
+                      Button.inline("🏠 Menu", b"menu:home")]])
         return True
 
     if cmd == "/forget":
@@ -6611,7 +6695,10 @@ async def command(event, cmd: str, args: list[str]) -> bool:
         db().commit()
         await event.respond(ui.card("🧠 **Forgotten**",
                                     [f"Removed {n} item(s)."],
-                                    "`/memory` shows what is left."))
+                                    "`/memory` shows what is left."),
+                            buttons=[[Button.inline("🧠 Memory",
+                                                    b"cmd:run:memory")],
+                                     [Button.inline("🏠 Menu", b"menu:home")]])
         return True
 
     if cmd == "/reset":
@@ -6665,14 +6752,50 @@ KIND_ICON = {"class": "📘", "exam": "📝", "midterm": "📝", "quiz": "❓",
              "assignment": "📌", "deadline": "⏰", "event": "📅",
              "cancel": "🚫"}
 
+_AGENDA_AMPM = re.compile(r"(?i)^\s*(a\.?m\.?|p\.?m\.?)\b")
+
+
+def _dedupe_rows(rows, date_i, time_i, title_i, note_i):
+    """Drop the same event parsed twice (e.g. 'Mid Exam' vs 'pm Mid Exam')."""
+    out = []
+    for row in rows:
+        date = str(row[date_i] or "") if date_i is not None else ""
+        tm = str(row[time_i] or "")
+        title = _AGENDA_AMPM.sub("", str(row[title_i] or "")).strip().lower()
+        note = " ".join(
+            re.sub(r"[^a-z0-9 ]", " ", str(row[note_i] or "").lower()).split())
+        dup = False
+        for old in out:
+            odate = str(old[date_i] or "") if date_i is not None else ""
+            if date != odate or str(old[time_i] or "") != tm:
+                continue
+            otitle = _AGENDA_AMPM.sub(
+                "", str(old[title_i] or "")).strip().lower()
+            onote = " ".join(
+                re.sub(r"[^a-z0-9 ]", " ", str(old[note_i] or "").lower()
+                       ).split())
+            if title and otitle and (title == otitle or title in otitle
+                                     or otitle in title):
+                dup = True
+                break
+            if (note and onote
+                    and difflib.SequenceMatcher(None, note[:140],
+                                                onote[:140]).ratio() >= 0.9):
+                dup = True
+                break
+        if not dup:
+            out.append(row)
+    return out
+
 
 def agenda_between(days: int = 8):
     today = dt.date.today()
     end = today + dt.timedelta(days=days)
-    return db().execute(
+    rows = db().execute(
         "select kind, course, title, date, time, note from agenda "
         "where date >= ? and date <= ? and status='active' "
         "order by date, time", (today.isoformat(), end.isoformat())).fetchall()
+    return _dedupe_rows(rows, 3, 4, 2, 5)
 
 
 def agenda_line(kind, course, title, tm, note) -> str:
@@ -6687,10 +6810,11 @@ def agenda_line(kind, course, title, tm, note) -> str:
 
 
 def agenda_on(day: dt.date):
-    return db().execute(
+    rows = db().execute(
         "select kind, course, title, time, note from agenda "
         "where date=? and status='active' order by time, kind",
         (day.isoformat(),)).fetchall()
+    return _dedupe_rows(rows, None, 3, 2, 4)
 
 
 DAY_WORDS = (("day after tomorrow", 2), ("tomorrow", 1), ("tmrw", 1),
@@ -7920,7 +8044,11 @@ def latest_finds_card() -> str:
 _AGENDA_GENERIC = {
     "exam", "exams", "midterm", "midterms", "mid", "quiz", "quizzes",
     "test", "tests", "final", "finals", "deadline", "deadlines",
-    "assignment", "assignments", "schedule", "timetable", "class",
+    "assignment", "assignments", "assign", "homework", "submission",
+    "submissions", "project", "projects", "presentation", "presentations",
+    "lab", "labs", "update", "updates", "news", "change", "changes",
+    "notice", "notices", "announcement", "announcements",
+    "schedule", "timetable", "class",
     "classes", "lecture", "lectures", "date", "dates", "day", "days",
     "when", "what", "which", "tell", "show", "give", "about", "the", "a",
     "an", "is", "are", "do", "does", "did", "we", "i", "you", "have",
@@ -7931,14 +8059,151 @@ _AGENDA_GENERIC = {
 }
 
 
+_CLASS_TYPOS = {
+    "assnemets": "assignments", "assnemts": "assignments",
+    "asignments": "assignments", "assigments": "assignments",
+    "assigenments": "assignments", "assignement": "assignment",
+    "assigment": "assignment", "assigmnet": "assignment",
+    "updage": "update", "updte": "update", "updat": "update",
+    "upadte": "update", "updates": "updates",
+    "exma": "exam", "exmas": "exams", "exm": "exam", "exan": "exam",
+    "shedule": "schedule", "schedual": "schedule", "schedul": "schedule",
+    "wireles": "wireless", "wreless": "wireless", "wirelss": "wireless",
+    "netwroking": "networking", "netwoking": "networking",
+    "moblie": "mobile", "moble": "mobile", "frmal": "formal",
+    "fromal": "formal", "deadlin": "deadline", "dealine": "deadline",
+    "quize": "quiz", "quizes": "quizzes", "miderm": "midterm",
+    "ther": "there", "teh": "the", "adn": "and", "abuot": "about",
+    "whn": "when", "wat": "what", "hw": "how",
+}
+
+
+def _fix_class_typos(text: str) -> str:
+    """Correct the misspellings people actually type about class."""
+    def repl(m):
+        word = m.group(0)
+        return _CLASS_TYPOS.get(word.lower(), word)
+
+    return re.sub(r"[A-Za-z]{2,}", repl, text or "")
+
+
+def _agenda_cats(term: str) -> list[str]:
+    t = _fix_class_typos((term or "").lower())
+    cats = []
+    if re.search(r"\b(exams?|mid|midterm|finals?|quiz(?:zes)?|tests?)\b", t):
+        cats.append("exam")
+    if re.search(r"\b(assign(?:ment)?s?|homework|deadlines?|submit|"
+                 r"submission|projects?|presentations?|labs?)\b", t):
+        cats.append("assignment")
+    if re.search(r"\b(updates?|news|changes?|notices?|announcements?|"
+                 r"class(?:es)?|lectures?|schedule|timetable)\b", t):
+        cats.append("update")
+    return cats
+
+
 def _agenda_terms(term: str) -> list[str]:
-    words = re.findall(r"[a-z][a-z0-9+#.]{2,}", (term or "").lower())
+    fixed = _fix_class_typos(term)
+    words = re.findall(r"[a-z][a-z0-9+#.]{2,}", fixed.lower())
     return [w for w in words if w not in _AGENDA_GENERIC]
+
+
+def _agenda_line(row) -> str:
+    kind, course, title, date, tm, note = row
+    d = dt.date.fromisoformat(date)
+    return (f"**{d:%a %d %b}** · {ui.clip(tm or 'time TBA', 16)}\n"
+            f"{ui.clip(title or course or kind, 90)}"
+            + (f"\n{ui.clip(note, 110)}" if note else ""))
+
+
+_ASSIGN_TOPIC = re.compile(
+    r"(?i)(announcement|notice|instructor|section|official|aau cs)")
+_ASSIGN_REAL = re.compile(
+    r"(?i)\b(submi(?:t|ssion)|resubmi(?:t|ssion)|deadline|due|"
+    r"assignment|homework)\b")
+_ASSIGN_WHEN = re.compile(
+    r"(?i)\b(by|before|until|due|deadline|midnight|today|tomorrow|"
+    r"mon(?:day)?|tue(?:sday)?|wed(?:nesday)?|thu(?:rsday)?|"
+    r"fri(?:day)?|sat(?:urday)?|sun(?:day)?|"
+    r"jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|"
+    r"jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|"
+    r"dec(?:ember)?|\d{1,2}[:/.-]\d{1,2})\b")
+_ASSIGN_JUNK = re.compile(
+    r"(?i)(password|username|credentials|google sheet|advisor|"
+    r"assigned (?:their|advisor)|are we|does anyone|is there|"
+    r"anyone recall|recall what|\?)")
+
+
+def _assignment_posts(limit: int = 4) -> list[str]:
+    """Only official assignment/deadline notices — never chatter or logins."""
+    rows = db().execute(
+        "select topic_name, text, link, ts from class_knowledge "
+        "where lower(text) like '%assign%' or lower(text) like '%deadline%' "
+        "or lower(text) like '%submi%' order by ts desc limit 60").fetchall()
+    seen, out = set(), []
+    for topic, text, link, ts in rows:
+        body = " ".join((text or "").split())
+        if not body or _ASSIGN_JUNK.search(body):
+            continue
+        if not _ASSIGN_TOPIC.search(topic or ""):
+            continue
+        if not (_ASSIGN_REAL.search(body) and _ASSIGN_WHEN.search(body)):
+            continue
+        key = body.lower()[:80]
+        if key in seen:
+            continue
+        seen.add(key)
+        when = dt.datetime.fromtimestamp(ts).strftime("%a %d %b")
+        out.append(f"**{when}** · {ui.clip(body, 130)}"
+                   + (f"\n🔗 {link}" if link else ""))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _agenda_cat_card(cats: list[str], term: str = "") -> str:
+    """Answer a whole category (exams, assignments, updates), not one word."""
+    if "update" in cats and "exam" not in cats and "assignment" not in cats:
+        return class_changes_card(7)
+    today = dt.date.today().isoformat()
+    rows = db().execute(
+        "select kind, course, title, date, time, note from agenda "
+        "where status='active' and date >= ? "
+        "order by date, coalesce(time,'') limit 40", (today,)).fetchall()
+    rows = _dedupe_rows(rows, 3, 4, 2, 5)
+    exam_re = re.compile(r"(?i)\b(exams?|mid|midterm|finals?|quiz(?:zes)?|"
+                         r"tests?)\b")
+
+    def blob(row) -> str:
+        return " ".join(str(x or "") for x in row)
+
+    out = []
+    if "exam" in cats:
+        found = [r for r in rows if exam_re.search(blob(r))]
+        out.append("📝 **Exams**")
+        out.extend(_agenda_line(r) for r in found[:6])
+        if not found:
+            out.append("No confirmed exam yet — nothing is guessed.")
+    if "assignment" in cats:
+        found = [r for r in rows if r[0] in ("deadline", "assignment")]
+        out.append("📚 **Assignments**")
+        out.extend(_agenda_line(r) for r in found[:5])
+        if not found:
+            posts = _assignment_posts(4)
+            if posts:
+                out.extend(posts)
+            else:
+                out.append("No confirmed assignment yet — nothing is guessed.")
+    return ui.card("🔎 **Exams & assignments**", out[:12],
+                   "Read from your real class posts — never guessed")
 
 
 def agenda_search_card(term: str) -> str:
     today = dt.date.today().isoformat()
+    term = _fix_class_typos(term)
+    cats = _agenda_cats(term)
     words = _agenda_terms(term)
+    if cats and not words:
+        return _agenda_cat_card(cats, term)
     generic = "deadline" if "deadline" in (term or "").lower() else (
         "assignment" if "assignment" in (term or "").lower() else
         "quiz" if "quiz" in (term or "").lower() else "exam")
@@ -7947,6 +8212,7 @@ def agenda_search_card(term: str) -> str:
         "where status='active' and date >= ? "
         "order by date, coalesce(time,'') limit 40",
         (today,)).fetchall()
+    rows = _dedupe_rows(rows, 3, 4, 2, 5)
 
     def blob(row) -> str:
         return " ".join(str(x or "") for x in row).lower()
@@ -8618,6 +8884,7 @@ _AI_ACCUSE_RE = re.compile(
     r"response|assistant)\b|"
     r"\b(helpful|nice|good|smart)\s+(chatbot|assistant|bot|ai)\b|"
     r"\b(chatbot|assistant)\b|"
+    r"\b(bot|ai)\b.{0,16}\b(new|nw|nesh|neh)\b|"
     r"\bpossessed by (ai|a bot|a robot)\b|"
     r"\b(ai|bot)\b.{0,12}\b(talking|texting|replying)\b)")
 
@@ -8625,9 +8892,10 @@ _AI_DENY = {
     "en": ["what? no, it's just me",
            "bro come on, it's my account",
            "haha i wish, that's just how i text",
+           "bot? learn some english before you talk",
            "tf? no, it's me typing"],
     "am": ["haha min? ene nw", "aye, ene nw yene account",
-           "min alesh? ene nw"],
+           "min alesh? ene nw", "bot? learn some english before you talk"],
     "om": ["haha maal? ani nan", "lakki, ani nan"],
 }
 _AI_CONFIRM = re.compile(
@@ -8684,6 +8952,41 @@ _FILLER_BACK = {
            "what"],
     "am": ["min alesh", "telegnaw", "min new"],
     "om": ["maal jette", "dubbadhu"],
+}
+# Greeting-only messages are compared by words, not by punctuation, so
+# "hey, what's up man" and "morning, what's up" both count as echoes.
+_GREET_CORE = {
+    "hey", "hi", "hello", "yo", "yoo", "yow", "sup", "wassup", "halo",
+    "hola", "selam", "salam", "morning", "afternoon", "evening", "night",
+    "abet", "aye", "ee", "good", "whats", "what's", "up", "nothing",
+    "much", "man", "bro", "dude", "there", "pal", "mate", "fine",
+}
+_GREET_MARK = {
+    "hey", "hi", "hello", "yo", "yoo", "yow", "sup", "wassup", "halo",
+    "hola", "selam", "salam", "morning", "afternoon", "evening", "abet",
+    "aye", "ee", "whats", "what's",
+}
+
+
+def _greet_words(text: str) -> set[str]:
+    return set(re.findall(r"[a-z']+", _fold(text or "")))
+
+
+def _pure_greet(text: str) -> bool:
+    """True when a message is only a greeting, ignoring punctuation/case."""
+    words = _greet_words(text)
+    return bool(words) and words <= _GREET_CORE and bool(words & _GREET_MARK)
+_GREET_ADVANCE = {
+    "en": ["hey, how's your day going", "hey, what are you up to",
+           "hey, you good"],
+    "am": ["selam, endet neh", "dehna nw, ante?"],
+    "om": ["asalam, akkam jirta", "gaari, ati?"],
+}
+_GREET_ADVANCE_KNOWN = {
+    "en": ["morning, what do you want", "what do you want",
+           "you need something", "what's the move", "what's going on"],
+    "am": ["min alesh", "min new", "endet neh"],
+    "om": ["maal jette", "maal barbaadda", "akkam jirta"],
 }
 _IDENTITY_ASK = re.compile(
     r"(?i)^\s*((what|who)\s+(are|r)\s+(you|u)(\s+really)?\s*[?.!]*\s*$|"
@@ -8831,11 +9134,37 @@ _NORDIC_LETTERS = re.compile(
     r"\u011f\u0131\u015f\u0219\u021b\u0151\u0171]")
 
 
+_ALLOWED_REPLY_LANGS = {"en", "am", "om"}
+_FOREIGN_WORDS = re.compile(
+    r"(?i)\b(juga|dari|mana|nih|kamu|saya|tidak|yang|ini|itu|"
+    r"alles|goed|hier|czemu|późno|zdążysz|wszystkim|"
+    r"vaya|trabalengua|aqui|todo|bien|que tal|bonjour|merci|"
+    r"hola|gracias|come stai|ciao|wie geht|danke|obrigad|voce|você|"
+    r"estoy|eres|soy|tengo|usted)\b")
+
+
+def _foreign_reply(reply: str, lang: str) -> bool:
+    """True when a reply drifts into a language nobody here is using."""
+    text = (reply or "").strip()
+    if not text:
+        return False
+    det = _lang_of(text)
+    if det in _ALLOWED_REPLY_LANGS:
+        return False
+    if det == lang:
+        return False
+    if _FOREIGN_WORDS.search(text):
+        return True
+    return det in _LANG_NAME
+
+
 def _bad_reply(reply: str, lang: str) -> bool:
     """True when the text leaks the bot, gibberish, or the wrong language."""
     text = (reply or "").strip()
     if not text:
         return False
+    if _foreign_reply(reply, lang):
+        return True
     words = re.findall(r"[a-zA-Z']+", text.lower())
     if _bad_script(text, lang):
         return True
@@ -9833,7 +10162,7 @@ async def chat(worker, uid: int, text: str, event) -> None:
     body = " ".join(text.split())
 
     # small, deliberate shortcuts that keep the assistant predictable
-    low = body.lower()
+    low = _fix_class_typos(body.lower())
     if re.match(r"^(please\s+)?remember\b", low):
         fact = re.sub(r"^(please\s+)?remember(\s+that)?\s+", "", body,
                       flags=re.I).strip()
@@ -9850,6 +10179,14 @@ async def chat(worker, uid: int, text: str, event) -> None:
     if low in ("history", "show history", "activity", "my activity", "journal"):
         await event.respond(history_card(), buttons=[[Button.inline(
             "📅 Today", b"hist:0")], [Button.inline("📅 Yesterday", b"hist:1")]])
+        return
+    if (re.search(r"\b(updates?|news|changes?|notices?|announcements?)\b", low)
+            and re.search(r"\b(class(?:es)?|course|lecture|instructor|"
+                          r"group|section)\b", low)):
+        await event.respond(
+            class_changes_card(7),
+            buttons=[[Button.inline("🗓 Schedule", b"menu:schedule")],
+                     [Button.inline("🏠 Menu", b"menu:home")]])
         return
     if re.search(r"\b(what happened|what did i miss|recap|catch me up|"
                  r"what was going on|any update)\b", low):
@@ -9936,15 +10273,10 @@ async def chat(worker, uid: int, text: str, event) -> None:
         day = parse_day(low)
         await event.respond(schedule_card(day, focus_class=is_class))
         return
-    if (re.search(r"\b(exam|midterm|mid|quiz|test|assignment|deadline)\b",
-                  low)
+    if (re.search(r"\b(exam|exams|midterm|midterms|mid|quiz|test|"
+                  r"assignment|assignments|deadline)\b", low)
             and not has_day):
-        topics = _agenda_terms(low)[:3]
-        base = ("deadline" if "deadline" in low else
-                "assignment" if "assignment" in low else
-                "quiz" if "quiz" in low else "exam")
-        term = (" ".join(topics + [base])).strip() if topics else base
-        await event.respond(agenda_search_card(term),
+        await event.respond(agenda_search_card(low),
                             buttons=[[Button.inline("🗓 Schedule", b"menu:schedule")],
                                      [Button.inline("🏠 Menu", b"menu:home")]])
         return

@@ -119,7 +119,8 @@ def kb_main(busy: bool = False):
          Button.inline("🗂 Topics", b"as:health")],
         [Button.inline("✨ Assistant", b"menu:assistant"),
          Button.inline("⚙️ Settings", b"menu:settings")],
-        [Button.inline("❓ Help", b"menu:help")],
+        [Button.inline("🧭 Commands", b"cmd:home"),
+         Button.inline("❓ Help", b"menu:help")],
     ]
     return rows
 
@@ -164,14 +165,19 @@ def help_card() -> str:
         "📎 other and 🏫 campus. `/discover` scans now. `/topics` shows how "
         "each topic stays alive.\n\n"
         "**Commands**\n"
-        "`/menu` · `/start` · `/status` · `/settings` · `/topics` · `/dm` · "
-        "`/jobs` · `/discover` · `/checkin` · `/cancel` · `/help`"
+        "`/commands` opens the button menu · `/menu` · `/start` · `/status` · "
+        "`/settings` · `/ask` · `/changes` · `/today` · `/yesterday` · "
+        "`/schedule` · `/history` · `/dm` · `/drafts` · `/waiting` · "
+        "`/ai` · `/style` · `/memory` · `/feed` · `/sources` · `/prefs` · "
+        "`/digest` · `/discover` · `/topics` · `/checkin` · `/jobs` · "
+        "`/mirror` · `/cancel` · `/help`"
     )
 
 
 def kb_help():
-    return [[Button.inline("⚡ Start a mirror", b"menu:new"),
-             Button.inline("🏠 Menu", b"menu:home")]]
+    return [[Button.inline("🧭 Commands", b"cmd:home"),
+             Button.inline("⚡ Start a mirror", b"menu:new")],
+            [Button.inline("🏠 Menu", b"menu:home")]]
 
 
 def status_card(info: dict) -> str:

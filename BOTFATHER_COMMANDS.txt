@@ -1,0 +1,35 @@
+start - Open the main menu
+menu - Main menu with buttons
+commands - Interactive menu of every command
+help - How the bot works
+mirror - Start a new mirror job
+cancel - Stop the running job or clear a mode
+status - Mirror status and the current job
+jobs - Recent mirror jobs
+settings - Mirror defaults
+ask - Ask about class, exams, assignments or the day
+changes - Newest posts from your real class sources
+today - What happened today
+yesterday - What happened yesterday
+history - The last five days
+schedule - The week's schedule and exams
+dm - DM reply modes and per-person settings
+drafts - Pending replies waiting for you
+waiting - People still waiting for an answer
+ai - Assistant status and master switches
+assistant - Same as /ai
+style - How replies sound
+voice - Same as /style
+memory - What the assistant keeps about you
+remember - Save a fact for answers and drafts
+forget - Remove a saved fact
+reset - Clear this chat's history
+feed - Feed status and switches
+sources - Which channels and groups it reads
+prefs - Topics the feed should look for
+digest - What was collected in the last day
+discover - Scan public sources right now
+scan - Same as /discover
+topics - Topic health in your forum
+checkin - Send the daily check-in to your DM
+unanswered - Same as /waiting
