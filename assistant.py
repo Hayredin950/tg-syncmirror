@@ -7047,6 +7047,9 @@ _EXAM_STOP = {
     "good", "great", "opportunity", "chance", "practice", "technical",
     "knowledge", "skills", "ability", "understanding", "real", "world",
     "competition", "event", "session",
+    "am", "pm", "a.m", "p.m", "morning", "afternoon", "evening", "night",
+    "today", "tomorrow", "tonight", "monday", "tuesday", "wednesday",
+    "thursday", "friday", "saturday", "sunday",
 }
 
 
