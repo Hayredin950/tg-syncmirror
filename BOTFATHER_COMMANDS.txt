@@ -14,6 +14,8 @@ yesterday - What happened yesterday
 history - The last five days
 schedule - The week's schedule and exams
 dm - DM reply modes and per-person settings
+contacts - Every DM person grouped by reply mode
+people - Same as /contacts
 drafts - Pending replies waiting for you
 waiting - People still waiting for an answer
 ai - Assistant status and master switches

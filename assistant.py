@@ -6083,7 +6083,7 @@ def dm_mode_buttons(peer: str | None = None):
     pre = f"as:pm:{peer}:" if peer else "as:dmode:"
     rows = [
         [Button.inline("📝 Draft", (pre + "draft").encode()),
-         Button.inline("🤖 Auto · signed", (pre + "auto_agent").encode())],
+         Button.inline("🤖 Auto · voice", (pre + "auto_agent").encode())],
         [Button.inline("⚡ Auto · silent", (pre + "auto").encode()),
          Button.inline("📩 Notify only", (pre + "notify").encode())],
         [Button.inline("🔕 Off", (pre + "off").encode())],
@@ -6127,6 +6127,7 @@ def dm_buttons():
         [Button.inline("🔌 Turn off" if on else "🔌 Turn on", b"as:dmtoggle"),
          Button.inline("📥 Drafts", b"as:list")],
         *dm_mode_buttons(),
+        [Button.inline("👥 Contacts", b"cmd:run:contacts")],
         [Button.inline("⬅️ Back", b"menu:home")],
     ]
 
@@ -6138,16 +6139,259 @@ def peer_card(peer: str) -> str:
     override = row[0] if row else "inherit"
     default = SET.get("dm_mode") or "draft"
     who = peer_name(peer)
+    shown = (DM_LABEL.get(override)
+             or ("🌐 the default" if override == "inherit" else override))
     rows = [
         ui.field("👤", "Person", (ui.clip(who, 34) + f" · `{peer}`")
                  if who else f"`{peer}`"),
-        ui.field("🚦", "Their mode", DM_LABEL.get(override, override)),
+        ui.field("🚦", "Their mode", shown),
         ui.field("🌐", "Default", DM_LABEL.get(default, default)),
     ]
     if row and row[1]:
         rows.append(ui.field("📝", "Note", ui.clip(row[1], 80)))
     return ui.card("⚙️ **This person**", rows,
                    "Pick a mode below · it applies only to this person")
+
+
+# --------------------------------------------------------------- contacts ---
+
+CONTACT_SEL: dict[int, set] = {}
+CONTACT_PG: dict[int, int] = {}
+CONTACT_ONE_PG: dict[int, int] = {}
+CONTACT_TURN = {"draft": "📝 draft", "auto_agent": "🤖 auto voice",
+                "auto": "⚡ auto silent", "notify": "📩 notify",
+                "off": "🔕 off"}
+CONTACT_SKIP = {777000, 1087968824, 136817688}
+
+
+def contact_rows() -> list[dict]:
+    """Every person this bot has seen in a DM, with the mode they get."""
+    default = SET.get("dm_mode") or "draft"
+    overrides = {str(peer): (mode, note)
+                 for peer, mode, note, _ts in db().execute(
+                     "select peer,mode,note,ts from peer_modes")}
+    people: dict[str, dict] = {}
+
+    def add(peer, name="", ts=0.0):
+        peer = str(peer)
+        if not peer or peer.lstrip("-").isdigit() and int(peer) in CONTACT_SKIP:
+            return
+        row = people.setdefault(peer, {"peer": peer, "name": "", "last": 0.0})
+        if name:
+            row["name"] = name
+        row["last"] = max(row["last"], float(ts or 0))
+
+    for peer, name, last in db().execute(
+            "select peer,user_name,max(ts) from drafts "
+            "where peer is not null group by peer"):
+        add(peer, name, last)
+    for peer, mode, note, ts in db().execute(
+            "select peer,mode,note,ts from peer_modes"):
+        add(peer, "", ts)
+    for peer, last in db().execute(
+            "select peer,max(ts) from dm_seen group by peer"):
+        add(peer, "", last)
+
+    for row in people.values():
+        mode, note = overrides.get(row["peer"], (default, ""))
+        row["mode"] = mode if mode in DM_MODES else default
+        row["override"] = row["peer"] in overrides
+        row["note"] = note or ""
+        if not row["name"]:
+            row["name"] = peer_name(row["peer"])
+        low = row["name"].lower()
+        row["bot"] = (not row["name"] and not row["override"]
+                      or "syncourse" in low)
+    return sorted(people.values(),
+                  key=lambda r: (-r["last"], (r["name"] or r["peer"]).lower()))
+
+
+def contact_counts(rows) -> dict:
+    counts = {m: 0 for m in DM_MODES}
+    for row in rows:
+        counts[row["mode"]] = counts.get(row["mode"], 0) + 1
+    return counts
+
+
+def _contact_name(row) -> str:
+    return ui.clip(row["name"] or row["peer"], 26)
+
+
+def contacts_card() -> str:
+    rows = contact_rows()
+    counts = contact_counts(rows)
+    enabled = bool(SET.get("dm_enabled"))
+    default = SET.get("dm_mode") or "draft"
+    lines = [
+        ui.field("🔌", "Master switch", "ON" if enabled else "OFF"),
+        ui.field("🌐", "Everyone defaults to", DM_LABEL.get(default, default)),
+        ui.field("👥", "People known", str(len(rows))),
+    ]
+    for mode in ("draft", "auto_agent", "auto", "notify", "off"):
+        lines.append(f"**{DM_LABEL[mode]}** — {counts.get(mode, 0)}")
+    return ui.card("👥 **Contacts & reply modes**", lines,
+                   "Tap a mode to see who is in it · select people to change "
+                   "several at once · /dm still works")
+
+
+def contacts_buttons():
+    rows = contact_rows()
+    counts = contact_counts(rows)
+    return [
+        [Button.inline(f"📝 Draft · {counts['draft']}", b"ct:mode:draft"),
+         Button.inline(f"🤖 Auto voice · {counts['auto_agent']}",
+                       b"ct:mode:auto_agent")],
+        [Button.inline(f"⚡ Auto silent · {counts['auto']}", b"ct:mode:auto"),
+         Button.inline(f"📩 Notify · {counts['notify']}", b"ct:mode:notify")],
+        [Button.inline(f"🔕 Off · {counts['off']}", b"ct:mode:off"),
+         Button.inline("👤 One person", b"ct:one")],
+        [Button.inline("☑️ Select people", b"ct:sel")],
+        [Button.inline("🌐 Change everyone", b"ct:every")],
+        [Button.inline("🔄 Refresh", b"ct:home"),
+         Button.inline("🏠 Menu", b"menu:home")],
+    ]
+
+
+def contacts_mode_card(mode: str) -> str:
+    rows = contact_rows()
+    found = [r for r in rows if r["mode"] == mode]
+    lines = []
+    for r in found[:20]:
+        tag = " · own" if r["override"] else " · default"
+        lines.append(f"• **{_contact_name(r)}**{tag}")
+    if len(found) > 20:
+        lines.append(f"• …and {len(found) - 20} more")
+    if not lines:
+        lines.append("Nobody is in this mode right now.")
+    return ui.card(f"{DM_LABEL.get(mode, mode)}",
+                   lines, f"{len(found)} person(s) · tap one to change them")
+
+
+def contacts_mode_buttons(mode: str):
+    rows = [r for r in contact_rows() if r["mode"] == mode]
+    out, line = [], []
+    for r in rows[:20]:
+        line.append(Button.inline(_contact_name(r),
+                                  f"ct:one:{r['peer']}".encode()))
+        if len(line) == 2:
+            out.append(line)
+            line = []
+    if line:
+        out.append(line)
+    out.append([Button.inline("⬅️ Contacts", b"ct:home"),
+                Button.inline("🏠 Menu", b"menu:home")])
+    return out
+
+
+def contacts_pick_card(uid: int) -> str:
+    rows = contact_rows()
+    sel = {p for p in CONTACT_SEL.get(uid, set())
+           if any(r["peer"] == p for r in rows)}
+    CONTACT_SEL[uid] = sel
+    per = 8
+    pages = max(1, (len(rows) + per - 1) // per)
+    pg = min(CONTACT_PG.get(uid, 0), pages - 1)
+    CONTACT_PG[uid] = pg
+    lines = [f"**{len(rows)}** people · page **{pg + 1}/{pages}**",
+             f"Selected: **{len(sel)}**"]
+    if not rows:
+        lines.append("No DM contacts yet.")
+    return ui.card("☑️ **Select people**", lines,
+                   "Tap a name to toggle it · then pick one mode below")
+
+
+def contacts_pick_buttons(uid: int):
+    rows = contact_rows()
+    sel = CONTACT_SEL.setdefault(uid, set())
+    per = 8
+    pages = max(1, (len(rows) + per - 1) // per)
+    pg = min(CONTACT_PG.get(uid, 0), pages - 1)
+    out = []
+    for r in rows[pg * per:(pg + 1) * per]:
+        mark = "✅" if r["peer"] in sel else "◻️"
+        label = f"{mark} {_contact_name(r)} · {CONTACT_TURN.get(r['mode'], r['mode'])}"
+        out.append([Button.inline(label[:60],
+                                  f"ct:t:{r['peer']}".encode())])
+    nav = []
+    if pg > 0:
+        nav.append(Button.inline("⬅️", f"ct:pg:{pg - 1}".encode()))
+    if pg < pages - 1:
+        nav.append(Button.inline("➡️", f"ct:pg:{pg + 1}".encode()))
+    if nav:
+        out.append(nav)
+    out.append([Button.inline("✅ All", b"ct:all"),
+                Button.inline("◻️ None", b"ct:none")])
+    out.append([Button.inline(f"📝 Draft ({len(sel)})", b"ct:set:draft"),
+                Button.inline(f"🤖 Auto voice ({len(sel)})",
+                              b"ct:set:auto_agent")])
+    out.append([Button.inline(f"⚡ Auto silent ({len(sel)})", b"ct:set:auto"),
+                Button.inline(f"📩 Notify ({len(sel)})", b"ct:set:notify")])
+    out.append([Button.inline(f"🔕 Off ({len(sel)})", b"ct:set:off")])
+    out.append([Button.inline("⬅️ Contacts", b"ct:home"),
+                Button.inline("🏠 Menu", b"menu:home")])
+    return out
+
+
+def contacts_one_card(uid: int = 0) -> str:
+    rows = contact_rows()
+    per = 10
+    pages = max(1, (len(rows) + per - 1) // per)
+    pg = min(CONTACT_ONE_PG.get(uid, 0), pages - 1)
+    lines = [f"**{len(rows)}** people · page **{pg + 1}/{pages}**",
+             "Tap one to change only that person."]
+    if not rows:
+        lines.append("No DM contacts yet.")
+    return ui.card("👤 **One person**", lines,
+                   "Their mode wins over the default")
+
+
+def contacts_one_buttons(uid: int):
+    rows = contact_rows()
+    per = 10
+    pages = max(1, (len(rows) + per - 1) // per)
+    pg = min(CONTACT_ONE_PG.get(uid, 0), pages - 1)
+    out, line = [], []
+    for r in rows[pg * per:(pg + 1) * per]:
+        label = f"{_contact_name(r)} · {CONTACT_TURN.get(r['mode'], r['mode'])}"
+        line.append(Button.inline(label[:60], f"ct:one:{r['peer']}".encode()))
+        if len(line) == 2:
+            out.append(line)
+            line = []
+    if line:
+        out.append(line)
+    nav = []
+    if pg > 0:
+        nav.append(Button.inline("⬅️", f"ct:opg:{pg - 1}".encode()))
+    if pg < pages - 1:
+        nav.append(Button.inline("➡️", f"ct:opg:{pg + 1}".encode()))
+    if nav:
+        out.append(nav)
+    out.append([Button.inline("⬅️ Contacts", b"ct:home"),
+                Button.inline("🏠 Menu", b"menu:home")])
+    return out
+
+
+def contacts_every_card() -> str:
+    rows = contact_rows()
+    default = SET.get("dm_mode") or "draft"
+    return ui.card("🌐 **Change everyone**", [
+        f"**{len(rows)}** people will switch together.",
+        f"Current default: {DM_LABEL.get(default, default)}",
+        "This clears every per-person override, so new people get the same "
+        "mode too.",
+    ], "Pick one mode below · single-person changes still work from /contacts")
+
+
+def contacts_every_buttons():
+    return [
+        [Button.inline("📝 Draft", b"ct:every:draft"),
+         Button.inline("🤖 Auto voice", b"ct:every:auto_agent")],
+        [Button.inline("⚡ Auto silent", b"ct:every:auto"),
+         Button.inline("📩 Notify only", b"ct:every:notify")],
+        [Button.inline("🔕 Off for everyone", b"ct:every:off")],
+        [Button.inline("⬅️ Contacts", b"ct:home")],
+    ]
+
 
 
 def status_card() -> str:
@@ -6351,6 +6595,10 @@ async def command(event, cmd: str, args: list[str]) -> bool:
             buttons=[[Button.inline("❓ Ask about class", b"menu:ask"),
                       Button.inline("🗓 Schedule", b"menu:schedule")],
                      [Button.inline("🏠 Menu", b"menu:home")]])
+        return True
+
+    if cmd in ("/contacts", "/people"):
+        await event.respond(contacts_card(), buttons=contacts_buttons())
         return True
 
     if cmd == "/dm":
@@ -10360,7 +10608,7 @@ async def chat(worker, uid: int, text: str, event) -> None:
 # --------------------------------------------------------------- callbacks ---
 
 def claims_cb(data: str) -> bool:
-    return data.startswith(("as:", "sty:", "hist:", "ask:"))
+    return data.startswith(("as:", "sty:", "hist:", "ask:", "ct:"))
 
 
 async def handle_cb(event, bot, worker, owner_id: int) -> None:
@@ -10473,6 +10721,134 @@ async def handle_cb(event, bot, worker, owner_id: int) -> None:
             return
         await event.answer()
         await event.edit(style_card(), buttons=style_buttons())
+        return
+    if parts[0] == "ct":
+        act = parts[1] if len(parts) > 1 else "home"
+
+        if act == "set":
+            mode = parts[2] if len(parts) > 2 else ""
+            sel = set(CONTACT_SEL.get(owner_id) or set())
+            if not sel:
+                await event.answer("Select at least one person first",
+                                   alert=True)
+                return
+            if mode not in DM_MODES:
+                await event.answer("Unknown mode", alert=True)
+                return
+            for peer in sorted(sel):
+                set_peer_mode(peer, mode)
+            reset_dm_cooldowns()
+            kick_queued(event.client, WORKER[0], OWNERS)
+            await event.answer(f"{len(sel)} → {DM_LABEL.get(mode, mode)}")
+            await event.edit(contacts_pick_card(owner_id),
+                             buttons=contacts_pick_buttons(owner_id))
+            return
+
+        if act == "every" and len(parts) > 2:
+            mode = parts[2]
+            if mode not in DM_MODES:
+                await event.answer("Unknown mode", alert=True)
+                return
+            SET["dm_mode"] = mode
+            if mode != "off" and not SET.get("dm_enabled"):
+                SET["dm_enabled"] = True
+            save()
+            db().execute("delete from peer_modes")
+            db().commit()
+            reset_dm_cooldowns()
+            kick_queued(event.client, WORKER[0], OWNERS)
+            await event.answer(f"Everyone → {DM_LABEL.get(mode, mode)}")
+            await event.edit(contacts_card(), buttons=contacts_buttons())
+            return
+
+        if act == "t":
+            peer = parts[2] if len(parts) > 2 else ""
+            sel = CONTACT_SEL.setdefault(owner_id, set())
+            if peer in sel:
+                sel.discard(peer)
+            elif peer:
+                sel.add(peer)
+            await event.answer()
+            await event.edit(contacts_pick_card(owner_id),
+                             buttons=contacts_pick_buttons(owner_id))
+            return
+
+        if act == "all":
+            CONTACT_SEL[owner_id] = {r["peer"] for r in contact_rows()}
+            await event.answer(f"{len(CONTACT_SEL[owner_id])} selected")
+            await event.edit(contacts_pick_card(owner_id),
+                             buttons=contacts_pick_buttons(owner_id))
+            return
+
+        if act == "none":
+            CONTACT_SEL[owner_id] = set()
+            await event.answer("Selection cleared")
+            await event.edit(contacts_pick_card(owner_id),
+                             buttons=contacts_pick_buttons(owner_id))
+            return
+
+        if act == "pg":
+            n = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+            CONTACT_PG[owner_id] = max(0, n)
+            await event.answer()
+            await event.edit(contacts_pick_card(owner_id),
+                             buttons=contacts_pick_buttons(owner_id))
+            return
+
+        if act == "opg":
+            n = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+            CONTACT_ONE_PG[owner_id] = max(0, n)
+            await event.answer()
+            await event.edit(contacts_one_card(owner_id),
+                             buttons=contacts_one_buttons(owner_id))
+            return
+
+        if act == "one":
+            if len(parts) > 2 and parts[2]:
+                peer = parts[2]
+                known = {r["peer"] for r in contact_rows()}
+                if peer not in known:
+                    await event.answer("Unknown person — open /contacts again",
+                                       alert=True)
+                    return
+                await event.answer()
+                await event.edit(
+                    peer_card(peer),
+                    buttons=dm_mode_buttons(peer) + [
+                        [Button.inline("⬅️ Contacts", b"ct:home"),
+                         Button.inline("🏠 Menu", b"menu:home")]])
+                return
+            CONTACT_ONE_PG[owner_id] = 0
+            await event.answer()
+            await event.edit(contacts_one_card(owner_id),
+                             buttons=contacts_one_buttons(owner_id))
+            return
+
+        if act == "mode":
+            mode = parts[2] if len(parts) > 2 else ""
+            if mode not in DM_MODES:
+                await event.answer("Unknown mode", alert=True)
+                return
+            await event.answer()
+            await event.edit(contacts_mode_card(mode),
+                             buttons=contacts_mode_buttons(mode))
+            return
+
+        if act == "sel":
+            CONTACT_PG[owner_id] = 0
+            await event.answer()
+            await event.edit(contacts_pick_card(owner_id),
+                             buttons=contacts_pick_buttons(owner_id))
+            return
+
+        if act == "every":
+            await event.answer()
+            await event.edit(contacts_every_card(),
+                             buttons=contacts_every_buttons())
+            return
+
+        await event.answer()
+        await event.edit(contacts_card(), buttons=contacts_buttons())
         return
     if parts[0] != "as":
         return

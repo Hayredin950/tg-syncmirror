@@ -473,6 +473,7 @@ CMD_DESC = {
     "schedule": "the week's schedule and exams",
     "history": "the last five days",
     "dm": "DM reply modes and per-person settings",
+    "contacts": "every DM person grouped by reply mode",
     "drafts": "pending replies waiting for you",
     "waiting": "people still waiting for an answer",
     "ai": "assistant status and the master switches",
@@ -506,8 +507,9 @@ CMD_GROUPS = [
         ("🗓", "Schedule", "schedule"),
         ("🗂", "History", "history"),
     ]),
-    ("dm", "💬", "DMs", "reply modes, drafts and memory", [
+    ("dm", "💬", "DMs", "reply modes, drafts, contacts and memory", [
         ("✉️", "DM modes", "dm"),
+        ("👥", "Contacts", "contacts"),
         ("📥", "Drafts", "drafts"),
         ("⏳", "Waiting", "waiting"),
         ("🤖", "Assistant", "ai"),
@@ -643,6 +645,10 @@ async def run_command_button(event, name: str) -> None:
         return
     if name == "dm":
         await safe_edit(event, assistant.dm_card(), buttons=assistant.dm_buttons())
+        return
+    if name == "contacts":
+        await safe_edit(event, assistant.contacts_card(),
+                        buttons=assistant.contacts_buttons())
         return
     if name == "drafts":
         await safe_edit(event, assistant.drafts_card(),
@@ -2229,7 +2235,8 @@ def main() -> None:
                    "/style", "/voice", "/memory", "/remember", "/forget",
                    "/reset", "/drafts", "/today", "/yesterday", "/history",
                    "/schedule", "/discover", "/scan", "/checkin", "/topics",
-                   "/changes", "/dm", "/waiting", "/unanswered"):
+                   "/changes", "/dm", "/contacts", "/people", "/waiting",
+                   "/unanswered"):
             if await assistant.command(event, cmd, text.split()[1:]):
                 return
         if cmd == "/menu":
