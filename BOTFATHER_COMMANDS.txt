@@ -13,7 +13,7 @@ summary - Same as /brief
 class - Same as /brief
 exams - Only the exams with countdown and coverage
 materials - Class files grouped by course
-changes - Newest posts from your real class sources
+changes - Class brief; add raw for the full newest-first list
 today - What happened today
 yesterday - What happened yesterday
 history - The last five days
