@@ -1168,7 +1168,11 @@ def short_duration(seconds: float) -> str:
 # --------------------------------------------------------------------- llm ---
 
 def _pair_order(models: list[str], keys: list[str]) -> list[tuple[str, str]]:
-    """Try the model/key that worked last time first, then the rest."""
+    """The model/key that worked last time, then every other combination.
+
+    Keys vary fastest, so a dead key is left behind after one failure instead
+    of being retried once per model.
+    """
     pairs = [(m, k) for m in models for k in keys]
     try:
         good = meta_get("llm_good") or ""
@@ -1181,16 +1185,33 @@ def _pair_order(models: list[str], keys: list[str]) -> list[tuple[str, str]]:
         except (TypeError, ValueError):
             gi = -1
         if 0 <= gi < len(keys):
-            key = keys[gi]
-            first = [(m, key) for m in models]
-            rest = [p for p in pairs if p[1] != key]
-            pairs = first + rest
+            first = (good_model, keys[gi])
+            pairs = [first] + [p for p in pairs if p != first]
+    # a key that just hit a quota error goes to the back for a while
+    try:
+        bi, stamp = (meta_get("llm_bad") or "").rsplit("|", 1)
+        bi, stamp = int(bi), int(stamp)
+        if (0 <= bi < len(keys) and len(keys) > 1
+                and time.time() - stamp < 900):
+            dead = keys[bi]
+            pairs = [p for p in pairs if p[1] != dead] + \
+                    [p for p in pairs if p[1] == dead]
+    except (ValueError, TypeError):
+        pass
     return pairs
 
 
 def _remember_good(model: str, keys: list[str], key: str) -> None:
     try:
         meta_set("llm_good", f"{model}|{keys.index(key)}")
+    except Exception:
+        pass
+
+
+def _remember_bad(keys: list[str], key: str) -> None:
+    """Skip a quota-dead key for a while instead of leading with it."""
+    try:
+        meta_set("llm_bad", f"{keys.index(key)}|{int(time.time())}")
     except Exception:
         pass
 
@@ -1276,15 +1297,20 @@ async def llm_json(system: str, user: str, fallback: dict, *,
     pairs = _pair_order(models, keys)
     # With many keys, try every key on the first models before moving on.
     attempts = min(len(pairs), max(10, 2 * len(keys)))
+    queue = list(pairs)
     last = None
     for attempt in range(attempts):
+        if not queue:
+            break
         if deadline and time.time() >= deadline:
             break
-        model, key = pairs[attempt]
+        model, key = queue.pop(0)
         payload["model"] = model
-        wait = 6 if fast else 40
+        # a short per-attempt wait lets one hung key fall through to the
+        # others instead of eating the whole deadline by itself
+        wait = 3 if fast else 40
         if deadline:
-            wait = max(2, min(wait, deadline - time.time()))
+            wait = max(1.5, min(wait, deadline - time.time()))
         try:
             out = await asyncio.to_thread(_llm_call, payload, wait, key)
             message = (out.get("choices") or [{}])[0].get("message") or {}
@@ -1302,6 +1328,11 @@ async def llm_json(system: str, user: str, fallback: dict, *,
             log(f"llm try {attempt + 1}/{attempts} "
                 f"({model} key {keys.index(key) + 1}/{len(keys)}): "
                 f"{type(e).__name__}: {e}")
+            if re.search(r"\b(?:429|401|403)\b", str(e)):
+                _remember_bad(keys, key)
+            # this key just failed: try every other key before it again
+            queue = [p for p in queue if p[1] != key] + \
+                    [p for p in queue if p[1] == key]
             if attempt < attempts - 1:
                 await asyncio.sleep(0.15 if fast else 0.8)
     log(f"llm failed: {type(last).__name__}: {last}")
