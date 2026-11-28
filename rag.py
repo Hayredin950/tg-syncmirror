@@ -925,6 +925,23 @@ def pack(hits: list[dict], limit: int = 7, budget: int = 5600) -> tuple[str, lis
     return "\n\n".join(lines), sources
 
 
+def _age_label(ts: float) -> str:
+    """How long ago a post was written, in plain words."""
+    if not ts:
+        return ""
+    days = max(0.0, (time.time() - float(ts)) / 86400)
+    if days < 1:
+        return "today"
+    if days < 2:
+        return "yesterday"
+    if days < 14:
+        return f"{int(days)} days ago"
+    if days < 25:
+        return f"about {max(2, round(days / 7))} weeks ago"
+    months = max(1, round(days / 30))
+    return "about a month ago" if months == 1 else f"about {months} months ago"
+
+
 def sources_markdown(sources: list[dict], limit: int = 6) -> list[str]:
     out, seen = [], set()
     for s in sources[:limit]:
@@ -935,6 +952,9 @@ def sources_markdown(sources: list[dict], limit: int = 6) -> list[str]:
         seen.add(key)
         when = (time.strftime("%d %b", time.localtime(s["ts"]))
                 if s.get("ts") else "")
+        age = _age_label(s.get("ts") or 0)
+        if when and age:
+            when = f"{when} · {age}"
         who = _ctx().clip(s.get("topic") or s.get("kind") or "class", 30)
         line = f"`[{s.get('n')}]` {when} · {who}"
         if link:
@@ -1015,7 +1035,9 @@ def _answer_prompt() -> str:
         "ONLY the numbered posts below. Rules: never invent a date, time, "
         "course, room or filename; if the posts do not prove it, say it is "
         "not confirmed; keep exact names and numbers; cite the post numbers "
-        "you used like [2]. If the question asks for a summary, group the "
+        "you used like [2]. If two posts disagree about the same exam, class "
+        "or deadline, give both versions and say which post is newer; never "
+        "silently pick one. If the question asks for a summary, group the "
         "points by course and keep it short. Reply JSON only: "
         '{"answer":"plain text","cites":[numbers],"confidence":"high|medium|low"}.'
     )
@@ -1123,7 +1145,8 @@ async def deep_summary(question: str, *, days: int | None = 45) -> dict:
     system = (
         "Summarise these university class posts for the student. Group by "
         "course, lead with what changed or is due, keep exact dates and names, "
-        "and cite post numbers like [3]. Never add facts that are not in the "
+        "and cite post numbers like [3]. If two posts disagree, show both and "
+        "which is newer. Never add facts that are not in the "
         "posts. Reply JSON only: {\"answer\":\"short grouped summary\","
         "\"cites\":[numbers]}."
     )

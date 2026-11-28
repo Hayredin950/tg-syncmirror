@@ -108,7 +108,28 @@ syncmirror login --status
 /remember <fact>     keep a fact for future answers and drafts
 /forget <text>       remove a fact (`/forget all` clears them)
 /reset               clear the chat history (memory and schedule stay)
+/eval                run the frozen date, index and invented-date checks
+/review              class posts with no readable date; add or dismiss one
 ```
+
+### Eval and review (facts never learn)
+
+`/eval` runs a frozen set stored in your own database:
+
+- **Dates** — 26 fixed notices (`9 Dec`, `tomorrow`, `next Tuesday`,
+  `in two weeks`, `20/11`, year rollover) parsed against the post's own
+  timestamp, plus notices that state no date and must stay silent.
+- **Index recall@5** — real class posts used as their own query; the right
+  post must come back in the top five.
+- **Invented dates** — an answer that names a date the posts do not contain
+  must be caught. This is a hard fail, not a score.
+
+A nightly run stores the result in `learning_runs` and DMs you if it fails.
+`/health` shows the last result.
+
+`/review` lists class posts that mention an exam, quiz, assignment or
+deadline but no readable date. They are never shown as facts. Confirm one
+with `/review add <id> YYYY-MM-DD`, or dismiss it with `/review skip <id>`.
 
 ### Journal and questions
 

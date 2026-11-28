@@ -513,6 +513,8 @@ CMD_DESC = {
     "health": "database, class sync, backups and model health",
     "backup": "snapshot the database now and rotate old copies",
     "rebuild": "repair the agenda from real class posts",
+    "eval": "frozen date, index and invented-date checks",
+    "review": "class posts with no readable date, kept for you",
     "mirror": "start a new mirror job",
     "cancel": "stop the running job or clear a mode",
     "reset": "clear this chat's history",
@@ -559,6 +561,8 @@ CMD_GROUPS = [
         ("🩺", "Health", "health"),
         ("💾", "Backup", "backup"),
         ("🧩", "Rebuild", "rebuild"),
+        ("🧪", "Eval", "eval"),
+        ("🧐", "Review", "review"),
         ("🧾", "Jobs", "jobs"),
         ("⚙️", "Settings", "settings"),
         ("⚡", "Mirror", "mirror"),
@@ -804,6 +808,12 @@ async def run_command_button(event, name: str) -> None:
         res = assistant.rebuild_report(apply=False)
         await safe_edit(event, assistant.rebuild_card(res, False),
                         buttons=assistant.rebuild_buttons() + back)
+        return
+    if name == "eval":
+        await safe_edit(event, assistant.eval_card(), buttons=back)
+        return
+    if name == "review":
+        await safe_edit(event, assistant.review_card(), buttons=back)
         return
     if name == "jobs":
         text, buttons = jobs_payload(uid)
@@ -2315,7 +2325,9 @@ def main() -> None:
                    "/schedule", "/discover", "/scan", "/checkin", "/topics",
                    "/changes", "/brief", "/summary", "/class", "/exams",
                    "/materials", "/dm", "/contacts", "/people", "/waiting",
-                   "/unanswered", "/health", "/backup", "/rebuild"):
+                   "/unanswered", "/health", "/backup", "/rebuild",
+                   "/lookup", "/find", "/rag", "/eval", "/evals",
+                   "/review", "/queue"):
             if await assistant.command(event, cmd, text.split()[1:]):
                 return
         if cmd == "/menu":
@@ -2501,6 +2513,22 @@ def main() -> None:
             if len(parts) == 3 and parts[1] == "run":
                 await run_command_button(event, parts[2])
                 return
+        if data.startswith("ev:"):
+            if data == "ev:run":
+                await event.answer("Running the eval set…")
+                try:
+                    res = await asyncio.to_thread(assistant.run_eval)
+                    await safe_edit(event, assistant.eval_card(res),
+                                    buttons=assistant.eval_buttons())
+                except Exception as e:
+                    await safe_edit(event, ui.error_card(
+                        "Eval failed", type(e).__name__, str(e)[:160]),
+                        buttons=assistant.eval_buttons())
+            return
+        if data.startswith("rv:"):
+            await safe_edit(event, assistant.review_card(),
+                            buttons=assistant.review_buttons())
+            return
         if assistant.claims_cb(data):
             await assistant.handle_cb(event, event.client, WORKER, uid)
             return

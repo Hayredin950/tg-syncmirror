@@ -296,6 +296,10 @@ def db() -> sqlite3.Connection:
         create table if not exists dm_claims(
             id integer primary key autoincrement, peer text, text text,
             ts real, status text default 'unconfirmed');
+        create table if not exists review_queue(
+            id integer primary key autoincrement, ref text, msg_id integer,
+            text text, reason text, status text default 'open', ts real,
+            unique(ref, msg_id, reason));
         create table if not exists meta(k text primary key, v text);
         """)
         cols = {r[1] for r in _STORE.execute("pragma table_info(sources)")}
@@ -6824,6 +6828,37 @@ async def command(event, cmd: str, args: list[str]) -> bool:
             await event.respond(card, buttons=btns)
         return True
 
+    if cmd in ("/eval", "/evals"):
+        sub = (args[0].lower() if args else "")
+        if sub in ("last", "show"):
+            await event.respond(eval_card(), buttons=eval_buttons())
+            return True
+        note = await event.respond("🧪 **Running the frozen eval set…**")
+        try:
+            card = eval_card(run_eval())
+        except Exception as e:
+            card = ui.error_card("Eval failed", type(e).__name__, str(e)[:160])
+        try:
+            await note.edit(card, buttons=eval_buttons())
+        except Exception:
+            await event.respond(card, buttons=eval_buttons())
+        return True
+
+    if cmd in ("/review", "/queue"):
+        sub = (args[0].lower() if args else "")
+        msg = ""
+        if sub in ("add", "set") and len(args) >= 3 and args[1].isdigit():
+            msg = resolve_review(int(args[1]), args[2])
+        elif sub in ("skip", "done", "ignore", "drop") and len(args) >= 2 \
+                and args[1].isdigit():
+            msg = resolve_review(int(args[1]))
+        if msg:
+            await event.respond(ui.card("🧐 **Review**", [msg]),
+                                buttons=review_buttons())
+        else:
+            await event.respond(review_card(), buttons=review_buttons())
+        return True
+
     if cmd == "/health":
         await event.respond(health_card(), buttons=health_buttons())
         return True
@@ -7729,14 +7764,65 @@ _EXAM_STOP = {
 }
 
 
+_WEEKDAYS = {
+    "monday": 0, "tuesday": 1, "wednesday": 2, "thursday": 3,
+    "friday": 4, "saturday": 5, "sunday": 6,
+}
+
+_NUM_WORDS = {
+    "a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+    "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10, "eleven": 11,
+    "twelve": 12, "couple": 2, "few": 3,
+}
+
+
+def _weekday_date(low: str, base: dt.datetime) -> dt.date | None:
+    """Resolve 'today', 'tomorrow', 'next Friday', 'in 3 days' against the
+    post's own timestamp, never against the current clock."""
+    if re.search(r"\bday\s+after\s+tomorrow\b", low):
+        return base.date() + dt.timedelta(days=2)
+    if re.search(r"\b(tomorrow|tmrw|tomorow)\b", low):
+        return base.date() + dt.timedelta(days=1)
+    if re.search(r"\b(today|tonight)\b", low):
+        return base.date()
+    if re.search(r"\byesterday\b", low):
+        return base.date() - dt.timedelta(days=1)
+    m = re.search(r"\bin\s+(\d{1,2})\s+(day|week)s?\b", low)
+    if m:
+        n = int(m.group(1))
+        return base.date() + dt.timedelta(days=n * (7 if m.group(2) == "week" else 1))
+    m = re.search(r"\bin\s+(a|an|one|two|three|four|five|six|seven|eight|nine|"
+                  r"ten|eleven|twelve|couple|few)\s+(day|week)s?\b", low)
+    if m:
+        n = _NUM_WORDS.get(m.group(1), 1)
+        return base.date() + dt.timedelta(days=n * (7 if m.group(2) == "week" else 1))
+    if re.search(r"\bnext\s+week\b", low):
+        return base.date() + dt.timedelta(days=7)
+    m = re.search(
+        r"\b(?:(next|this|coming)\s+)?"
+        r"(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b", low)
+    if m:
+        wd = _WEEKDAYS[m.group(2)]
+        ahead = (wd - base.weekday()) % 7
+        if m.group(1) == "next" and ahead == 0:
+            ahead = 7
+        return base.date() + dt.timedelta(days=ahead)
+    return None
+
+
 def _notice_date(t: str, base: dt.datetime) -> dt.date | None:
-    """Pull a real calendar date out of a notice without guessing."""
+    """Pull a real calendar date out of a notice without guessing.
+
+    Explicit dates win; otherwise relative words are resolved against the
+    post's own timestamp (`base`), which is what the instructor meant.
+    """
     m = re.search(r"\b(20\d{2})-(\d{1,2})-(\d{1,2})\b", t)
     if m:
         try:
             return dt.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
         except ValueError:
             return None
+    # month name first: "December 9", "Dec 9th 2026"
     m = re.search(
         r"(?i)\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|"
         r"jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|"
@@ -7745,6 +7831,24 @@ def _notice_date(t: str, base: dt.datetime) -> dt.date | None:
     if m:
         month = _MONTH_NUM.get(m.group(1).lower().rstrip("."))
         day = int(m.group(2))
+        year = int(m.group(3)) if m.group(3) else base.year
+        try:
+            d = dt.date(year, month, day)
+        except (ValueError, TypeError):
+            return None
+        if not m.group(3) and d < base.date() - dt.timedelta(days=1):
+            d = dt.date(year + 1, month, day)
+        return d
+    # day first: "9 December", "9 Dec 2026" (the local convention)
+    m = re.search(
+        r"(?i)\b(\d{1,2})(?:st|nd|rd|th)?\s+"
+        r"(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|"
+        r"jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|"
+        r"oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?"
+        r"(?:\s*,?\s*(20\d{2}))?\b", t)
+    if m:
+        day = int(m.group(1))
+        month = _MONTH_NUM.get(m.group(2).lower().rstrip("."))
         year = int(m.group(3)) if m.group(3) else base.year
         try:
             d = dt.date(year, month, day)
@@ -7763,7 +7867,23 @@ def _notice_date(t: str, base: dt.datetime) -> dt.date | None:
                 return dt.date(year, month, day)
             except ValueError:
                 return None
-    return None
+    # day/month with no year, e.g. "20/11" (day first, as written locally)
+    m = re.search(r"\b(\d{1,2})[/.](\d{1,2})\b(?![/.]\d)", t)
+    if m and ":" not in m.group(0):
+        day, month = int(m.group(1)), int(m.group(2))
+        if 1 <= month <= 12 and 1 <= day <= 31:
+            try:
+                d = dt.date(base.year, month, day)
+            except ValueError:
+                d = None
+            if d and d < base.date() - dt.timedelta(days=1):
+                try:
+                    d = dt.date(base.year + 1, month, day)
+                except ValueError:
+                    d = None
+            if d:
+                return d
+    return _weekday_date(t.lower(), base)
 
 
 def _notice_time(t: str) -> str:
@@ -7879,6 +7999,154 @@ def record_agenda_item(source: str, msg_id: int, item: dict) -> bool:
         (key, kind, course, title, date, tm, note, status, source,
          msg_id, time.time()))
     return row is None or row[0] != status
+
+
+_REVIEW_RE = re.compile(
+    r"(?i)\b(exam(?:ination)?s?|mid[\s-]?(?:term|exam)|quiz(?:zes)?|"
+    r"tests?|finals?|assign(?:ment)?s?|submissions?|deadlines?|due|project)\b")
+
+
+def queue_review(ref: str, msg_id: int, text: str, reason: str) -> bool:
+    """Keep a post that mentions an exam/deadline but lost its date.
+
+    It is never shown as a fact. It waits here until he adds the date or
+    dismisses it, so a real notice is not silently dropped.
+    """
+    body = " ".join((text or "").split())[:1200]
+    if not body or not _REVIEW_RE.search(body):
+        return False
+    cur = db().execute(
+        "insert or ignore into review_queue(ref,msg_id,text,reason,status,ts)"
+        " values (?,?,?,?,'open',?)",
+        (str(ref or ""), int(msg_id or 0), body, str(reason or "")[:40],
+         time.time()))
+    db().commit()
+    return bool(cur.rowcount)
+
+
+def review_items(status: str = "open", limit: int = 8) -> list[tuple]:
+    return db().execute(
+        "select id,ref,msg_id,text,reason,ts from review_queue "
+        "where status=? order by ts desc limit ?",
+        (status, int(limit))).fetchall()
+
+
+def review_count() -> int:
+    return db().execute(
+        "select count(*) from review_queue where status='open'").fetchone()[0]
+
+
+def review_card() -> str:
+    rows = review_items()
+    if not rows:
+        return ui.card("🧐 **Needs review**", [
+            "Nothing is waiting.",
+            "Posts that mention an exam or deadline but no date are kept "
+            "here instead of being guessed.",
+        ], "`/review` shows this list again.")
+    out = []
+    for _id, ref, msg_id, text, reason, ts in rows:
+        when = dt.datetime.fromtimestamp(ts).strftime("%d %b")
+        link = ref_post_link(ref, int(msg_id or 0)) or ""
+        out.append(f"`#{_id}` {when} · {ui.clip(reason, 20)}"
+                   + (f" · [open]({link})" if link else "")
+                   + f"\n{ui.clip(text, 140)}")
+    out.append("Add the real date: `/review add <id> YYYY-MM-DD`")
+    out.append("Not a class fact: `/review skip <id>`")
+    return ui.card(f"🧐 **Needs review** · {len(rows)}", out,
+                   "Nothing here is used as a fact until you add it.")
+
+
+def review_buttons() -> list[list[Button]]:
+    return [[Button.inline("🔄 Refresh", b"rv:refresh"),
+             Button.inline("📚 Class brief", b"cls:brief")],
+            [Button.inline("🏠 Menu", b"menu:home")]]
+
+
+def resolve_review(item_id: int, date: str | None = None) -> str:
+    """Confirm one queued post with a real date, or dismiss it."""
+    row = db().execute(
+        "select ref,msg_id,text from review_queue where id=?",
+        (int(item_id),)).fetchone()
+    if not row:
+        return "That review item is gone."
+    ref, msg_id, text = str(row[0] or ""), int(row[1] or 0), row[2] or ""
+    if not date:
+        db().execute("update review_queue set status='skipped' where id=?",
+                     (int(item_id),))
+        db().commit()
+        return f"`#{item_id}` dismissed. Nothing was added to the schedule."
+    try:
+        day = dt.date.fromisoformat(date)
+    except ValueError:
+        return "Use a real date: `/review add <id> YYYY-MM-DD`"
+    item = {"kind": "event", "course": _exam_course(text),
+            "title": ui.clip(text, 80), "date": day.isoformat(),
+            "time": _notice_time(text), "note": ui.clip(text, 180)}
+    if not record_agenda_item(ref, msg_id, item):
+        return "Could not add that item. Nothing changed."
+    db().execute("update review_queue set status='added' where id=?",
+                 (int(item_id),))
+    db().commit()
+    return (f"`#{item_id}` added for **{day:%a %d %b %Y}**. "
+            "It is now a confirmed schedule fact.")
+
+
+def run_eval() -> dict:
+    """Frozen date, index and invented-date checks. Data only, no code edits."""
+    import evals
+    engine = rag_engine()
+    return evals.run(db(), _notice_date, engine.search_sync, guard=engine.guard)
+
+
+def eval_card(result: dict | None = None, ran: bool = True) -> str:
+    if result is None:
+        import evals
+        result = evals.last_run(db())
+        ran = False
+    if not result:
+        return ui.card("🧪 **Eval set**", [
+            "No run yet. `/eval` freezes real posts and checks date parsing, "
+            "index recall and invented dates.",
+        ], "Facts never learn. Only reading and routing may.")
+    d = result.get("detail") or result
+    dates = d.get("dates") or {}
+    index = d.get("index") or {}
+    guard = d.get("guard") or {}
+    passed = result.get("passed", result.get("ok", False))
+    head = "✅ **Eval passed**" if passed else "⚠️ **Eval failed**"
+    rows = [
+        ui.field("📅", "Dates",
+                 f"{dates.get('ok', 0)}/{dates.get('total', 0)} exact"),
+        ui.field("🔎", "Index recall@5",
+                 f"{index.get('ok', 0)}/{index.get('total', 0)} posts found"),
+        ui.field("🛡", "Invented dates escaped",
+                 str(guard.get("invented", 0))),
+        ui.field("📊", "Score", f"{result.get('score', 0):.0%}"),
+    ]
+    if not ran and result.get("ts"):
+        rows.append(ui.field("🕒", "Last run",
+                             _ago(result["ts"])))
+    bad = (dates.get("fail") or [])[:3] + (index.get("fail") or [])[:2]
+    if bad:
+        rows.append("**Failures**")
+        for f in bad[:4]:
+            if "want" in f:
+                rows.append(f"• `{ui.clip(f['case'], 34)}` "
+                            f"want {f['want']} got {f['got']}")
+            else:
+                rows.append(f"• `{ui.clip(f['query'], 34)}` missing {f['want']}")
+    if guard.get("fail"):
+        rows.append("⚠️ A date guard case regressed — answers may invent dates.")
+    return ui.card(head, rows,
+                   "A learned change may only ship if invented dates stay at 0.")
+
+
+def eval_buttons() -> list[list[Button]]:
+    return [[Button.inline("🔄 Run eval", b"ev:run"),
+             Button.inline("🧐 Review queue", b"rv:refresh")],
+            [Button.inline("📚 Class brief", b"cls:brief"),
+             Button.inline("🏠 Menu", b"menu:home")]]
 
 
 def backfill_agenda_from_activity(days: int = 10) -> int:
@@ -8472,6 +8740,9 @@ async def agenda_scan(worker, text: str, source: str, msg_id: int,
     for it in detect_exam(text or "", now):
         if record_agenda_item(source, msg_id, it):
             changes.append(it)
+    if not changes and _REVIEW_RE.search(text or ""):
+        # A real notice with no readable date is kept, not guessed.
+        queue_review(source, msg_id, text or "", "no date")
 
     # 2. let the LLM add exams, deadlines, rooms and other schedule facts
     if llm_ready():
@@ -8511,6 +8782,8 @@ async def agenda_scan(worker, text: str, source: str, msg_id: int,
                       else "active")
             if not (date or title):
                 continue
+            if not date:
+                queue_review(source, msg_id, text or "", "no date")
             key = "|".join([kind, date, norm(course), norm(title)[:40]])
             row = db().execute("select status from agenda where key=?",
                                (key,)).fetchone()
@@ -8819,6 +9092,18 @@ async def daily_loop(get_worker) -> None:
                 if now.hour >= 7 and meta_get("prev_summary_date") != yd:
                     await summarise_day(yd)
                     meta_set("prev_summary_date", yd)
+                if now.hour >= 4 and meta_get("eval_date") != today:
+                    try:
+                        res = await asyncio.to_thread(run_eval)
+                        if not res.get("ok"):
+                            card = eval_card(res)
+                            await bot_call("sendMessage", {
+                                "chat_id": OWNERS[0], "text": bot_html(card),
+                                "parse_mode": "HTML",
+                                "disable_web_page_preview": True})
+                    except Exception as e:
+                        log(f"nightly eval: {type(e).__name__}: {e}")
+                    meta_set("eval_date", today)
         except Exception as e:
             log(f"daily loop: {type(e).__name__}: {e}")
         await asyncio.sleep(120)
@@ -12765,6 +13050,13 @@ def health_issues() -> list[str]:
         bts = 0
     if time.time() - bts > 36 * 3600:
         out.append("no backup in the last 36h")
+    try:
+        import evals as _ev
+        last_eval = _ev.last_run(db())
+    except Exception:
+        last_eval = None
+    if last_eval and not last_eval.get("passed"):
+        out.append("eval failed (dates, index recall or invented dates)")
     return out
 
 
@@ -12813,6 +13105,26 @@ def health_card() -> str:
     exams = len(_upcoming_exams(60))
     rows.append(ui.field("🗓", "Agenda",
                          f"{len(upcoming)} in 60d · {exams} exam(s)"))
+
+    try:
+        import evals as _ev
+        last_eval = _ev.last_run(db())
+    except Exception:
+        last_eval = None
+    if last_eval:
+        ed = last_eval.get("detail") or {}
+        edates = ed.get("dates") or {}
+        rows.append(ui.field(
+            "🧪", "Eval",
+            f"{'passed' if last_eval.get('passed') else 'FAILED'} · "
+            f"{edates.get('ok', 0)}/{edates.get('total', 0)} dates · "
+            f"{_ago(last_eval.get('ts') or 0)}"))
+    else:
+        rows.append(ui.field("🧪", "Eval", "not run yet · `/eval`"))
+    waiting = review_count()
+    if waiting:
+        rows.append(ui.field("🧐", "Review",
+                             f"{waiting} post(s) waiting · `/review`"))
 
     last_ok = float(meta_get("llm_last_ok") or 0)
     last_fail = float(meta_get("llm_last_fail") or 0)
