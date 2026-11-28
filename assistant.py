@@ -9161,9 +9161,18 @@ def _relative_day(d: dt.date) -> str:
         return "tomorrow"
     if delta == -1:
         return "yesterday"
-    if delta > 1:
-        return f"{delta} days from today"
-    return f"{-delta} days ago"
+    n = abs(delta)
+    if n < 14:
+        return f"{n} days ago" if delta < 0 else f"{n} days from today"
+    if n < 25:
+        weeks = max(2, round(n / 7))
+        return (f"about {weeks} weeks ago" if delta < 0
+                else f"in about {weeks} weeks")
+    months = max(1, round(n / 30))
+    if months == 1:
+        return "about a month ago" if delta < 0 else "in about a month"
+    return (f"about {months} months ago" if delta < 0
+            else f"in about {months} months")
 
 
 def _short_when(row) -> str:
