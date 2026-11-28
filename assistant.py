@@ -300,6 +300,17 @@ def db() -> sqlite3.Connection:
             id integer primary key autoincrement, ref text, msg_id integer,
             text text, reason text, status text default 'open', ts real,
             unique(ref, msg_id, reason));
+        create table if not exists intent_examples(
+            id integer primary key autoincrement,
+            phrase text not null, intent text not null,
+            source text default 'user', ts real, unique(phrase, intent));
+        create table if not exists route_log(
+            id integer primary key autoincrement, text text, route text,
+            ts real);
+        create table if not exists prompt_versions(
+            id integer primary key autoincrement, name text not null,
+            body text not null, note text default '',
+            active integer default 0, created real);
         create table if not exists meta(k text primary key, v text);
         """)
         cols = {r[1] for r in _STORE.execute("pragma table_info(sources)")}
@@ -6647,6 +6658,19 @@ def _day_buttons():
              Button.inline("🏠 Menu", b"menu:home")]]
 
 
+def _raw_command(event, cmd: str) -> str:
+    """Everything after the command, with newlines kept for prompt bodies."""
+    raw = getattr(event, "raw_text", None)
+    if raw is None:
+        raw = getattr(getattr(event, "message", None), "message", None)
+    if not raw:
+        return ""
+    raw = str(raw).strip()
+    if raw.lower().startswith(cmd.lower()):
+        raw = raw[len(cmd):]
+    return raw.strip()
+
+
 async def command(event, cmd: str, args: list[str]) -> bool:
     """Handle /ai, /feed, /sources, /prefs, /digest. True = handled."""
     bot = event.client
@@ -6857,6 +6881,69 @@ async def command(event, cmd: str, args: list[str]) -> bool:
                                 buttons=review_buttons())
         else:
             await event.respond(review_card(), buttons=review_buttons())
+        return True
+
+    if cmd in ("/intent", "/intents", "/route"):
+        rest = " ".join(args).strip()
+        low = rest.lower()
+        msg = ""
+        if low.startswith(("add ", "learn ")):
+            payload = rest.split(" ", 1)[1]
+            phrase = label = ""
+            for sep in ("=>", "->", "="):
+                if sep in payload:
+                    phrase, label = payload.split(sep, 1)
+                    break
+            label = ",".join(
+                t for t in re.split(r"[,\s]+", label.strip().lower())
+                if t in _INTENT_LABELS)
+            if phrase.strip() and label:
+                ok = remember_intent(phrase.strip(), label, source="user")
+                msg = (f"Learned `{ui.clip(phrase.strip(), 50)}` → `{label}`."
+                       if ok else "That example is already saved.")
+            else:
+                msg = ("Format: `/intent add <phrase> => exam`\n"
+                       "Labels: `exam`, `assignment`, `material`, `update`, "
+                       "`final`, `mid`.")
+        if msg:
+            await event.respond(ui.card("🧭 **Intent routing**", [msg]),
+                                buttons=intent_buttons())
+        else:
+            await event.respond(intent_card(), buttons=intent_buttons())
+        return True
+
+    if cmd in ("/prompts", "/prompt"):
+        rest = _raw_command(event, cmd)
+        parts = rest.split(None, 2)
+        sub = parts[0].lower() if parts else ""
+        name = parts[1] if len(parts) > 1 else ""
+        msg = ""
+        if sub in ("show", "view") and name:
+            if name in PROMPT_DEFAULTS:
+                await event.respond(prompt_detail_card(name),
+                                    buttons=prompt_detail_buttons(name))
+                return True
+            msg = f"Unknown prompt `{ui.clip(name, 40)}`. `/prompts` lists them."
+        elif sub in ("add", "save") and len(parts) > 2:
+            vid = prompt_save(name, parts[2])
+            msg = (f"Saved `{name}` as `v{vid}` — not active yet. "
+                   f"Use `/prompts use {name} {vid}`."
+                   if vid else
+                   "Could not save: unknown name, or the body must be "
+                   "40–8000 characters.")
+        elif sub == "use" and len(parts) > 2 and parts[2].isdigit():
+            ok = prompt_activate(name, int(parts[2]))
+            msg = (f"`{name}` now uses `v{parts[2]}`." if ok
+                   else "No such version for that prompt.")
+        elif sub in ("reset", "default") and name:
+            ok = prompt_reset(name)
+            msg = (f"`{name}` is back to the built-in prompt." if ok
+                   else f"Unknown prompt `{ui.clip(name, 40)}`.")
+        if msg:
+            await event.respond(ui.card("🧩 **Prompt versions**", [msg]),
+                                buttons=prompt_buttons())
+        else:
+            await event.respond(prompt_versions_card(), buttons=prompt_buttons())
         return True
 
     if cmd == "/health":
@@ -8110,7 +8197,8 @@ def run_eval() -> dict:
     import evals
     engine = rag_engine()
     return evals.run(db(), _notice_date, engine.search_sync,
-                     guard=engine.guard, review=review_worthy)
+                     guard=engine.guard, review=review_worthy,
+                     intent=match_intent, prompts=active_prompt)
 
 
 def eval_card(result: dict | None = None, ran: bool = True) -> str:
@@ -8128,6 +8216,8 @@ def eval_card(result: dict | None = None, ran: bool = True) -> str:
     index = d.get("index") or {}
     guard = d.get("guard") or {}
     review = d.get("review") or {}
+    intent = d.get("intent") or {}
+    prompts = d.get("prompts") or {}
     passed = result.get("passed", result.get("ok", False))
     head = "✅ **Eval passed**" if passed else "⚠️ **Eval failed**"
     rows = [
@@ -8135,8 +8225,12 @@ def eval_card(result: dict | None = None, ran: bool = True) -> str:
                  f"{dates.get('ok', 0)}/{dates.get('total', 0)} exact"),
         ui.field("🔎", "Index recall@5",
                  f"{index.get('ok', 0)}/{index.get('total', 0)} posts found"),
+        ui.field("🧭", "Routing",
+                 f"{intent.get('ok', 0)}/{intent.get('total', 0)} phrases"),
         ui.field("🧐", "Review queue",
                  f"{review.get('ok', 0)}/{review.get('total', 0)} classified"),
+        ui.field("🧩", "Prompt bodies",
+                 f"{prompts.get('ok', 0)}/{prompts.get('total', 0)} JSON-safe"),
         ui.field("🛡", "Invented dates escaped",
                  str(guard.get("invented", 0))),
         ui.field("📊", "Score", f"{result.get('score', 0):.0%}"),
@@ -8578,6 +8672,7 @@ def rag_engine():
             log=log, llm_json=llm_json, llm_ready=llm_ready,
             ref_link=ref_post_link,
             allowed_refs=lambda: {str(r) for r in class_sources()},
+            prompt=active_prompt,
         )
         _RAG_BOOT["ready"] = True
     rag.ensure()
@@ -8772,18 +8867,10 @@ async def agenda_scan(worker, text: str, source: str, msg_id: int,
 
     # 2. let the LLM add exams, deadlines, rooms and other schedule facts
     if llm_ready():
-        system = (
-            "You extract academic schedule facts from a university class post. "
-            f"Today is {now:%Y-%m-%d} ({now:%A}), local time {now:%H:%M}. "
-            "Resolve relative dates (tomorrow, next Thursday) to YYYY-MM-DD. "
-            'Reply JSON only: {"items":[{"kind":"class|exam|midterm|quiz|assignment|'
-            'deadline|event|cancel","course":"","title":"short","date":"YYYY-MM-DD",'
-            '"time":"HH:MM","note":"room/instructions/change","status":"active|cancelled"}],'
-            '"summary":"one plain sentence"}. '
-            'Use kind "cancel" when a class or exam is cancelled, moved or replaced. '
-            "Only include schedule, exam, assignment, deadline, room or change facts. "
-            'If there are none, return {"items":[]}.'
-        )
+        system = active_prompt("agenda.extract").replace(
+            "[[today]]", f"{now:%Y-%m-%d}").replace(
+            "[[weekday]]", f"{now:%A}").replace(
+            "[[time]]", f"{now:%H:%M}")
         out = await llm_json(system, (text or "")[:3000], {"items": []})
         items = out.get("items") or []
         for it in (items[:8] if isinstance(items, list) else []):
@@ -12168,7 +12255,317 @@ def claims_chat(uid: int, text: str) -> bool:
                 and not text.startswith("/"))
 
 
+# ------------------------------------------------------ intent routing ------
+# The router may learn new phrasings. It only ever picks a safe, read-only
+# card; every fact still comes from the real class posts afterwards.
+
+_INTENT_SEEDS = [
+    ("when is the exam", "exam"),
+    ("exam date", "exam"),
+    ("when is the quiz", "exam"),
+    ("when do we write the final", "exam,final"),
+    ("what chapters are in the mid", "exam,mid"),
+    ("what do we have to submit", "assignment"),
+    ("assignment deadline", "assignment"),
+    ("when is the assignment due", "assignment"),
+    ("when is the homework due", "assignment"),
+    ("where are the slides", "material"),
+    ("send me the notes", "material"),
+    ("course materials", "material"),
+    ("any class news", "update"),
+    ("what did i miss in class", "update"),
+    ("is class cancelled", "update"),
+    ("any announcement", "update"),
+]
+_INTENT_LABELS = {"exam", "assignment", "material", "update", "final", "mid"}
+_INTENT_STOP = {
+    "the", "a", "an", "is", "are", "was", "were", "be", "do", "does", "did",
+    "we", "i", "you", "me", "my", "our", "to", "of", "in", "on", "at", "for",
+    "and", "or", "any", "what", "when", "where", "which", "who", "how", "it",
+    "this", "that", "there", "have", "has", "will", "can", "could", "should",
+    "would", "please", "tell", "show", "give", "send", "need", "get",
+}
+
+
+def _norm_phrase(text: str) -> str:
+    t = _fix_class_typos((text or "").lower())
+    t = re.sub(r"[^a-z0-9+#. ]+", " ", t)
+    return " ".join(t.split())
+
+
+def _phrase_score(a: str, b: str) -> float:
+    if not a or not b:
+        return 0.0
+    ratio = difflib.SequenceMatcher(None, a, b).ratio()
+    ca = {w for w in a.split() if w not in _INTENT_STOP}
+    cb = {w for w in b.split() if w not in _INTENT_STOP}
+    if not ca or not cb:
+        return ratio
+    overlap = len(ca & cb) / max(1, min(len(ca), len(cb)))
+    return 0.55 * ratio + 0.45 * overlap
+
+
+def _intent_examples() -> list[tuple[str, str]]:
+    rows = db().execute(
+        "select phrase,intent from intent_examples").fetchall()
+    return [(p, i) for p, i in rows] + list(_INTENT_SEEDS)
+
+
+def match_intent(text: str) -> str:
+    """Best learned/seed label for a phrasing, or "" when not confident."""
+    q = _norm_phrase(text)
+    if not q:
+        return ""
+    scored = sorted(
+        ((_phrase_score(q, _norm_phrase(p)), i)
+         for p, i in _intent_examples()),
+        reverse=True)
+    if not scored:
+        return ""
+    best, label = scored[0]
+    second = scored[1][0] if len(scored) > 1 else 0.0
+    if best < 0.72 or best - second < 0.04:
+        return ""
+    return label
+
+
+def _intent_cats(label: str) -> tuple[list[str], str]:
+    cats, qualifier = [], ""
+    for tok in re.split(r"[,\s]+", (label or "").lower()):
+        if tok in ("exam", "assignment", "material", "update"):
+            if tok not in cats:
+                cats.append(tok)
+        elif tok in ("final", "mid"):
+            qualifier = tok
+    if qualifier and "exam" not in cats:
+        cats.append("exam")
+    return cats, qualifier
+
+
+def remember_intent(text: str, label: str, source: str = "bot") -> bool:
+    phrase = " ".join((text or "").split())[:300]
+    label = ",".join(x for x in re.split(r"[,\s]+", (label or "").lower())
+                     if x in _INTENT_LABELS)[:40]
+    if not phrase or not label:
+        return False
+    cur = db().execute(
+        "insert or ignore into intent_examples(phrase,intent,source,ts)"
+        " values (?,?,?,?)", (phrase, label, source, time.time()))
+    db().commit()
+    return bool(cur.rowcount)
+
+
+def log_route(text: str, route: str) -> None:
+    try:
+        db().execute(
+            "insert into route_log(text,route,ts) values (?,?,?)",
+            (" ".join((text or "").split())[:300], str(route)[:40],
+             time.time()))
+        db().commit()
+    except Exception as e:
+        log(f"route log: {type(e).__name__}: {e}")
+
+
+def unmatched_questions(limit: int = 8) -> list[tuple[str, int]]:
+    rows = db().execute(
+        "select text,count(*) c from route_log where route='unmatched-class'"
+        " and ts>=? group by text order by c desc, max(ts) desc limit ?",
+        (time.time() - 30 * 86400, int(limit))).fetchall()
+    return [(r[0], r[1]) for r in rows]
+
+
+def intent_card() -> str:
+    learned = db().execute(
+        "select count(*) from intent_examples where source='user'").fetchone()[0]
+    auto = db().execute(
+        "select count(*) from intent_examples where source='bot'").fetchone()[0]
+    rows = [
+        ui.field("🧠", "Learned", f"{learned} from you · {auto} from the model"),
+        ui.field("🌱", "Built-in", str(len(_INTENT_SEEDS))),
+    ]
+    miss = unmatched_questions()
+    if miss:
+        rows.append("**Class questions the router could not classify**")
+        for text, count in miss:
+            rows.append(f"• `{ui.clip(text, 70)}`"
+                        + (f" · ×{count}" if count > 1 else ""))
+        rows.append("Teach one: `/intent add <phrase> => exam`")
+    else:
+        rows.append("No unmatched class questions in the last 30 days.")
+    rows.append("Labels: `exam`, `assignment`, `material`, `update`, "
+                "`final`, `mid`.")
+    return ui.card("🧭 **Intent routing**", rows,
+                   "A learned label only opens a safe card; facts still come "
+                   "from real posts.")
+
+
+def intent_buttons() -> list[list[Button]]:
+    return [[Button.inline("🔄 Refresh", b"in:refresh"),
+             Button.inline("📚 Class brief", b"cls:brief")],
+            [Button.inline("🏠 Menu", b"menu:home")]]
+
+
 _CHAT_BUSY: set[int] = set()
+
+
+# ------------------------------------------------------ prompt versions ------
+# Prompts may change over time, but every version is stored, shown and
+# reversible. A prompt can change how a post is read or how an answer is
+# worded; it never becomes a source of facts.
+
+_AGENDA_PROMPT = (
+    "You extract academic schedule facts from a university class post. "
+    "Today is [[today]] ([[weekday]]), local time [[time]]. "
+    "Resolve relative dates (tomorrow, next Thursday) to YYYY-MM-DD. "
+    'Reply JSON only: {"items":[{"kind":"class|exam|midterm|quiz|assignment|'
+    'deadline|event|cancel","course":"","title":"short","date":"YYYY-MM-DD",'
+    '"time":"HH:MM","note":"room/instructions/change","status":"active|cancelled"}],'
+    '"summary":"one plain sentence"}. '
+    'Use kind "cancel" when a class or exam is cancelled, moved or replaced. '
+    "Only include schedule, exam, assignment, deadline, room or change facts. "
+    'If there are none, return {"items":[]}.'
+)
+
+PROMPT_DEFAULTS = {"agenda.extract": _AGENDA_PROMPT, **rag.PROMPT_DEFAULTS}
+_PROMPT_CACHE: dict[str, str] = {}
+
+
+def active_prompt(name: str, default: str | None = None) -> str:
+    """The active body for a prompt name, or its built-in default."""
+    if name in _PROMPT_CACHE:
+        return _PROMPT_CACHE[name]
+    body = ""
+    try:
+        row = db().execute(
+            "select body from prompt_versions where name=? and active=1 "
+            "order by id desc limit 1", (name,)).fetchone()
+        if row and str(row[0] or "").strip():
+            body = str(row[0])
+    except Exception as e:
+        log(f"prompt read: {type(e).__name__}: {e}")
+    if not body:
+        body = PROMPT_DEFAULTS.get(name) or default or ""
+    _PROMPT_CACHE[name] = body
+    return body
+
+
+def _prompt_versions(name: str) -> list[tuple[int, int, str, float, int]]:
+    return db().execute(
+        "select id,active,note,created,length(body) from prompt_versions "
+        "where name=? order by id desc limit 10", (name,)).fetchall()
+
+
+def prompt_save(name: str, body: str, note: str = "") -> int:
+    """Store a new prompt version, inactive until it is chosen."""
+    name = (name or "").strip()
+    body = (body or "").strip()
+    if name not in PROMPT_DEFAULTS or len(body) < 40 or len(body) > 8000:
+        return 0
+    cur = db().execute(
+        "insert into prompt_versions(name,body,note,active,created) "
+        "values (?,?,?,0,?)", (name, body, (note or "")[:120], time.time()))
+    db().commit()
+    return int(cur.lastrowid or 0)
+
+
+def prompt_activate(name: str, version_id: int) -> bool:
+    if name not in PROMPT_DEFAULTS:
+        return False
+    row = db().execute("select id from prompt_versions where id=? and name=?",
+                       (int(version_id), name)).fetchone()
+    if row is None:
+        return False
+    db().execute("update prompt_versions set active=0 where name=?", (name,))
+    db().execute("update prompt_versions set active=1 where id=?",
+                 (int(version_id),))
+    db().commit()
+    _PROMPT_CACHE.pop(name, None)
+    return True
+
+
+def prompt_reset(name: str) -> bool:
+    if name not in PROMPT_DEFAULTS:
+        return False
+    db().execute("update prompt_versions set active=0 where name=?", (name,))
+    db().commit()
+    _PROMPT_CACHE.pop(name, None)
+    return True
+
+
+def prompt_versions_card() -> str:
+    rows = []
+    for name in PROMPT_DEFAULTS:
+        saved = db().execute(
+            "select count(*) from prompt_versions where name=?",
+            (name,)).fetchone()[0]
+        act = db().execute(
+            "select id,length(body) from prompt_versions "
+            "where name=? and active=1 order by id desc limit 1",
+            (name,)).fetchone()
+        if act:
+            rows.append(ui.field("✅", name,
+                                 f"v{act[0]} active · {ui.num(act[1])} chars "
+                                 f"· {saved} saved"))
+        else:
+            rows.append(ui.field("🧩", name,
+                                 f"built-in · {ui.num(len(active_prompt(name)))} "
+                                 f"chars · {saved} saved"))
+    return ui.card("🧩 **Prompt versions**", rows,
+                   "A prompt changes wording, never facts. `/prompts show "
+                   "<name>` to read it, `/prompts add` to try one.")
+
+
+def prompt_buttons() -> list[list[Button]]:
+    names = list(PROMPT_DEFAULTS)
+    buttons, row = [], []
+    for name in names:
+        row.append(Button.inline(f"🧩 {name}", f"pm:{name}".encode()))
+        if len(row) == 2:
+            buttons.append(row)
+            row = []
+    if row:
+        buttons.append(row)
+    buttons.append([Button.inline("🔄 Refresh", b"pm:list"),
+                    Button.inline("🏠 Menu", b"menu:home")])
+    return buttons
+
+
+def prompt_detail_card(name: str) -> str:
+    if name not in PROMPT_DEFAULTS:
+        return ui.card("🧩 **Prompt versions**", ["Unknown prompt name."],
+                       "`/prompts` lists every name.")
+    versions = _prompt_versions(name)
+    rows = [f"**{ui.clip(active_prompt(name), 700)}**"]
+    if versions:
+        rows.append("**Saved versions**")
+        for vid, active, note, created, size in versions:
+            when = (dt.datetime.fromtimestamp(created).strftime("%d %b %H:%M")
+                    if created else "")
+            mark = "✅ active" if active else "use"
+            rows.append(f"`v{vid}` · {mark} · {ui.num(size)} chars · {when}"
+                        + (f" · {ui.clip(note, 40)}" if note else ""))
+    else:
+        rows.append("No saved versions yet — the built-in one is in use.")
+    return ui.card(f"🧩 **{name}**", rows,
+                   "Tap a version to use it, or reset to the built-in prompt.")
+
+
+def prompt_detail_buttons(name: str) -> list[list[Button]]:
+    buttons, row = [], []
+    for vid, active, _note, _created, _size in _prompt_versions(name):
+        if active:
+            continue
+        row.append(Button.inline(f"Use v{vid}", f"pv:{name}:{vid}".encode()))
+        if len(row) == 3:
+            buttons.append(row)
+            row = []
+    if row:
+        buttons.append(row)
+    buttons.append([Button.inline("↩️ Built-in", f"pr:{name}".encode()),
+                    Button.inline("🔄 Refresh", f"pm:{name}".encode())])
+    buttons.append([Button.inline("⬅️ Prompts", b"pm:list"),
+                    Button.inline("🏠 Menu", b"menu:home")])
+    return buttons
 
 
 async def chat(worker, uid: int, text: str, event) -> None:
@@ -12314,14 +12711,25 @@ async def chat(worker, uid: int, text: str, event) -> None:
         return
     cats = _agenda_cats(low)
     if not cats and _class_ask(low):
-        # Wording that our synonyms miss still gets a semantic read. The
-        # model only picks a category; the posts below stay authoritative.
-        intent = await _llm_intent(body)
-        cats = intent["cats"]
-        if cats:
-            low = " ".join([low] + intent["courses"]
-                           + ([intent["qualifier"]] if intent["qualifier"]
-                              else []))
+        learned = match_intent(body)
+        if learned:
+            cats, qualifier = _intent_cats(learned)
+            if cats:
+                log_route(body, "intent:" + learned)
+                if qualifier:
+                    low = low + " " + qualifier
+        if not cats:
+            # Wording that our synonyms miss still gets a semantic read. The
+            # model only picks a category; the posts below stay authoritative.
+            intent = await _llm_intent(body)
+            cats = intent["cats"]
+            if cats:
+                label = ",".join(cats + ([intent["qualifier"]]
+                                         if intent["qualifier"] else []))
+                remember_intent(body, label)
+                low = " ".join([low] + intent["courses"]
+                               + ([intent["qualifier"]] if intent["qualifier"]
+                                  else []))
     if cats:
         await event.respond(_agenda_cat_card(cats, low),
                             buttons=[[Button.inline("🗓 Schedule", b"menu:schedule")],
@@ -12347,6 +12755,7 @@ async def chat(worker, uid: int, text: str, event) -> None:
     if _class_ask(low):
         # A class question we cannot classify still gets the honest brief
         # instead of a dead end or a made-up answer.
+        log_route(body, "unmatched-class")
         await event.respond(class_brief_card(7),
                             buttons=class_brief_buttons(7))
         return
@@ -12363,6 +12772,7 @@ async def chat(worker, uid: int, text: str, event) -> None:
                             "give me one more moment.")
         return
     _CHAT_BUSY.add(uid)
+    log_route(body, "chat")
     note = None
     try:
         note = await safe_send(event.client, uid, "🧠 **Thinking…**")

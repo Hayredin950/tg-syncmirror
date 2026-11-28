@@ -72,6 +72,27 @@ REVIEW_CASES: list[tuple[str, bool]] = [
     ("Lecture notes for chapter 3 are uploaded", False),
 ]
 
+# Prompt bodies that must stay JSON-only and substantial, even after an edit.
+PROMPT_NAMES = ("agenda.extract", "rag.answer", "rag.deep", "rag.rerank")
+
+# Phrasings the router should learn, and ones it must leave to the model.
+INTENT_CASES: list[tuple[str, str]] = [
+    ("when is the wireless exam", "exam"),
+    ("when do we write the final", "exam,final"),
+    ("what chapters are in the mid", "exam,mid"),
+    ("what do we need to submit", "assignment"),
+    ("when is the assignment due", "assignment"),
+    ("where can i find the slides", "material"),
+    ("send me the lecture notes", "material"),
+    ("any class news", "update"),
+    ("what did i miss in class", "update"),
+    ("is class cancelled tomorrow", "update"),
+    ("what is the weather tomorrow", ""),
+    ("book me a flight", ""),
+    ("the exam was hard", ""),
+    ("tell me a joke", ""),
+]
+
 
 def ensure(conn) -> None:
     conn.executescript("""
@@ -131,7 +152,8 @@ def seed_index_cases(conn, limit: int = 20) -> int:
     return added
 
 
-def run(conn, parse_date, search, guard=None, review=None) -> dict:
+def run(conn, parse_date, search, guard=None, review=None,
+        intent=None, prompts=None) -> dict:
     """Run every frozen case. Never raises for a single bad case."""
     ensure(conn)
     seed(conn)
@@ -206,14 +228,46 @@ def run(conn, parse_date, search, guard=None, review=None) -> dict:
                 review_fail.append({"case": text[:50],
                                     "want": "queue" if should_queue else "ignore"})
 
+    intent_ok, intent_fail = 0, []
+    if intent is not None:
+        for text, want in INTENT_CASES:
+            try:
+                got = str(intent(text) or "")
+            except Exception as e:                   # noqa: BLE001
+                got = f"error:{type(e).__name__}"
+            if got == want:
+                intent_ok += 1
+            else:
+                intent_fail.append({"case": text[:50],
+                                    "want": want or "(none)",
+                                    "got": got or "(none)"})
+
+    prompt_ok, prompt_fail = 0, []
+    if prompts is not None:
+        for name in PROMPT_NAMES:
+            try:
+                body = str(prompts(name) or "")
+            except Exception as e:                   # noqa: BLE001
+                body = ""
+                prompt_fail.append({"case": name, "error": type(e).__name__})
+                continue
+            if len(body) >= 80 and "json" in body.lower():
+                prompt_ok += 1
+            else:
+                prompt_fail.append({"case": name,
+                                    "why": "empty, too short, or not JSON-only"})
+
     total = (len(dates) + len(cases)
              + (len(GUARD_CASES) if guard else 0)
-             + (len(REVIEW_CASES) if review else 0))
+             + (len(REVIEW_CASES) if review else 0)
+             + (len(INTENT_CASES) if intent else 0)
+             + (len(PROMPT_NAMES) if prompts else 0))
     passed = (date_ok + index_ok
               + ((len(GUARD_CASES) - len(guard_fail)) if guard else 0)
-              + review_ok)
+              + review_ok + intent_ok + prompt_ok)
     score = round(passed / total, 3) if total else 0.0
-    ok = not date_fail and not index_fail and not guard_fail and not review_fail
+    ok = (not date_fail and not index_fail and not guard_fail
+          and not review_fail and not intent_fail and not prompt_fail)
 
     detail = json.dumps({
         "dates": {"ok": date_ok, "total": len(dates), "fail": date_fail[:8]},
@@ -221,6 +275,11 @@ def run(conn, parse_date, search, guard=None, review=None) -> dict:
         "guard": {"invented": invented, "fail": guard_fail[:8]},
         "review": {"ok": review_ok, "total": len(REVIEW_CASES) if review else 0,
                    "fail": review_fail[:8]},
+        "intent": {"ok": intent_ok, "total": len(INTENT_CASES) if intent else 0,
+                   "fail": intent_fail[:8]},
+        "prompts": {"ok": prompt_ok,
+                    "total": len(PROMPT_NAMES) if prompts else 0,
+                    "fail": prompt_fail[:8]},
     }, ensure_ascii=False)
     conn.execute(
         "insert into learning_runs(ts,name,passed,score,detail) "
@@ -233,7 +292,13 @@ def run(conn, parse_date, search, guard=None, review=None) -> dict:
             "guard": {"invented": invented, "fail": guard_fail},
             "review": {"ok": review_ok,
                        "total": len(REVIEW_CASES) if review else 0,
-                       "fail": review_fail}}
+                       "fail": review_fail},
+            "intent": {"ok": intent_ok,
+                       "total": len(INTENT_CASES) if intent else 0,
+                       "fail": intent_fail},
+            "prompts": {"ok": prompt_ok,
+                        "total": len(PROMPT_NAMES) if prompts else 0,
+                        "fail": prompt_fail}}
 
 
 def last_run(conn) -> dict | None:

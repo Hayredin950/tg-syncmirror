@@ -247,3 +247,45 @@ instead of the bot.
 `@xcon750` is a **user account**, not a group. A bot can only write to a user
 who has pressed Start on it. Otherwise use a group/channel where the bot is a
 member (`@name`, `-100…` id, or invite link with `--join`).
+
+## Simulation and tests
+
+`simulate.py` runs the assistant through fake Telegram events, against a
+throwaway copy of `assistant.db`, with the model switched off. It never sends
+a message and never writes to the live database.
+
+```bash
+./.venv/bin/python simulate.py          # 65 fast offline checks
+./.venv/bin/python simulate.py --rag    # + live index, rerank, long RAG
+```
+
+What it checks:
+
+| Group | Example |
+| --- | --- |
+| dates | `9 Dec`, `tomorrow`, `20/11`, `in two weeks`, year rollover |
+| routing | `when is the assignment due` → `assignment`; `tell me a joke` → none |
+| review | an exam with no date is queued; ordinary chatter is ignored |
+| prompts | save a version, activate it, read the card, reset to built-in |
+| commands | `/prompts`, `/intent`, `/review`, `/eval` through a fake event |
+| chat | a real DM question answered from real posts, no invented date |
+| buttons | command-centre groups and prompt callback payloads |
+| rag | `--rag`: light+graph, dense+rerank, cited answer, long summary |
+
+Every line prints `ok` or `FAIL`; the exit code is non-zero if anything fails.
+The same frozen cases power `/eval` inside the bot, so a change that breaks
+the simulation also fails the nightly eval.
+
+### Prompt versions in practice
+
+```text
+/prompts                          list names, active version and saved count
+/prompts show rag.answer          read the active body
+/prompts add rag.answer <body>    save a new, inactive version
+/prompts use rag.answer 3         activate version 3
+/prompts reset rag.answer         go back to the built-in prompt
+```
+
+The 🧩 **Prompts** button in the command centre opens the same actions, with
+one button per version. A prompt can change wording and extraction style;
+dates and facts still come only from real class posts.

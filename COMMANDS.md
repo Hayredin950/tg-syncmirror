@@ -110,6 +110,8 @@ syncmirror login --status
 /reset               clear the chat history (memory and schedule stay)
 /eval                run the frozen date, index and invented-date checks
 /review              class posts with no readable date; add or dismiss one
+/intent              phrasings the router has learned, and unmatched questions
+/prompts             versioned prompts: read, try and roll back
 ```
 
 ### Eval and review (facts never learn)
@@ -123,6 +125,9 @@ syncmirror login --status
   post must come back in the top five.
 - **Review queue** — posts that should wait for you (exam with no date) must
   be queued, and ordinary chatter must not be.
+- **Routing** — 14 phrasings, including the ones that must stay unmatched.
+- **Prompts** — every active prompt must still be substantial and ask for
+  JSON only, so a bad edit cannot quietly change the contract.
 - **Invented dates** — an answer that names a date the posts do not contain
   must be caught. This is a hard fail, not a score.
 
@@ -132,6 +137,34 @@ A nightly run stores the result in `learning_runs` and DMs you if it fails.
 `/review` lists class posts that mention an exam, quiz, assignment or
 deadline but no readable date. They are never shown as facts. Confirm one
 with `/review add <id> YYYY-MM-DD`, or dismiss it with `/review skip <id>`.
+
+### Routing by meaning (`/intent`)
+
+Every free-text question is logged with the route it took. When a class
+question falls through to the generic brief, it is kept as an unmatched
+query. `/intent` shows those, plus how many phrasings are learned.
+
+- `/intent add when is the lab report due => assignment`
+- labels: `exam`, `assignment`, `material`, `update`, `final`, `mid`
+
+A learned label only chooses a safe, read-only card. Dates and facts still
+come from the real class posts, and the same phrasing set is checked by
+`/eval` (routing accuracy) before any change is trusted.
+
+### Prompt versions (`/prompts`)
+
+Four prompts may change over time: `agenda.extract`, `rag.answer`,
+`rag.deep`, `rag.rerank`. Every saved body is kept and only one is active.
+
+- `/prompts` — every name, its active version and how many are saved
+- `/prompts show rag.answer` — read the active body
+- `/prompts add rag.answer <body>` — save a new version (inactive)
+- `/prompts use rag.answer 3` — activate that version
+- `/prompts reset rag.answer` — go back to the built-in prompt
+
+A prompt changes wording and extraction style, never facts. `/eval` refuses
+a version that is empty, too short, or no longer asks for JSON only. Tapping
+a prompt name in the 🧩 Prompts card opens the same actions as buttons.
 
 ### Journal and questions
 

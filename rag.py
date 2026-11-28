@@ -154,6 +154,7 @@ class Ctx:
     llm_ready: Callable[[], bool] = lambda: False
     ref_link: Callable[[str, int], str] = lambda ref, mid: ""
     allowed_refs: Callable[[], set[str]] = lambda: set()
+    prompt: Callable[[str, str], str] = lambda name, default: default
     now: Callable[[], float] = time.time
 
 
@@ -167,7 +168,7 @@ _LAST_INDEX = 0.0
 
 def init(conn: sqlite3.Connection, *, norm, clip, course_labels, fix_typos,
          log, llm_json=None, llm_ready=None, ref_link=None,
-         allowed_refs=None, now=None) -> None:
+         allowed_refs=None, now=None, prompt=None) -> None:
     """Inject the host's helpers once, after assistant.py has loaded."""
     global _C, _READY
     _C = Ctx(conn=conn, norm=norm, clip=clip, course_labels=course_labels,
@@ -175,6 +176,7 @@ def init(conn: sqlite3.Connection, *, norm, clip, course_labels, fix_typos,
              llm_ready=llm_ready or (lambda: False),
              ref_link=ref_link or (lambda ref, mid: ""),
              allowed_refs=allowed_refs or (lambda: set()),
+             prompt=prompt or (lambda name, default: default),
              now=now or time.time)
     _READY = False
 
@@ -831,13 +833,7 @@ async def _rerank(query: str, hits: list[dict], fast: bool) -> list[dict]:
         when = time.strftime("%d %b", time.localtime(h["ts"])) if h["ts"] else ""
         lines.append(f"{i}. [{h['kind'] or 'post'}] {when} "
                      f"{ctx.clip(h['topic'] or '', 26)} :: {_snippet(h['text'])}")
-    system = (
-        "You rank university class posts by how well each one answers the "
-        "student's question. Prefer posts that mention the same course, exact "
-        "dates, file names, rooms or instructions. Ignore greetings, jokes and "
-        "off-topic chatter. Reply JSON only: {\"order\":[post numbers, best "
-        "first]}. Include only numbers that are useful, at most 12."
-    )
+    system = _ctx().prompt("rag.rerank", _RERANK_PROMPT)
     user = "Question: " + _one_line(query)[:500] + "\n\nPosts:\n" + "\n".join(lines)
     data = await ctx.llm_json(
         system, user, {"order": []}, fast=fast, max_tokens=140,
@@ -1029,18 +1025,47 @@ def _now_line() -> str:
             "ago'; only name an exact date if the posts contain it.")
 
 
+_ANSWER_PROMPT = (
+    "You answer a university student's question about his classes using "
+    "ONLY the numbered posts below. Rules: never invent a date, time, "
+    "course, room or filename; if the posts do not prove it, say it is "
+    "not confirmed; keep exact names and numbers; cite the post numbers "
+    "you used like [2]. If two posts disagree about the same exam, class "
+    "or deadline, give both versions and say which post is newer; never "
+    "silently pick one. If the question asks for a summary, group the "
+    "points by course and keep it short. Reply JSON only: "
+    '{"answer":"plain text","cites":[numbers],"confidence":"high|medium|low"}.'
+)
+
+_DEEP_PROMPT = (
+    "Summarise these university class posts for the student. Group by "
+    "course, lead with what changed or is due, keep exact dates and names, "
+    "and cite post numbers like [3]. If two posts disagree, show both and "
+    "which is newer. Never add facts that are not in the "
+    "posts. Reply JSON only: {\"answer\":\"short grouped summary\","
+    "\"cites\":[numbers]}."
+)
+
+_RERANK_PROMPT = (
+    "You rank university class posts by how well each one answers the "
+    "student's question. Prefer posts that mention the same course, exact "
+    "dates, file names, rooms or instructions. Ignore greetings, jokes and "
+    "off-topic chatter. Reply JSON only: {\"order\":[post numbers, best "
+    "first]}. Include only numbers that are useful, at most 12."
+)
+
+
+# Versioned prompts. The host may store a newer body in `prompt_versions`;
+# the default below is always the safe fallback.
+PROMPT_DEFAULTS = {
+    "rag.answer": _ANSWER_PROMPT,
+    "rag.deep": _DEEP_PROMPT,
+    "rag.rerank": _RERANK_PROMPT,
+}
+
+
 def _answer_prompt() -> str:
-    return (
-        "You answer a university student's question about his classes using "
-        "ONLY the numbered posts below. Rules: never invent a date, time, "
-        "course, room or filename; if the posts do not prove it, say it is "
-        "not confirmed; keep exact names and numbers; cite the post numbers "
-        "you used like [2]. If two posts disagree about the same exam, class "
-        "or deadline, give both versions and say which post is newer; never "
-        "silently pick one. If the question asks for a summary, group the "
-        "points by course and keep it short. Reply JSON only: "
-        '{"answer":"plain text","cites":[numbers],"confidence":"high|medium|low"}.'
-    )
+    return _ctx().prompt("rag.answer", _ANSWER_PROMPT)
 
 
 def _fallback_answer(sources: list[dict], bad: list[str] = ()) -> str:
@@ -1142,14 +1167,7 @@ async def deep_summary(question: str, *, days: int | None = 45) -> dict:
     if not ctx.llm_json or not ctx.llm_ready():
         return {"answer": _fallback_answer(sources), "sources": sources,
                 "hits": flat, "context": context, "bad": [], "broad": True}
-    system = (
-        "Summarise these university class posts for the student. Group by "
-        "course, lead with what changed or is due, keep exact dates and names, "
-        "and cite post numbers like [3]. If two posts disagree, show both and "
-        "which is newer. Never add facts that are not in the "
-        "posts. Reply JSON only: {\"answer\":\"short grouped summary\","
-        "\"cites\":[numbers]}."
-    )
+    system = _ctx().prompt("rag.deep", _DEEP_PROMPT)
     data = await ctx.llm_json(
         system,
         f"{_now_line()}\n\nPosts:\n{context}\n\n"

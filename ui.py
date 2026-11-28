@@ -191,7 +191,7 @@ def help_card() -> str:
         "`/waiting` · "
         "`/ai` · `/style` · `/memory` · `/feed` · `/sources` · `/prefs` · "
         "`/digest` · `/discover` · `/topics` · `/checkin` · `/jobs` · "
-        "`/eval` · `/review` · "
+        "`/eval` · `/review` · `/intent` · `/prompts` · "
         "`/mirror` · `/cancel` · `/help`"
     )
 

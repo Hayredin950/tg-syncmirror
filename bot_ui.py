@@ -515,6 +515,8 @@ CMD_DESC = {
     "rebuild": "repair the agenda from real class posts",
     "eval": "frozen date, index and invented-date checks",
     "review": "class posts with no readable date, kept for you",
+    "intent": "learn new phrasings for class questions",
+    "prompts": "versioned prompts: read, try and roll back",
     "mirror": "start a new mirror job",
     "cancel": "stop the running job or clear a mode",
     "reset": "clear this chat's history",
@@ -531,6 +533,7 @@ CMD_GROUPS = [
         ("📄", "Materials", "materials"),
         ("🔎", "Search posts", "lookup"),
         ("🧠", "Index", "rag"),
+        ("🧭", "Routing", "intent"),
         ("🆕", "Raw posts", "changes"),
         ("❓", "Ask", "ask"),
         ("📅", "Today", "today"),
@@ -563,6 +566,7 @@ CMD_GROUPS = [
         ("🧩", "Rebuild", "rebuild"),
         ("🧪", "Eval", "eval"),
         ("🧐", "Review", "review"),
+        ("🧩", "Prompts", "prompts"),
         ("🧾", "Jobs", "jobs"),
         ("⚙️", "Settings", "settings"),
         ("⚡", "Mirror", "mirror"),
@@ -814,6 +818,13 @@ async def run_command_button(event, name: str) -> None:
         return
     if name == "review":
         await safe_edit(event, assistant.review_card(), buttons=back)
+        return
+    if name == "intent":
+        await safe_edit(event, assistant.intent_card(), buttons=back)
+        return
+    if name == "prompts":
+        await safe_edit(event, assistant.prompt_versions_card(),
+                        buttons=assistant.prompt_buttons())
         return
     if name == "jobs":
         text, buttons = jobs_payload(uid)
@@ -2327,7 +2338,8 @@ def main() -> None:
                    "/materials", "/dm", "/contacts", "/people", "/waiting",
                    "/unanswered", "/health", "/backup", "/rebuild",
                    "/lookup", "/find", "/rag", "/eval", "/evals",
-                   "/review", "/queue"):
+                   "/review", "/queue", "/intent", "/intents", "/route",
+                   "/prompts", "/prompt"):
             if await assistant.command(event, cmd, text.split()[1:]):
                 return
         if cmd == "/menu":
@@ -2528,6 +2540,37 @@ def main() -> None:
         if data.startswith("rv:"):
             await safe_edit(event, assistant.review_card(),
                             buttons=assistant.review_buttons())
+            return
+        if data.startswith("in:"):
+            await safe_edit(event, assistant.intent_card(),
+                            buttons=assistant.intent_buttons())
+            return
+        if data.startswith("pm:"):
+            name = data[3:]
+            if name == "list":
+                await safe_edit(event, assistant.prompt_versions_card(),
+                                buttons=assistant.prompt_buttons())
+            else:
+                await safe_edit(event, assistant.prompt_detail_card(name),
+                                buttons=assistant.prompt_detail_buttons(name))
+            return
+        if data.startswith("pv:"):
+            name, _, vid = data[3:].partition(":")
+            if not vid.isdigit() or not assistant.prompt_activate(name, int(vid)):
+                await event.answer("That version is gone", alert=True)
+                return
+            await event.answer(f"Using v{vid}")
+            await safe_edit(event, assistant.prompt_detail_card(name),
+                            buttons=assistant.prompt_detail_buttons(name))
+            return
+        if data.startswith("pr:"):
+            name = data[3:]
+            if not assistant.prompt_reset(name):
+                await event.answer("Unknown prompt", alert=True)
+                return
+            await event.answer("Built-in prompt restored")
+            await safe_edit(event, assistant.prompt_detail_card(name),
+                            buttons=assistant.prompt_detail_buttons(name))
             return
         if assistant.claims_cb(data):
             await assistant.handle_cb(event, event.client, WORKER, uid)

@@ -10,6 +10,8 @@ backup - Snapshot the database now
 rebuild - Repair the agenda from real class posts
 eval - Frozen date, index and invented-date checks
 review - Class posts with no readable date, kept for you
+intent - Learn new phrasings for class questions
+prompts - Versioned prompts: read, try and roll back
 jobs - Recent mirror jobs
 settings - Mirror defaults
 ask - Ask about class, exams, assignments or the day
