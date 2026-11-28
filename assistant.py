@@ -6835,7 +6835,7 @@ async def command(event, cmd: str, args: list[str]) -> bool:
             return True
         note = await event.respond("🧪 **Running the frozen eval set…**")
         try:
-            card = eval_card(run_eval())
+            card = eval_card(await asyncio.to_thread(run_eval))
         except Exception as e:
             card = ui.error_card("Eval failed", type(e).__name__, str(e)[:160])
         try:
