@@ -1318,8 +1318,11 @@ async def llm_json(system: str, user: str, fallback: dict, *,
             if "{" not in text or "}" not in text:
                 raise ValueError("empty content")
             data = json.loads(text[text.index("{"): text.rindex("}") + 1])
-            if not isinstance(data, dict) or not isinstance(
-                    data.get("reply"), str):
+            if not isinstance(data, dict):
+                raise ValueError("not an object")
+            # persona calls promise a "reply" string; schema calls may return
+            # items/headline/body instead, so only enforce what was asked for
+            if "reply" in fallback and not isinstance(data.get("reply"), str):
                 raise ValueError("no reply field")
             _remember_good(model, keys, key)
             return data
