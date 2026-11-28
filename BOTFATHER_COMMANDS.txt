@@ -8,6 +8,11 @@ status - Mirror status and the current job
 jobs - Recent mirror jobs
 settings - Mirror defaults
 ask - Ask about class, exams, assignments or the day
+brief - Short simplified class brief with insights
+summary - Same as /brief
+class - Same as /brief
+exams - Only the exams with countdown and coverage
+materials - Class files grouped by course
 changes - Newest posts from your real class sources
 today - What happened today
 yesterday - What happened yesterday

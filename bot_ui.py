@@ -468,6 +468,9 @@ async def show_settings(event) -> None:
 CMD_DESC = {
     "ask": "ask about class, exams, assignments or the day",
     "changes": "newest class posts from your real sources",
+    "brief": "the short, simplified class brief with insights",
+    "exams": "only the exams, with countdown and coverage",
+    "materials": "files grouped by course",
     "today": "what happened today",
     "yesterday": "what happened yesterday",
     "schedule": "the week's schedule and exams",
@@ -499,9 +502,12 @@ CMD_DESC = {
 }
 
 CMD_GROUPS = [
-    ("class", "📚", "Class", "exams, assignments, updates, schedule", [
+    ("class", "📚", "Class", "brief, exams, materials, schedule", [
+        ("📋", "Brief", "brief"),
+        ("📝", "Exams", "exams"),
+        ("📄", "Materials", "materials"),
+        ("🆕", "Raw posts", "changes"),
         ("❓", "Ask", "ask"),
-        ("🆕", "Changes", "changes"),
         ("📅", "Today", "today"),
         ("📆", "Yesterday", "yesterday"),
         ("🗓", "Schedule", "schedule"),
@@ -615,11 +621,30 @@ async def run_command_button(event, name: str) -> None:
     if name == "ask":
         await safe_edit(event, assistant.ask_card(), buttons=assistant.ask_buttons())
         return
+    if name == "brief":
+        await safe_edit(event, assistant.class_brief_card(7),
+                        buttons=assistant.class_brief_buttons(7))
+        return
+    if name == "exams":
+        await safe_edit(event, assistant.exam_brief_card(), buttons=[
+            [Button.inline("📚 Class brief", b"cls:brief"),
+             Button.inline("📄 Materials", b"cls:materials")],
+            [Button.inline("⬅️ Commands", b"cmd:home"),
+             Button.inline("🏠 Menu", b"menu:home")]])
+        return
+    if name == "materials":
+        await safe_edit(event, assistant.class_materials_card(30), buttons=[
+            [Button.inline("📚 Class brief", b"cls:brief"),
+             Button.inline("📝 Exams", b"cls:exams")],
+            [Button.inline("⬅️ Commands", b"cmd:home"),
+             Button.inline("🏠 Menu", b"menu:home")]])
+        return
     if name == "changes":
         await safe_edit(event, assistant.class_changes_card(7),
-                        buttons=[[Button.inline("🗓 Schedule", b"cmd:run:schedule"),
+                        buttons=[[Button.inline("✨ Simpler view", b"cls:brief"),
                                   Button.inline("📅 Today", b"cmd:run:today")],
-                                 [Button.inline("⬅️ Commands", b"cmd:home")]])
+                                 [Button.inline("⬅️ Commands", b"cmd:home"),
+                                  Button.inline("🏠 Menu", b"menu:home")]])
         return
     if name in ("today", "yesterday"):
         off = 0 if name == "today" else 1
@@ -2235,7 +2260,8 @@ def main() -> None:
                    "/style", "/voice", "/memory", "/remember", "/forget",
                    "/reset", "/drafts", "/today", "/yesterday", "/history",
                    "/schedule", "/discover", "/scan", "/checkin", "/topics",
-                   "/changes", "/dm", "/contacts", "/people", "/waiting",
+                   "/changes", "/brief", "/summary", "/class", "/exams",
+                   "/materials", "/dm", "/contacts", "/people", "/waiting",
                    "/unanswered"):
             if await assistant.command(event, cmd, text.split()[1:]):
                 return

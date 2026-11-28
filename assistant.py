@@ -6586,15 +6586,43 @@ async def command(event, cmd: str, args: list[str]) -> bool:
                      [Button.inline("🏠 Menu", b"menu:home")]])
         return True
 
-    if cmd == "/changes":
+    if cmd in ("/brief", "/summary", "/class"):
         days = 7
         if args and args[0].isdigit():
             days = max(1, min(60, int(args[0])))
+        await event.respond(class_brief_card(days),
+                            buttons=class_brief_buttons(days))
+        return True
+
+    if cmd == "/exams":
         await event.respond(
-            class_changes_card(days),
-            buttons=[[Button.inline("❓ Ask about class", b"menu:ask"),
-                      Button.inline("🗓 Schedule", b"menu:schedule")],
+            exam_brief_card(" ".join(args)),
+            buttons=[[Button.inline("📚 Class brief", b"cls:brief"),
+                      Button.inline("📄 Materials", b"cls:materials")],
                      [Button.inline("🏠 Menu", b"menu:home")]])
+        return True
+
+    if cmd == "/materials":
+        await event.respond(
+            class_materials_card(30),
+            buttons=[[Button.inline("📚 Class brief", b"cls:brief"),
+                      Button.inline("📝 Exams", b"cls:exams")],
+                     [Button.inline("🏠 Menu", b"menu:home")]])
+        return True
+
+    if cmd == "/changes":
+        days = 7
+        sub = args[0].lower() if args else ""
+        if sub.isdigit():
+            days = max(1, min(60, int(sub)))
+        if sub in ("raw", "all", "posts"):
+            await event.respond(
+                class_changes_card(days),
+                buttons=[[Button.inline("✨ Simpler view", b"cls:brief"),
+                          Button.inline("🏠 Menu", b"menu:home")]])
+        else:
+            await event.respond(class_brief_card(days),
+                                buttons=class_brief_buttons(days))
         return True
 
     if cmd in ("/contacts", "/people"):
@@ -8307,6 +8335,10 @@ _AGENDA_GENERIC = {
     "there", "this", "that", "next", "coming", "upcoming", "my", "our",
     "your", "for", "of", "to", "on", "in", "at", "and", "or", "me",
     "us", "it", "be", "again", "time",
+    "only", "just", "specifically", "exactly", "regarding", "related",
+    "info", "information", "details", "detail", "brief", "summary",
+    "summarize", "summarise", "simplify", "explain", "list", "all",
+    "please", "now", "currently", "latest", "recent", "new",
 }
 
 
@@ -8366,6 +8398,411 @@ def _agenda_line(row) -> str:
             + (f"\n{ui.clip(note, 110)}" if note else ""))
 
 
+# ------------------------------------------------------- class summary ------
+
+_COURSES = (
+    ("wireless", "Wireless"), ("networking", "Networking"),
+    ("network", "Networking"), ("formal", "Formal"), ("mobile", "Mobile"),
+    ("artificial intelligence", "AI"), ("ai", "AI"),
+    ("database", "Database"), ("computer architecture", "COA"),
+    ("coa", "COA"), ("data structure", "DSA"), ("dsa", "DSA"),
+    ("object oriented", "OOP"), ("oop", "OOP"),
+    ("software engineering", "SWE"), ("swe", "SWE"),
+    ("operating system", "OS"), ("computer graphics", "Graphics"),
+    ("discrete", "Discrete"), ("probability", "Probability"),
+    ("calculus", "Calculus"), ("linear algebra", "Linear Algebra"),
+    ("statistics", "Statistics"), ("entrepreneurship", "Entrepreneurship"),
+    ("inclusiveness", "Inclusiveness"), ("global trends", "Global Trends"),
+)
+
+
+def _course_key(text: str) -> str:
+    low = _fold(text or "")
+    for word, label in _COURSES:
+        if re.search(rf"\b{re.escape(word)}\b", low):
+            return label
+    return ""
+
+
+def _relative_day(d: dt.date) -> str:
+    delta = (d - dt.date.today()).days
+    if delta == 0:
+        return "today"
+    if delta == 1:
+        return "tomorrow"
+    if delta == -1:
+        return "yesterday"
+    if delta > 1:
+        return f"in {delta} days"
+    return f"{-delta} days ago"
+
+
+def _short_when(row) -> str:
+    kind, course, title, date, tm, note = row
+    d = dt.date.fromisoformat(date)
+    return (f"{d:%a %d %b}" + (f" · {tm}" if tm else " · time TBA")
+            + f" · {_relative_day(d)}")
+
+
+def _date_when(row) -> str:
+    d = dt.date.fromisoformat(row[3])
+    return f"{d:%a %d %b} · {_relative_day(d)}"
+
+
+def exam_course(row) -> str:
+    kind, course, title, date, tm, note = row
+    return _course_key(f"{course or ''} {title or ''}")
+
+
+_GENERIC_EXAM_TITLES = {
+    "exam", "exams", "mid", "mid exam", "midterm", "midterm exam",
+    "final", "final exam", "quiz", "test",
+}
+
+
+def exam_title(row) -> str:
+    """A readable exam name; never invent a course that was not posted."""
+    kind, course, title, date, tm, note = row
+    title = " ".join(str(title or "").split())
+    course = " ".join(str(course or "").split())
+    if not title or title.lower() in _GENERIC_EXAM_TITLES:
+        return "Unnamed exam"
+    if course and _course_key(course) and course.lower() not in title.lower():
+        return f"{course} {title}"
+    return title
+
+
+def _dedupe_exams(rows) -> list:
+    """One row per exam; a dated official post wins over a vague repost."""
+    out = []
+    for row in rows:
+        key = exam_course(row)
+        try:
+            day = dt.date.fromisoformat(row[3])
+        except (ValueError, TypeError):
+            out.append(row)
+            continue
+        merged = False
+        for i, old in enumerate(out):
+            if exam_course(old) != key or not key:
+                continue
+            try:
+                old_day = dt.date.fromisoformat(old[3])
+            except (ValueError, TypeError):
+                continue
+            if abs((day - old_day).days) > 2:
+                continue
+            if row[4] and not old[4]:
+                out[i] = row          # keep the version with a real time
+            merged = True
+            break
+        if not merged:
+            out.append(row)
+    return sorted(out, key=lambda r: (r[3], r[4] or ""))
+
+
+def _exam_line(row) -> str:
+    kind, course, title, date, tm, note = row
+    label = exam_title(row)
+    try:
+        d = dt.date.fromisoformat(date)
+    except ValueError:
+        return f"• **{ui.clip(label, 52)}**"
+    bits = f"{d:%a %d %b}" + (f" · {tm}" if tm else " · time TBA")
+    bits += f" · {_relative_day(d)}"
+    if label == "Unnamed exam":
+        bits += " · course not named"
+    return f"• **{ui.clip(label, 52)}** — {bits}"
+
+
+
+_FILE_EXT = r"pdf|docx?|pptx?|xlsx?|zip|rar|txt|csv"
+
+
+_COVER_LEAD = re.compile(
+    r"(?i)^\s*(?:(?:formal(?:\s+language)?|wireless|networking|network|"
+    r"mobile|database|coa|dsa|oop|swe|software\s+engineering)\s+)?"
+    r"(?:(?:mid\s+)?(?:coverage|portion(?:\s+is)?|covers?|syllabus)\b"
+    r"\s*[:\-–]?\s*)")
+_COVER_TAIL = re.compile(
+    r"(?i)\s*(?:section\s*\d+.*|(?:from\s+)?(?:the\s+)?[A-Z][a-z]+"
+    r"\s+instructor.*)\s*$")
+
+
+def _coverage_note(text: str) -> str:
+    """Turn a coverage post into one short readable line."""
+    t = " ".join((text or "").split())
+    t = _COVER_TAIL.sub("", t)
+    t = _COVER_LEAD.sub("", t).strip()
+    include = re.search(r"(?i)\binclude[s]?\s+(chapter\s+.+)$", t)
+    if include:
+        t = include.group(1).strip()
+    t = re.sub(r"\.{2,}", " · ", t)
+    t = re.sub(r"\[(\d+)\s*[-–]\s*(\d+)\]", r"\1–\2", t)
+    t = re.sub(r"(?i)\bchapters?\s+(\d+)\s*[-–]\s*(\d+)",
+               r"Chapters \1–\2", t)
+    t = re.sub(r"(?i)^chapters?\s+(\d+)\s+and\s+(?:chapter\s+)?(\d+)$",
+               r"Chapters \1 and \2", t)
+    t = re.sub(r"\s{2,}", " ", t)
+    t = re.sub(r"\s*·\s*·\s*", " · ", t)
+    t = re.sub(r"(?i)\s*nothing we did in the lab (?:will|is going to) "
+               r"be on the exam\.?$", " · no lab work on the exam", t)
+    t = t.strip(" \"'“”.,:;-")
+    if not t:
+        return ""
+    if len(t) > 150:
+        t = t[:147].rsplit(" ", 1)[0] + "…"
+    return t[:1].upper() + t[1:]
+
+
+def coverage_notes(days: int = 45, limit: int = 4) -> dict:
+    """One clean coverage line per course from real class posts."""
+    since = time.time() - days * 86400
+    rows = db().execute(
+        "select text from class_knowledge where ts >= ? and ("
+        "lower(text) like '%coverage%' or lower(text) like '%portion%' or "
+        "lower(text) like '%chapter%' or lower(text) like '%up until%' or "
+        "lower(text) like '%will be on the exam%' or "
+        "lower(text) like '%cover%') "
+        "order by ts desc limit 60", (since,)).fetchall()
+    out = {}
+    file_re = re.compile(
+        rf"(?i)\[document\]|\.(?:{_FILE_EXT})\b")
+    skip_re = re.compile(
+        r"(?i)\b(attached|textbook|reference books?|kindly share|download)\b")
+    for (text,) in rows:
+        if file_re.search(text or "") or skip_re.search(text or ""):
+            continue                  # a file upload is not a coverage note
+        key = _course_key(text)
+        if not key or key in out:
+            continue
+        note = _coverage_note(text)
+        if note and len(note) > 6:
+            out[key] = note
+        if len(out) >= limit:
+            break
+    return out
+
+
+_MEDIA_PREFIX = re.compile(
+    r"(?i)^\s*\[(?:document|file|video|audio|photo|image)\]\s*")
+_FILE_RE = re.compile(
+    rf"(?i)([\w()\[\]{{}}&,'’+.-][\w .()\[\]{{}}&,'’+.-]{{0,110}}?"
+    rf"\.(?:{_FILE_EXT}))(?![\w])")
+
+_GENERIC_TOPICS = {"discussion", "announcement", "announcements", "general",
+                   "chat", "main", "class", "classes", "topic"}
+
+
+def _clean_filename(name: str) -> str:
+    name = _MEDIA_PREFIX.sub("", name or "")
+    name = re.sub(r"(?i)^\s*(?:document|file|video|audio|photo|image)\]\s*",
+                  "", name)
+    name = re.sub(r"(?i)^\s*(?:and|or|here(?:'s| is)?|the file|file|"
+                  r"sent|uploaded)\s+", "", name)
+    return name.lstrip("] ").strip(" .")
+
+
+def _extract_files(text: str) -> list[str]:
+    """Read real filenames, never the '[document]' wrapper."""
+    found: list[str] = []
+
+    def add(name: str) -> None:
+        name = _clean_filename(name)
+        if len(name) < 5 or not re.search(rf"(?i)\.(?:{_FILE_EXT})$", name):
+            return
+        if name not in found:
+            found.append(name)
+
+    for line in (text or "").splitlines():
+        clean = _MEDIA_PREFIX.sub("", line).strip()
+        if not clean:
+            continue
+        if (len(clean) <= 140
+                and re.fullmatch(rf"(?is).+\.(?:{_FILE_EXT})", clean)):
+            add(clean)               # the whole line is the filename
+            continue
+        for match in _FILE_RE.finditer(clean):
+            add(match.group(1))
+    return found
+
+
+def material_groups(days: int = 30) -> dict:
+    """Files grouped by course, newest first."""
+    since = time.time() - days * 86400
+    rows = db().execute(
+        "select topic_name, text, ts from class_knowledge where ts >= ? and ("
+        "lower(text) like '%[document]%' or lower(text) like '%.pdf%' or "
+        "lower(text) like '%[file]%' or lower(text) like '%[video]%') "
+        "order by ts desc limit 100", (since,)).fetchall()
+    groups = {}
+    for topic, text, ts in rows:
+        files = _extract_files(text or "")
+        if not files:
+            continue
+        course = _course_key(topic or "") or _course_key(text or "")
+        if not course:
+            topic = " ".join((topic or "").split())
+            course = ("Other" if topic.lower() in _GENERIC_TOPICS or not topic
+                      else topic)
+        group = groups.setdefault(course, {"files": [], "ts": 0})
+        group["ts"] = max(group["ts"], ts or 0)
+        for name in files:
+            if name not in group["files"]:
+                group["files"].append(name)
+    return groups
+
+
+def _materials_lines(groups: dict, limit: int = 4) -> list[str]:
+    out = []
+    for course, group in sorted(groups.items(),
+                                key=lambda kv: -kv[1]["ts"])[:limit]:
+        files = group["files"]
+        names = ", ".join(files[:4])
+        if len(files) > 4:
+            names += f" +{len(files) - 4}"
+        label = "file" if len(files) == 1 else "files"
+        out.append(f"• **{ui.clip(course, 24)}** — {len(files)} {label}: "
+                   f"{ui.clip(names, 150)}")
+    return out
+
+
+def _upcoming_exams(days: int = 60):
+    return _dedupe_exams(
+        [r for r in agenda_between(days)
+         if r[0] in ("exam", "quiz", "midterm")])
+
+
+def _cancel_label(row) -> str:
+    """'No class tomorrow' becomes 'No class'; the date says the rest."""
+    kind, course, title, date, tm, note = row
+    raw = " ".join(str(note or title or "No class").split())
+    if re.search(r"(?i)\b(no class|cancell?ed|holiday|off)\b", raw):
+        return "No class"
+    raw = re.sub(r"(?i)\b(?:tomorrow|today|tonight|tmrw)\b", " ", raw)
+    raw = " ".join(raw.split()).strip(" -·,.")
+    return ui.clip(raw or "No class", 90)
+
+
+def exam_brief_card(term: str = "") -> str:
+    """Clean exam list: what, when, how soon, what it covers."""
+    rows = _upcoming_exams(60)
+    words = _agenda_terms(term) if term else []
+    if words:
+        rows = [r for r in rows
+                if all(w in " ".join(str(x or "") for x in r).lower()
+                       for w in words)]
+    if not rows:
+        label = f" for {ui.clip(term, 40)}" if term else ""
+        return ui.card("📝 **Exams**", [
+            f"No confirmed exam{label} yet.",
+            "Nothing is guessed — a real post will show up here.",
+        ], "Only your class group and instructor channel count")
+    coverage = coverage_notes()
+    lines = []
+    for row in rows[:8]:
+        line = _exam_line(row)
+        note = coverage.get(_course_key(f"{row[1]} {row[2]}"))
+        if note and note.lower() not in line.lower():
+            line += f"\n   📖 {ui.clip(note, 150)}"
+        lines.append(line)
+    return ui.card("📝 **Exams**", lines,
+                   "Dates come from your real class posts · nothing guessed")
+
+
+def class_materials_card(days: int = 30) -> str:
+    groups = material_groups(days)
+    lines = _materials_lines(groups, 8)
+    if not lines:
+        return ui.card("📄 **Class materials**", [
+            "No files recorded in this window.",
+            "Documents and PDFs appear here as soon as they are posted.",
+        ], "`/changes` shows the rest of the class updates")
+    return ui.card(f"📄 **Class materials** · last {days} day(s)", lines,
+                   "Grouped by course · newest first")
+
+
+def class_brief_card(days: int = 7) -> str:
+    """The short version: only what a student needs to know."""
+    exams = _upcoming_exams(60)
+    cancels = [r for r in agenda_between(days) if r[0] == "cancel"][:4]
+    coverage = coverage_notes()
+    exam_courses = {exam_course(r) for r in exams if exam_course(r)}
+    if exam_courses:
+        coverage = {k: v for k, v in coverage.items() if k in exam_courses}
+    materials = material_groups(max(days, 14))
+    assignments = _assignment_posts(3, max(days, 14))
+    sections = []
+
+    matter = []
+    today = dt.date.today()
+    unnamed_soon = [
+        r for r in exams
+        if exam_title(r) == "Unnamed exam"
+        and (dt.date.fromisoformat(r[3]) - today).days <= 3]
+    named = [r for r in exams if exam_title(r) != "Unnamed exam"]
+    for row in unnamed_soon[:1]:
+        rel = _relative_day(dt.date.fromisoformat(row[3]))
+        matter.append(f"⚠️ Exam {rel} — the post does not name the course")
+    if named:
+        matter.append(f"⏳ Next exam: **{ui.clip(exam_title(named[0]), 48)}** — "
+                      f"{_short_when(named[0])}")
+    for course, note in list(coverage.items())[:3]:
+        matter.append(f"📖 {course}: {ui.clip(note, 150)}")
+    if materials:
+        total = sum(len(g["files"]) for g in materials.values())
+        label = "file" if total == 1 else "files"
+        courses = ", ".join(list(materials.keys())[:3])
+        matter.append(f"📄 {total} {label} added — {ui.clip(courses, 80)}")
+    if assignments:
+        label = "notice" if len(assignments) == 1 else "notices"
+        matter.append(f"📌 {len(assignments)} assignment {label} — see below")
+    if cancels:
+        matter.append(f"🚫 {_cancel_label(cancels[0])} "
+                      f"({_date_when(cancels[0])})")
+    if matter:
+        sections.extend(["🎯 **In short**"] + matter)
+
+    if exams:
+        sections.append("📝 **Exams**")
+        sections.extend(_exam_line(r) for r in exams[:5])
+
+    if materials:
+        sections.append("📄 **Materials**")
+        sections.extend(_materials_lines(materials, 4))
+
+    if assignments:
+        sections.append("📌 **Assignments**")
+        sections.extend(assignments)
+
+    if cancels:
+        sections.append("🚫 **No class**")
+        for row in cancels:
+            d = dt.date.fromisoformat(row[3])
+            sections.append(f"• {d:%a %d %b} — "
+                            f"{ui.clip(_cancel_label(row), 90)} "
+                            f"({_relative_day(d)})")
+
+    if not sections:
+        return ui.card("📚 **Class brief**", [
+            "Nothing important in this window.",
+            "New exams, deadlines and files appear here automatically.",
+        ], "`/changes raw` shows every post")
+    return ui.card(f"📚 **Class brief** · last {days} day(s)", sections,
+                   "Only real class posts · simplified, nothing guessed")
+
+
+def class_brief_buttons(days: int = 7):
+    return [
+        [Button.inline("📝 Exams only", b"cls:exams"),
+         Button.inline("📄 Materials", b"cls:materials")],
+        [Button.inline("🗂 Raw posts", b"cls:raw"),
+         Button.inline("🔄 Refresh", f"cls:brief:{days}".encode())],
+        [Button.inline("🏠 Menu", b"menu:home")],
+    ]
+
+
+
 _ASSIGN_TOPIC = re.compile(
     r"(?i)(announcement|notice|instructor|section|official|aau cs)")
 _ASSIGN_REAL = re.compile(
@@ -8384,12 +8821,15 @@ _ASSIGN_JUNK = re.compile(
     r"anyone recall|recall what|\?)")
 
 
-def _assignment_posts(limit: int = 4) -> list[str]:
+def _assignment_posts(limit: int = 4, days: int = 14) -> list[str]:
     """Only official assignment/deadline notices — never chatter or logins."""
+    since = time.time() - days * 86400
     rows = db().execute(
         "select topic_name, text, link, ts from class_knowledge "
-        "where lower(text) like '%assign%' or lower(text) like '%deadline%' "
-        "or lower(text) like '%submi%' order by ts desc limit 60").fetchall()
+        "where ts >= ? and (lower(text) like '%assign%' "
+        "or lower(text) like '%deadline%' "
+        "or lower(text) like '%submi%') order by ts desc limit 60",
+        (since,)).fetchall()
     seen, out = set(), []
     for topic, text, link, ts in rows:
         body = " ".join((text or "").split())
@@ -8413,25 +8853,28 @@ def _assignment_posts(limit: int = 4) -> list[str]:
 
 def _agenda_cat_card(cats: list[str], term: str = "") -> str:
     """Answer a whole category (exams, assignments, updates), not one word."""
-    if "update" in cats and "exam" not in cats and "assignment" not in cats:
-        return class_changes_card(7)
+    if cats == ["update"]:
+        return class_brief_card(7)
+    if cats == ["exam"]:
+        return exam_brief_card(term)
     today = dt.date.today().isoformat()
     rows = db().execute(
         "select kind, course, title, date, time, note from agenda "
         "where status='active' and date >= ? "
         "order by date, coalesce(time,'') limit 40", (today,)).fetchall()
     rows = _dedupe_rows(rows, 3, 4, 2, 5)
-    exam_re = re.compile(r"(?i)\b(exams?|mid|midterm|finals?|quiz(?:zes)?|"
-                         r"tests?)\b")
-
-    def blob(row) -> str:
-        return " ".join(str(x or "") for x in row)
 
     out = []
     if "exam" in cats:
-        found = [r for r in rows if exam_re.search(blob(r))]
+        found = _upcoming_exams(60)
+        coverage = coverage_notes()
         out.append("📝 **Exams**")
-        out.extend(_agenda_line(r) for r in found[:6])
+        for row in found[:6]:
+            line = _exam_line(row)
+            note = coverage.get(exam_course(row))
+            if note and note.lower() not in line.lower():
+                line += f"\n   📖 {ui.clip(note, 150)}"
+            out.append(line)
         if not found:
             out.append("No confirmed exam yet — nothing is guessed.")
     if "assignment" in cats:
@@ -8455,6 +8898,9 @@ def agenda_search_card(term: str) -> str:
     words = _agenda_terms(term)
     if cats and not words:
         return _agenda_cat_card(cats, term)
+    if (cats == ["exam"] and words
+            and all(_course_key(w) for w in words)):
+        return exam_brief_card(term)
     generic = "deadline" if "deadline" in (term or "").lower() else (
         "assignment" if "assignment" in (term or "").lower() else
         "quiz" if "quiz" in (term or "").lower() else "exam")
@@ -8568,10 +9014,10 @@ def agenda_search_card(term: str) -> str:
             "Ask me again later, or `/today` for the day's activity.")
     out = []
     for kind, course, title, date, tm, note in matched[:8]:
-        d = dt.date.fromisoformat(date)
-        out.append(f"**{d:%a %d %b}** · {ui.clip(tm or 'time TBA', 16)}\n"
-                   f"{ui.clip(title or course or kind, 90)}"
-                   + (f"\n{ui.clip(note, 110)}" if note else ""))
+        if kind in ("exam", "quiz", "midterm"):
+            out.append(_exam_line((kind, course, title, date, tm, note)))
+        else:
+            out.append(_agenda_line((kind, course, title, date, tm, note)))
     return ui.card(f"🔎 **{term.title()}**", out,
                    "Read from your real class posts — never guessed")
 
@@ -10434,10 +10880,7 @@ async def chat(worker, uid: int, text: str, event) -> None:
     if (re.search(r"\b(updates?|news|changes?|notices?|announcements?)\b", low)
             and re.search(r"\b(class(?:es)?|course|lecture|instructor|"
                           r"group|section)\b", low)):
-        await event.respond(
-            class_changes_card(7),
-            buttons=[[Button.inline("🗓 Schedule", b"menu:schedule")],
-                     [Button.inline("🏠 Menu", b"menu:home")]])
+        await event.respond(class_brief_card(7), buttons=class_brief_buttons(7))
         return
     if re.search(r"\b(what happened|what did i miss|recap|catch me up|"
                  r"what was going on|any update)\b", low):
@@ -10486,10 +10929,8 @@ async def chat(worker, uid: int, text: str, event) -> None:
                  r"anything new|show me the feed)\b", low):
         if re.search(r"\b(class|announcement|instructor|teacher|material|"
                      r"update|post|topic)\b", low):
-            await event.respond(
-                class_changes_card(7),
-                buttons=[[Button.inline("🗓 Schedule", b"menu:schedule")],
-                         [Button.inline("🏠 Menu", b"menu:home")]])
+            await event.respond(class_brief_card(7),
+                                buttons=class_brief_buttons(7))
             return
         await event.respond(
             latest_finds_card(),
@@ -10608,7 +11049,7 @@ async def chat(worker, uid: int, text: str, event) -> None:
 # --------------------------------------------------------------- callbacks ---
 
 def claims_cb(data: str) -> bool:
-    return data.startswith(("as:", "sty:", "hist:", "ask:", "ct:"))
+    return data.startswith(("as:", "sty:", "hist:", "ask:", "ct:", "cls:"))
 
 
 async def handle_cb(event, bot, worker, owner_id: int) -> None:
@@ -10721,6 +11162,34 @@ async def handle_cb(event, bot, worker, owner_id: int) -> None:
             return
         await event.answer()
         await event.edit(style_card(), buttons=style_buttons())
+        return
+    if parts[0] == "cls":
+        act = parts[1] if len(parts) > 1 else "brief"
+        await event.answer()
+        if act == "exams":
+            await event.edit(
+                exam_brief_card(),
+                buttons=[[Button.inline("📚 Class brief", b"cls:brief"),
+                          Button.inline("📄 Materials", b"cls:materials")],
+                         [Button.inline("🏠 Menu", b"menu:home")]])
+            return
+        if act == "materials":
+            await event.edit(
+                class_materials_card(30),
+                buttons=[[Button.inline("📚 Class brief", b"cls:brief"),
+                          Button.inline("📝 Exams", b"cls:exams")],
+                         [Button.inline("🏠 Menu", b"menu:home")]])
+            return
+        if act == "raw":
+            await event.edit(
+                class_changes_card(7),
+                buttons=[[Button.inline("✨ Simpler view", b"cls:brief"),
+                          Button.inline("🏠 Menu", b"menu:home")]])
+            return
+        days = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 7
+        days = max(1, min(60, days))
+        await event.edit(class_brief_card(days),
+                         buttons=class_brief_buttons(days))
         return
     if parts[0] == "ct":
         act = parts[1] if len(parts) > 1 else "home"
