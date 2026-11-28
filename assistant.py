@@ -34,6 +34,7 @@ import mimetypes
 import os
 import random
 import re
+import shutil
 import sqlite3
 import tempfile
 import time
@@ -1204,6 +1205,7 @@ def _pair_order(models: list[str], keys: list[str]) -> list[tuple[str, str]]:
 def _remember_good(model: str, keys: list[str], key: str) -> None:
     try:
         meta_set("llm_good", f"{model}|{keys.index(key)}")
+        meta_set("llm_last_ok", str(int(time.time())))
     except Exception:
         pass
 
@@ -1212,6 +1214,9 @@ def _remember_bad(keys: list[str], key: str) -> None:
     """Skip a quota-dead key for a while instead of leading with it."""
     try:
         meta_set("llm_bad", f"{keys.index(key)}|{int(time.time())}")
+        day = dt.date.today().isoformat()
+        used = int(meta_get("llm_429_" + day) or 0)
+        meta_set("llm_429_" + day, str(used + 1))
     except Exception:
         pass
 
@@ -1339,6 +1344,10 @@ async def llm_json(system: str, user: str, fallback: dict, *,
             if attempt < attempts - 1:
                 await asyncio.sleep(0.15 if fast else 0.8)
     log(f"llm failed: {type(last).__name__}: {last}")
+    try:
+        meta_set("llm_last_fail", str(int(time.time())))
+    except Exception:
+        pass
     out = dict(fallback)
     out["_failed"] = True
     return out
@@ -1560,6 +1569,26 @@ def post_link(msg, ref: str) -> str:
     if ref.lstrip("-").isdigit():
         cid = ref.replace("-100", "", 1).lstrip("-")
         return f"https://t.me/c/{cid}/{msg.id}"
+    return ""
+
+
+def ref_post_link(ref: str, msg_id: int) -> str:
+    """Same link, built from a stored source ref and message id."""
+    ref = str(ref or "").strip()
+    try:
+        mid = int(msg_id or 0)
+    except (TypeError, ValueError):
+        return ""
+    if not ref or not mid:
+        return ""
+    if ref.startswith("@"):
+        return f"https://t.me/{ref[1:]}/{mid}"
+    if ref.startswith(("http://", "https://", "t.me/")):
+        base = ref if ref.startswith("http") else f"https://{ref}"
+        return f"{base.rstrip('/')}/{mid}"
+    if ref.lstrip("-").isdigit():
+        cid = ref.replace("-100", "", 1).lstrip("-")
+        return f"https://t.me/c/{cid}/{mid}"
     return ""
 
 
@@ -6663,6 +6692,23 @@ async def command(event, cmd: str, args: list[str]) -> bool:
         await event.respond(contacts_card(), buttons=contacts_buttons())
         return True
 
+    if cmd == "/health":
+        await event.respond(health_card(), buttons=health_buttons())
+        return True
+
+    if cmd == "/backup":
+        res = backup_db("manual")
+        await event.respond(backup_card(res), buttons=health_buttons())
+        return True
+
+    if cmd == "/rebuild":
+        apply = "apply" in [a.lower() for a in (args or [])]
+        res = rebuild_report(apply=apply)
+        await event.respond(rebuild_card(res, apply),
+                            buttons=health_buttons() if apply
+                            else rebuild_buttons())
+        return True
+
     if cmd == "/dm":
         worker = WORKER[0]
         sub = (args[0] if args else "").lower()
@@ -7098,13 +7144,23 @@ def _dedupe_rows(rows, date_i, time_i, title_i, note_i):
     return out
 
 
+def _class_source_clause(column: str = "source") -> tuple[str, list]:
+    """SQL fragment that keeps an answer inside the configured class sources."""
+    refs = [str(r) for r in class_sources()]
+    if not refs:
+        return "", []
+    return (f" and {column} in ({','.join('?' * len(refs))})", refs)
+
+
 def agenda_between(days: int = 8):
     today = dt.date.today()
     end = today + dt.timedelta(days=days)
+    clause, args = _class_source_clause()
     rows = db().execute(
         "select kind, course, title, date, time, note from agenda "
-        "where date >= ? and date <= ? and status='active' "
-        "order by date, time", (today.isoformat(), end.isoformat())).fetchall()
+        "where date >= ? and date <= ? and status='active'" + clause +
+        " order by date, time",
+        [today.isoformat(), end.isoformat()] + args).fetchall()
     return _dedupe_rows(rows, 3, 4, 2, 5)
 
 
@@ -7120,10 +7176,11 @@ def agenda_line(kind, course, title, tm, note) -> str:
 
 
 def agenda_on(day: dt.date):
+    clause, args = _class_source_clause()
     rows = db().execute(
         "select kind, course, title, time, note from agenda "
-        "where date=? and status='active' order by time, kind",
-        (day.isoformat(),)).fetchall()
+        "where date=? and status='active'" + clause +
+        " order by time, kind", [day.isoformat()] + args).fetchall()
     return _dedupe_rows(rows, None, 3, 2, 4)
 
 
@@ -7490,12 +7547,22 @@ def record_agenda_item(source: str, msg_id: int, item: dict) -> bool:
     if not (date or title):
         return False
     key = "|".join([kind, date, norm(course), norm(title)[:40]])
-    row = db().execute("select status from agenda where key=?", (key,)).fetchone()
+    row = db().execute("select status, source, msg_id from agenda where key=?",
+                       (key,)).fetchone()
+    # A real class post always owns the row, even when a feed repost reached
+    # the same exam first.
+    refs = {str(r) for r in class_sources()}
+    src, mid = str(source or ""), int(msg_id or 0)
+    if row is not None:
+        old_src, old_mid = str(row[1] or ""), int(row[2] or 0)
+        if old_src in refs and src not in refs:
+            src, mid = old_src, old_mid
     db().execute(
         "insert into agenda(key,kind,course,title,date,time,note,status,"
         "source,msg_id,ts) values (?,?,?,?,?,?,?,?,?,?,?) "
         "on conflict(key) do update set "
         "note=case when coalesce(note,'')='' then excluded.note else note end, "
+        "source=excluded.source, msg_id=excluded.msg_id, "
         "status=excluded.status, "
         "time=case when coalesce(time,'')='' and excluded.time!='' "
         "then excluded.time else time end, "
@@ -7506,8 +7573,15 @@ def record_agenda_item(source: str, msg_id: int, item: dict) -> bool:
 
 
 def backfill_agenda_from_activity(days: int = 10) -> int:
-    """Read the feed posts already on disk and fill any missing exam dates."""
+    """Read the feed posts already on disk and fill any missing exam dates.
+
+    Only posts that came from a configured class source count; a random feed
+    post must never become a class exam.
+    """
     cutoff = time.time() - days * 86400
+    refs = {str(r) for r in class_sources()}
+    if not refs:
+        return 0
     rows = db().execute(
         "select id,source,title,text,ts from activity where ts>=? and "
         "kind in ('class','feed','schedule') order by ts asc",
@@ -7515,6 +7589,8 @@ def backfill_agenda_from_activity(days: int = 10) -> int:
     added = 0
     floor = dt.date.today().isoformat()
     for _id, source, title, text, ts in rows:
+        if str(source) not in refs:
+            continue
         body = " ".join(x for x in (text, title) if x)
         for item in detect_exam(body, dt.datetime.fromtimestamp(ts)):
             if str(item.get("date") or "") < floor:
@@ -7811,6 +7887,42 @@ def class_change_rows(days: int = 7, limit: int = 20):
         "from class_changes where ts >= ? "
         "group by ref, topic_name, change, text "
         "order by t desc limit ?", (since, limit)).fetchall()
+
+
+def course_posts_card(term: str, days: int = 21, limit: int = 6) -> str:
+    """Recent real class posts for one course, with their source links."""
+    labels = _course_labels(term)
+    since = time.time() - max(1, days) * 86400
+    rows = db().execute(
+        "select ref, msg_id, topic_name, text, ts from class_knowledge "
+        "where ts >= ? and coalesce(kind,'')<>'deleted' "
+        "order by ts desc limit 400", (since,)).fetchall()
+    if labels:
+        rows = [r for r in rows
+                if any(lbl.lower() in norm(f"{r[2]} {r[3]}")
+                       for lbl in labels)]
+    out = []
+    for ref, mid, topic, text, ts in rows:
+        body = " ".join((text or "").split())
+        if body in ("", "[photo]", "[video]", "[sticker]", "[gif]", "[file]"):
+            continue
+        when = dt.datetime.fromtimestamp(ts or time.time()).strftime("%d %b")
+        line = f"`{when}` · {ui.clip(topic or 'Class', 30)}\n{ui.clip(body, 190)}"
+        link = ref_post_link(ref, mid)
+        if link:
+            line += f"\n   📡 [source]({link})"
+        out.append(line)
+        if len(out) >= limit:
+            break
+    label = " / ".join(labels) if labels else ui.clip(term, 40)
+    title = f"🔎 **{label}** · last {days} day(s)"
+    if not out:
+        return ui.card(title, [
+            "No class post about this in the window.",
+            "Nothing is guessed — a real post will show up here.",
+        ], "Only your class group and instructor channel count")
+    return ui.card(title, out,
+                   "Read from your real class posts · newest first")
 
 
 def class_changes_card(days: int = 7) -> str:
@@ -8802,12 +8914,13 @@ def material_groups(days: int = 30) -> dict:
     """Files grouped by course, newest first."""
     since = time.time() - days * 86400
     rows = db().execute(
-        "select topic_name, text, ts from class_knowledge where ts >= ? and ("
+        "select topic_name, text, ts, ref, msg_id from class_knowledge "
+        "where ts >= ? and ("
         "lower(text) like '%[document]%' or lower(text) like '%.pdf%' or "
         "lower(text) like '%[file]%' or lower(text) like '%[video]%') "
         "order by ts desc limit 100", (since,)).fetchall()
     groups = {}
-    for topic, text, ts in rows:
+    for topic, text, ts, ref, mid in rows:
         files = _extract_files(text or "")
         if not files:
             continue
@@ -8816,8 +8929,10 @@ def material_groups(days: int = 30) -> dict:
             topic = " ".join((topic or "").split())
             course = ("Other" if topic.lower() in _GENERIC_TOPICS or not topic
                       else topic)
-        group = groups.setdefault(course, {"files": [], "ts": 0})
-        group["ts"] = max(group["ts"], ts or 0)
+        group = groups.setdefault(course, {"files": [], "ts": 0, "link": ""})
+        if (ts or 0) >= group["ts"]:
+            group["ts"] = max(group["ts"], ts or 0)
+            group["link"] = ref_post_link(ref, mid) or group["link"]
         for name in files:
             if name not in group["files"]:
                 group["files"].append(name)
@@ -8833,8 +8948,11 @@ def _materials_lines(groups: dict, limit: int = 4) -> list[str]:
         if len(files) > 4:
             names += f" +{len(files) - 4}"
         label = "file" if len(files) == 1 else "files"
-        out.append(f"• **{ui.clip(course, 24)}** — {len(files)} {label}: "
-                   f"{ui.clip(names, 150)}")
+        line = (f"• **{ui.clip(course, 24)}** — {len(files)} {label}: "
+                f"{ui.clip(names, 150)}")
+        if group.get("link"):
+            line += f"\n   📡 [source]({group['link']})"
+        out.append(line)
     return out
 
 
@@ -8842,6 +8960,40 @@ def _upcoming_exams(days: int = 60):
     return _dedupe_exams(
         [r for r in agenda_between(days)
          if r[0] in ("exam", "quiz", "midterm")])
+
+
+def agenda_source_line(row) -> str:
+    """One compact 'posted N ago · source' line for an agenda row."""
+    kind, course, title, date, tm, note = row
+    found = db().execute(
+        "select source, msg_id, ts from agenda where status='active' "
+        "and date=? and (lower(coalesce(title,''))=lower(?) "
+        "or (lower(coalesce(course,''))=lower(?) and coalesce(?, '')<>'')) "
+        "order by ts desc limit 1",
+        (date, title or "", course or "", course or "")).fetchone()
+    if not found:
+        return ""
+    source, mid, stamp = found
+    source, mid, stamp = str(source or ""), int(mid or 0), float(stamp or 0)
+    link = ref_post_link(source, mid)
+    known = db().execute(
+        "select ref, ts from class_knowledge where ref=? and msg_id=?",
+        (source, mid)).fetchone()
+    if known is None and mid:
+        # older rows stored a chat title, not the id; match the ingest time
+        known = db().execute(
+            "select ref, ts from class_knowledge where msg_id=? "
+            "and abs(ts-?) < 1200 order by abs(ts-?) limit 1",
+            (mid, stamp, stamp)).fetchone()
+    if known:
+        link = link or ref_post_link(known[0], mid)
+        stamp = float(known[1] or stamp)
+        bits = f"posted {_ago(stamp)}" if stamp else "posted"
+    else:
+        bits = f"recorded {_ago(stamp)}" if stamp else "recorded"
+    if link:
+        bits += f" · [source]({link})"
+    return f"   📡 {ui.clip(bits, 120)}"
 
 
 def _cancel_label(row) -> str:
@@ -8878,6 +9030,9 @@ def exam_brief_card(term: str = "") -> str:
         note = coverage.get(_course_key(f"{row[1]} {row[2]}"))
         if note and note.lower() not in line.lower():
             line += f"\n   📖 {ui.clip(note, 150)}"
+        src = agenda_source_line(row)
+        if src:
+            line += "\n" + src
         lines.append(line)
     return ui.card("📝 **Exams**", lines,
                    "Dates come from your real class posts · nothing guessed")
@@ -9099,6 +9254,9 @@ def _agenda_cat_card(cats: list[str], term: str = "") -> str:
             note = coverage.get(exam_course(row))
             if note and note.lower() not in line.lower():
                 line += f"\n   📖 {ui.clip(note, 150)}"
+            src = agenda_source_line(row)
+            if src:
+                line += "\n" + src
             out.append(line)
         if not found:
             out.append("No confirmed exam yet — nothing is guessed.")
@@ -11128,7 +11286,8 @@ async def chat(worker, uid: int, text: str, event) -> None:
     if re.search(r"\b(what happened|what did i miss|recap|catch me up|"
                  r"what was going on|any update)\b", low):
         if re.search(r"\b(class(?:es)?|course|lecture|exams?|assign(?:ment)?s?|"
-                     r"materials?|instructor)\b", low):
+                     r"materials?|instructor|this week|last week|next week|"
+                     r"uni(?:versity)?)\b", low):
             await event.respond(class_brief_card(7),
                                 buttons=class_brief_buttons(7))
             return
@@ -11240,6 +11399,16 @@ async def chat(worker, uid: int, text: str, event) -> None:
         await event.respond(_agenda_cat_card(cats, low),
                             buttons=[[Button.inline("🗓 Schedule", b"menu:schedule")],
                                      [Button.inline("🏠 Menu", b"menu:home")]])
+        return
+    if _course_labels(low) and re.search(
+            r"\b(cover(?:ed|s)?|learn(?:ed|t)?|teach|taught|discuss(?:ed)?|"
+            r"went through|go through|what did we do|topics?|syllabus)\b", low):
+        # "what did we cover in wireless" wants the real posts, not an exam.
+        await event.respond(
+            course_posts_card(low),
+            buttons=[[Button.inline("📚 Class brief", b"cls:brief"),
+                      Button.inline("🗓 Schedule", b"menu:schedule")],
+                     [Button.inline("🏠 Menu", b"menu:home")]])
         return
     if _course_labels(low):
         # A course with no clear category: search that course, do not guess.
@@ -11472,6 +11641,22 @@ async def handle_cb(event, bot, worker, owner_id: int) -> None:
         days = max(1, min(60, days))
         await event.edit(class_brief_card(days),
                          buttons=class_brief_buttons(days))
+        return
+    if parts[0] == "hl":
+        act = parts[1] if len(parts) > 1 else "show"
+        await event.answer()
+        if act == "backup":
+            res = backup_db("button")
+            await event.edit(backup_card(res), buttons=health_buttons())
+            return
+        if act == "rebuild":
+            apply = len(parts) > 2 and parts[2] == "apply"
+            res = rebuild_report(apply=apply)
+            await event.edit(rebuild_card(res, apply),
+                             buttons=health_buttons() if apply
+                             else rebuild_buttons())
+            return
+        await event.edit(health_card(), buttons=health_buttons())
         return
     if parts[0] == "ct":
         act = parts[1] if len(parts) > 1 else "home"
@@ -11779,6 +11964,439 @@ async def take_text(bot, worker, uid: int, text: str) -> None:
     await bot.send_message(uid, draft_text((_id, *row)), buttons=draft_buttons(_id))
 
 
+# --------------------------------------------------- health and recovery ----
+
+BACKUP_DIR = Path(os.environ.get("SYNCMIRROR_BACKUP_DIR")
+                  or (HERE / "backups"))
+BACKUP_KEEP = max(1, int(os.environ.get("SYNCMIRROR_BACKUP_KEEP", "7")))
+HEALTH_ALERT_GAP = 6 * 3600
+
+
+def _ago(ts: float) -> str:
+    delta = max(0, int(time.time() - float(ts or 0)))
+    if delta < 90:
+        return f"{delta}s ago"
+    if delta < 5400:
+        return f"{delta // 60}m ago"
+    if delta < 172800:
+        return f"{delta // 3600}h ago"
+    return f"{delta // 86400}d ago"
+
+
+def _size(n: float) -> str:
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} GB"
+
+
+def db_writable() -> tuple[bool, str]:
+    """Prove the database still accepts writes before trusting a card."""
+    try:
+        db().execute("insert or replace into meta(k,v) values"
+                     "('health_ping',?)", (str(int(time.time())),))
+        db().commit()
+        return True, ""
+    except Exception as e:
+        return False, f"{type(e).__name__}: {e}"
+
+
+def backup_db(reason: str = "auto") -> dict:
+    """One consistent SQLite snapshot, checked and rotated."""
+    try:
+        BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        return {"ok": False, "error": f"backup folder: {e}"}
+    dest = BACKUP_DIR / f"assistant-{dt.datetime.now():%Y%m%d-%H%M%S}.db"
+    check = ""
+    try:
+        src = sqlite3.connect(DB_FILE)
+        try:
+            dst = sqlite3.connect(dest)
+            try:
+                src.backup(dst)
+                check = (dst.execute("pragma quick_check").fetchone()
+                         or [""])[0]
+            finally:
+                dst.close()
+        finally:
+            src.close()
+    except Exception as e:
+        log(f"backup failed: {type(e).__name__}: {e}")
+        try:
+            dest.unlink()
+        except OSError:
+            pass
+        return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+    if check != "ok":
+        try:
+            dest.unlink()
+        except OSError:
+            pass
+        return {"ok": False, "error": f"integrity check: {check}"}
+    for old in sorted(BACKUP_DIR.glob("assistant-*.db"))[:-BACKUP_KEEP]:
+        try:
+            old.unlink()
+        except OSError:
+            pass
+    meta_set("backup_last", f"{dest}|{time.time()}|{reason}")
+    log(f"backup ok: {dest.name} ({check})")
+    return {"ok": True, "path": str(dest), "check": check}
+
+
+def _last_mirror() -> str:
+    path = HERE / "bot_ui_history.jsonl"
+    if not path.exists():
+        return "no jobs yet"
+    try:
+        tail = path.read_bytes()[-8192:].decode("utf-8", "replace")
+        rec = json.loads(tail.strip().splitlines()[-1])
+    except Exception:
+        return "history unreadable"
+    state = "ok" if rec.get("ok") else "failed"
+    try:
+        ts = dt.datetime.fromisoformat(str(rec.get("time") or "")).timestamp()
+    except (TypeError, ValueError):
+        ts = 0
+    return f"{state} · {_ago(ts)}" if ts else state
+
+
+def _backup_state() -> tuple[str, bool]:
+    """Age of the last backup, and whether it sits on the same disk."""
+    raw = meta_get("backup_last") or ""
+    if raw.count("|") < 2:
+        return "none yet · tap Backup now", True
+    path, stamp, reason = raw.split("|", 2)
+    try:
+        ts = float(stamp)
+    except ValueError:
+        ts = 0
+    try:
+        same = (os.stat(DB_FILE).st_dev
+                == os.stat(Path(path).parent).st_dev)
+    except OSError:
+        same = True
+    state = f"{_ago(ts) if ts else 'unknown'} · {reason}"
+    return state + (" · SAME DISK" if same else " · other disk"), same
+
+
+def backup_note() -> str:
+    _state, same = _backup_state()
+    if same:
+        return ("⚠️ Same disk as the live database · set "
+                "SYNCMIRROR_BACKUP_DIR to another disk for real safety")
+    return f"Keeps the last {BACKUP_KEEP} snapshots"
+
+
+def backup_card(res: dict) -> str:
+    if not res.get("ok"):
+        return ui.card("💾 **Backup failed**", [
+            f"• {ui.clip(res.get('error') or 'unknown error', 160)}",
+        ], "The live database was not touched")
+    return ui.card("💾 **Backup done**", [
+        f"• File · `{Path(res['path']).name}`",
+        f"• Integrity · {res.get('check') or 'ok'}",
+        f"• Folder · `{BACKUP_DIR}`",
+    ], backup_note())
+
+
+def health_issues() -> list[str]:
+    """The few failures worth a DM, in plain words."""
+    out = []
+    ok, err = db_writable()
+    if not ok:
+        out.append(f"database not writable ({ui.clip(err, 60)})")
+    refs = class_sources()
+    last = db().execute("select max(checked) from class_scan").fetchone()[0] or 0
+    poll = max(180, int(SET.get("class_poll_secs") or 600))
+    if refs and (not last or time.time() - last > poll * 3 + 600):
+        out.append(f"class scan stale (last {_ago(last) if last else 'never'})")
+    try:
+        if shutil.disk_usage(HERE).free < 300 * 1024 * 1024:
+            out.append(f"low disk ({_size(shutil.disk_usage(HERE).free)} free)")
+    except OSError:
+        pass
+    raw = meta_get("backup_last") or ""
+    try:
+        bts = float(raw.split("|")[1])
+    except (IndexError, ValueError):
+        bts = 0
+    if time.time() - bts > 36 * 3600:
+        out.append("no backup in the last 36h")
+    return out
+
+
+def health_card() -> str:
+    rows = []
+    ok, err = db_writable()
+    try:
+        size = DB_FILE.stat().st_size
+    except OSError:
+        size = 0
+    rows.append(ui.field("🗄", "Database",
+                         f"{_size(size)} · writable" if ok
+                         else f"NOT WRITABLE · {ui.clip(err, 70)}"))
+    try:
+        rows.append(ui.field("💽", "Disk free",
+                             _size(shutil.disk_usage(HERE).free)))
+    except OSError:
+        rows.append(ui.field("💽", "Disk free", "unavailable"))
+
+    refs = class_sources()
+    last = db().execute("select max(checked) from class_scan").fetchone()[0] or 0
+    poll = max(180, int(SET.get("class_poll_secs") or 600))
+    if not refs:
+        sync = "no class sources"
+    elif not last:
+        sync = "never scanned"
+    elif time.time() - last > poll * 3 + 600:
+        sync = f"STALE · last {_ago(last)}"
+    else:
+        sync = f"last {_ago(last)}"
+    rows.append(ui.field("📚", "Class sync", sync))
+
+    posts = db().execute(
+        "select count(*) from class_knowledge "
+        "where coalesce(kind,'')<>'deleted'").fetchone()[0]
+    topics = db().execute(
+        "select count(distinct topic_name) from class_knowledge").fetchone()[0]
+    last_post = db().execute(
+        "select max(ts) from class_knowledge "
+        "where coalesce(kind,'')<>'deleted'").fetchone()[0] or 0
+    rows.append(ui.field("🧾", "Class posts",
+                         f"{posts} · {topics} topics"
+                         + (f" · newest {_ago(last_post)}" if last_post else "")))
+
+    upcoming = agenda_between(60)
+    exams = len(_upcoming_exams(60))
+    rows.append(ui.field("🗓", "Agenda",
+                         f"{len(upcoming)} in 60d · {exams} exam(s)"))
+
+    last_ok = float(meta_get("llm_last_ok") or 0)
+    last_fail = float(meta_get("llm_last_fail") or 0)
+    throttled = int(meta_get("llm_429_" + dt.date.today().isoformat()) or 0)
+    if not llm_ready():
+        model = "no key · deterministic answers"
+    else:
+        model = f"ready · ok {_ago(last_ok)}" if last_ok else "ready · unused"
+        if throttled:
+            model += f" · {throttled} throttled"
+        if last_fail and last_fail > last_ok:
+            model += f" · last fail {_ago(last_fail)}"
+    rows.append(ui.field("🧠", "Model", model))
+
+    state, same = _backup_state()
+    rows.append(ui.field("💾", "Backup", state))
+    rows.append(ui.field("🪞", "Last mirror", _last_mirror()))
+    issues = health_issues()
+    rows.append(ui.field("🩺", "Checks",
+                         " · ".join(issues) if issues else "all clear"))
+    return ui.card("🩺 **Health**", rows,
+                   "`/backup` snapshots now · `/rebuild` checks the agenda")
+
+
+def health_buttons() -> list:
+    return [
+        [Button.inline("💾 Backup now", b"hl:backup"),
+         Button.inline("🔄 Refresh", b"hl:show")],
+        [Button.inline("🧩 Rebuild agenda", b"hl:rebuild")],
+        [Button.inline("🏠 Menu", b"menu:home")],
+    ]
+
+
+def rebuild_buttons() -> list:
+    return [
+        [Button.inline("✅ Apply", b"hl:rebuild:apply"),
+         Button.inline("🔄 Re-check", b"hl:rebuild")],
+        [Button.inline("🩺 Health", b"hl:show"),
+         Button.inline("🏠 Menu", b"menu:home")],
+    ]
+
+
+def rebuild_card(res: dict, applied: bool = False) -> str:
+    dead = int(res.get("orphans") or 0)
+    relinked = int(res.get("relinked") or 0)
+    missing = int(res.get("missing") or 0)
+    if not (dead or relinked or missing):
+        return ui.card("🧩 **Agenda is clean**", [
+            "Every item is backed by a real class post.",
+            "Nothing is missing and nothing is guessed.",
+        ], "`/exams` and `/brief` read from the same rows")
+    if applied:
+        rows = []
+        if dead:
+            rows.append(f"• Dropped · {dead} item(s) with no class post")
+        if relinked:
+            rows.append(f"• Relinked · {relinked} item(s) to the real "
+                        "class post")
+        if missing:
+            rows.append(f"• Added · {missing} item(s) the parser had missed")
+        return ui.card("🧩 **Agenda rebuilt**", rows,
+                       "Every row is backed by a real class post")
+    rows = []
+    if dead:
+        rows.append(f"• Would drop · {dead} item(s) with no class post")
+    if relinked:
+        rows.append(f"• Would relink · {relinked} item(s) to the real "
+                    "class post")
+    if missing:
+        rows.append(f"• Would add · {missing} missed item(s)")
+    rows.append("Nothing has changed yet.")
+    return ui.card("🧩 **Rebuild check**", rows,
+                   "Tap Apply to write it, or leave it")
+
+
+def _proven_items(refs: set[str], floor: str) -> dict:
+    """Every agenda item a live class post proves, newest post wins."""
+    proven = {}
+    for ref, mid, text, ts in db().execute(
+            "select ref, msg_id, text, ts from class_knowledge "
+            "where coalesce(kind,'')<>'deleted'"):
+        if str(ref) not in refs:
+            continue
+        base = dt.datetime.fromtimestamp(ts or time.time())
+        for it in detect_exam(text or "", base):
+            date = str(it.get("date") or "").strip()[:10]
+            if not date or date < floor:
+                continue
+            kind = str(it.get("kind") or "event").lower()[:20]
+            title = str(it.get("title") or "").strip()[:120]
+            course = str(it.get("course") or "").strip()[:80]
+            key = "|".join([kind, date, norm(course), norm(title)[:40]])
+            old = proven.get(key)
+            if old is None or (ts or 0) >= old[2]:
+                proven[key] = (str(ref), int(mid or 0), float(ts or 0), it)
+    return proven
+
+
+def rebuild_report(apply: bool = False) -> dict:
+    """Repair the agenda without ever inventing an item.
+
+    Safe moves only: keep rows a class post backs, repoint rows that a class
+    post proves but that were recorded from a feed repost, drop rows no class
+    post proves, and add items the parser missed. Rows the LLM found on a real
+    class post are never deleted just because the offline parser is blind to
+    them.
+    """
+    floor = (dt.date.today() - dt.timedelta(days=1)).isoformat()
+    refs = {str(r) for r in class_sources()}
+    live = set(db().execute(
+        "select ref, msg_id from class_knowledge "
+        "where coalesce(kind,'')<>'deleted'").fetchall())
+    proven = _proven_items(refs, floor)
+    existing = db().execute(
+        "select key, kind, source, msg_id from agenda "
+        "where status='active' and date >= ?", (floor,)).fetchall()
+    keep = set()
+    skip = set()
+    relink = {}
+    for key, kind, source, mid in existing:
+        source, mid = str(source or ""), int(mid or 0)
+        backed = kind == "cancel" or (source in refs and (source, mid) in live)
+        if backed:
+            keep.add(key)
+        elif key in proven:
+            relink[key] = proven[key]
+            keep.add(key)
+        else:
+            skip.add(key)
+    missing = {key: value for key, value in proven.items()
+               if key not in keep}
+    if apply:
+        for key in skip:
+            db().execute("delete from agenda where key=?", (key,))
+        for key, (ref, mid, ts, _it) in relink.items():
+            db().execute(
+                "update agenda set source=?, msg_id=?, ts=? where key=?",
+                (ref, mid, ts or time.time(), key))
+        for key, (ref, mid, _ts, it) in missing.items():
+            record_agenda_item(ref, mid, it)
+        db().execute(
+            "update agenda set status='expired' where status='active' "
+            "and (coalesce(date,'')='' or date < ?)", (floor,))
+        db().commit()
+        meta_set("rebuild_last",
+                 f"{int(time.time())}|{len(skip)}|{len(relink)}"
+                 f"|{len(missing)}")
+    return {"orphans": len(skip), "relinked": len(relink),
+            "missing": len(missing), "applied": apply}
+
+
+def class_deleted(ref: str, msg_id: int) -> dict:
+    """A source post was deleted: hide it and its agenda rows."""
+    ref = str(ref or "").strip()
+    try:
+        mid = int(msg_id or 0)
+    except (TypeError, ValueError):
+        return {"ok": False}
+    if not ref or not mid:
+        return {"ok": False}
+    row = db().execute(
+        "select key from class_knowledge where ref=? and msg_id=?",
+        (ref, mid)).fetchone()
+    if row is None:
+        return {"ok": False}
+    now = time.time()
+    db().execute(
+        "update class_knowledge set kind='deleted', text='[deleted]', "
+        "edited=? where key=?", (now, row[0]))
+    agenda = db().execute(
+        "delete from agenda where source=? and msg_id=?", (ref, mid)).rowcount
+    db().execute("delete from class_changes where ref=? and msg_id=?",
+                 (ref, mid))
+    db().commit()
+    log(f"class post deleted: {ref}/{mid} · agenda rows {agenda}")
+    return {"ok": True, "agenda": agenda}
+
+
+async def health_alert() -> None:
+    issues = health_issues()
+    if not issues or not OWNERS:
+        return
+    last = float(meta_get("health_alert_ts") or 0)
+    if time.time() - last < HEALTH_ALERT_GAP:
+        return
+    card = ui.card("⚠️ **Something needs a look**",
+                   [f"• {ui.clip(x, 120)}" for x in issues[:6]],
+                   "`/health` has the details · `/backup` takes a snapshot")
+    try:
+        await bot_call("sendMessage", {
+            "chat_id": OWNERS[0], "text": bot_html(card),
+            "parse_mode": "HTML", "disable_web_page_preview": True})
+        meta_set("health_alert_ts", str(time.time()))
+    except Exception as e:
+        log(f"health alert: {type(e).__name__}: {e}")
+
+
+async def health_loop() -> None:
+    """Quiet checks every 15 minutes; a DM only when something is wrong."""
+    await asyncio.sleep(120)
+    while True:
+        try:
+            await health_alert()
+        except Exception as e:
+            log(f"health loop: {type(e).__name__}: {e}")
+        await asyncio.sleep(900)
+
+
+async def backup_loop() -> None:
+    """Daily snapshot, checked before it replaces the previous one."""
+    await asyncio.sleep(45)
+    while True:
+        try:
+            raw = meta_get("backup_last") or ""
+            try:
+                last = float(raw.split("|")[1])
+            except (IndexError, ValueError):
+                last = 0
+            if time.time() - last >= 20 * 3600:
+                backup_db("nightly")
+        except Exception as e:
+            log(f"backup loop: {type(e).__name__}: {e}")
+        await asyncio.sleep(3600)
+
+
 # --------------------------------------------------------------- integration -
 
 WORKER: list = [None]        # set by poll/registration
@@ -11806,6 +12424,8 @@ def register(bot, get_worker, owner: int | list[int]) -> None:
         loop.create_task(backfill_activity())
         loop.create_task(class_scan_loop(get_worker))
         loop.create_task(daily_loop(get_worker))
+        loop.create_task(backup_loop())
+        loop.create_task(health_loop())
         loop.create_task(recover_dm_queue(bot, get_worker, owners))
         loop.create_task(dm_queue_watchdog(bot, get_worker, owners))
     except RuntimeError:

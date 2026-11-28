@@ -250,6 +250,22 @@ async def start_worker(sess: str) -> bool:
         wme = await w.get_me()
         WORKER = w
         PREMIUM = bool(getattr(wme, "premium", False))
+
+        @w.on(events.MessageDeleted)
+        async def on_deleted(event):
+            """Forget a class post the instructor removed."""
+            try:
+                ref = str(event.chat_id or "")
+                if not ref:
+                    return
+                ids = list(getattr(event, "deleted_ids", None) or [])
+                if not ids and getattr(event, "deleted_id", None):
+                    ids = [event.deleted_id]
+                for mid in ids:
+                    assistant.class_deleted(ref, int(mid))
+            except Exception as e:
+                print(f"[deleted] {type(e).__name__}: {e}", flush=True)
+
         print(f"Worker: user session as {wme.first_name} (id {wme.id}) "
               f"premium={PREMIUM}", flush=True)
         return True
@@ -492,6 +508,9 @@ CMD_DESC = {
     "status": "mirror status and the current job",
     "jobs": "recent mirror jobs",
     "settings": "mirror defaults",
+    "health": "database, class sync, backups and model health",
+    "backup": "snapshot the database now and rotate old copies",
+    "rebuild": "repair the agenda from real class posts",
     "mirror": "start a new mirror job",
     "cancel": "stop the running job or clear a mode",
     "reset": "clear this chat's history",
@@ -531,8 +550,11 @@ CMD_GROUPS = [
         ("🗂", "Topics", "topics"),
         ("☀️", "Check-in", "checkin"),
     ]),
-    ("system", "⚙️", "System", "mirror jobs, settings and this chat", [
+    ("system", "⚙️", "System", "mirror jobs, health, settings and this chat", [
         ("📊", "Status", "status"),
+        ("🩺", "Health", "health"),
+        ("💾", "Backup", "backup"),
+        ("🧩", "Rebuild", "rebuild"),
         ("🧾", "Jobs", "jobs"),
         ("⚙️", "Settings", "settings"),
         ("⚡", "Mirror", "mirror"),
@@ -751,6 +773,20 @@ async def run_command_button(event, name: str) -> None:
     if name == "status":
         text, buttons = status_payload(uid)
         await safe_edit(event, text, buttons=list(buttons) + back)
+        return
+    if name == "health":
+        await safe_edit(event, assistant.health_card(),
+                        buttons=assistant.health_buttons() + back)
+        return
+    if name == "backup":
+        res = assistant.backup_db("command centre")
+        await safe_edit(event, assistant.backup_card(res),
+                        buttons=assistant.health_buttons() + back)
+        return
+    if name == "rebuild":
+        res = assistant.rebuild_report(apply=False)
+        await safe_edit(event, assistant.rebuild_card(res, False),
+                        buttons=assistant.rebuild_buttons() + back)
         return
     if name == "jobs":
         text, buttons = jobs_payload(uid)
@@ -2262,7 +2298,7 @@ def main() -> None:
                    "/schedule", "/discover", "/scan", "/checkin", "/topics",
                    "/changes", "/brief", "/summary", "/class", "/exams",
                    "/materials", "/dm", "/contacts", "/people", "/waiting",
-                   "/unanswered"):
+                   "/unanswered", "/health", "/backup", "/rebuild"):
             if await assistant.command(event, cmd, text.split()[1:]):
                 return
         if cmd == "/menu":

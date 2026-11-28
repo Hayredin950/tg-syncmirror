@@ -5,6 +5,9 @@ help - How the bot works
 mirror - Start a new mirror job
 cancel - Stop the running job or clear a mode
 status - Mirror status and the current job
+health - Database, class sync, backups and model health
+backup - Snapshot the database now
+rebuild - Repair the agenda from real class posts
 jobs - Recent mirror jobs
 settings - Mirror defaults
 ask - Ask about class, exams, assignments or the day

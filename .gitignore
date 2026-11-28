@@ -7,6 +7,7 @@ bot_ui_resume.json
 bot_ui_seen.json
 bot_ui_settings.json
 cache/
+backups/
 .DS_Store
 # editors / OS
 .env
