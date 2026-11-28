@@ -7270,6 +7270,10 @@ def weekly_text() -> str:
             "As soon as your class groups post exams, assignments, deadlines "
             "or changes, they appear here automatically.",
         ], "Pinned · updates itself")
+    exam_kinds = {"exam", "quiz", "midterm"}
+    exams = _dedupe_exams([r for r in rows if r[0] in exam_kinds])
+    others = [r for r in rows if r[0] not in exam_kinds]
+    rows = sorted(exams + others, key=lambda r: (r[3], r[4] or ""))
     by_day = {}
     for kind, course, title, date, tm, note in rows:
         by_day.setdefault(date, []).append((kind, course, title, tm, note))
