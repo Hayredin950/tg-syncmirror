@@ -51,6 +51,7 @@ from telethon.tl import functions, types
 
 import ui
 import verify as vfy
+import rag
 from mirror import human, kind_of, media_size
 
 HERE = Path(__file__).resolve().parent
@@ -248,6 +249,17 @@ def db() -> sqlite3.Connection:
             status text default 'open', ts real, inbox_msg_id integer);
         create table if not exists memory(
             id integer primary key autoincrement, text text unique, ts real);
+        create table if not exists projects(
+            id integer primary key autoincrement, key text unique, name text,
+            course text default '', kind text default 'group',
+            people text default '', progress text default '',
+            next_step text default '', due text default '',
+            status text default 'active', notes text default '',
+            ts real, updated real);
+        create table if not exists timetable(
+            id integer primary key autoincrement, day integer, start text,
+            end text, course text, source text, msg_id integer, ts real,
+            active integer default 1, key text unique);
         create table if not exists feed_memory(
             id integer primary key autoincrement, cat text, source text,
             text text, link text, ts real, hash text unique);
@@ -3298,16 +3310,37 @@ def _schedule_answer(text: str) -> str:
     asks_when = bool(re.search(r"\b(when|what time|what day|which day)\b", low))
     class_word = bool(re.search(
         r"\b(class|classes|lecture|exam|quiz|midterm|final|test)\b", low))
+    exam_word = bool(re.search(
+        r"\b(exam|exams|quiz|midterm|final|test)\b", low))
     day_word = re.search(r"\b(today|tomorrow|tmrw)\b", low)
-    if not (asks_week or (asks_when and class_word)
-            or (class_word and day_word)):
+    weekday_word = re.search(
+        r"\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b", low)
+    if not (asks_week or asks_when
+            or (class_word and (day_word or weekday_word))):
         return ""
     try:
-        rows = agenda_between(8)
+        rows = (_upcoming_exams(60) if (asks_when and exam_word)
+                else agenda_between(8))
     except Exception:
-        return ""
-    if not rows:
-        return ""
+        rows = []
+
+    if weekday_word and class_word:
+        wd = TIMETABLE_DAYS.index(weekday_word.group(1).capitalize())
+        ahead = (wd - dt.date.today().weekday()) % 7
+        day = dt.date.today() + dt.timedelta(days=ahead)
+        parts = [_plain_item(k, c, t, tm, n)
+                 for k, c, t, d, tm, n in agenda_between(8)
+                 if d == day.isoformat()]
+        parts = [x for x in parts if x]
+        slots = timetable_for(wd)
+        if slots:
+            parts += [f"{ui.clip(c, 30)} {s}–{e}"
+                      for _dy, s, e, c, *_x in slots]
+        if parts:
+            tail = (" — weekly slots from the last posted timetable"
+                    if slots else "")
+            return f"{TIMETABLE_DAYS[wd]}: " + "; ".join(parts) + tail
+        return f"nothing on the schedule {TIMETABLE_DAYS[wd]} bro"
 
     if asks_week:
         parts = []
@@ -3316,6 +3349,10 @@ def _schedule_answer(text: str) -> str:
             item = _plain_item(kind, course, title, tm, note)
             if item:
                 parts.append(f"{d.strftime('%a %d %b')}: {item}")
+        weekly = timetable_summary(8)
+        if weekly:
+            parts.append("weekly: " + "; ".join(
+                re.sub(r"\*\*|`", "", x) for x in weekly))
         return ("this week — " + "; ".join(parts)) if parts else ""
 
     if day_word:
@@ -3325,24 +3362,48 @@ def _schedule_answer(text: str) -> str:
         items = [_plain_item(k, c, t, tm, n) for k, c, t, d, tm, n in rows
                  if d == day.isoformat()]
         if not items:
+            slots = timetable_for(day.weekday())
+            items = [f"{ui.clip(c, 30)} {s}–{e}"
+                     for _dy, s, e, c, *_x in slots]
+            if items:
+                return (f"{label}: " + "; ".join(items)
+                        + " — from the last posted timetable")
             return f"nothing on the schedule {label} bro"
         return f"{label}: " + "; ".join(x for x in items if x)
 
+    if class_word and not exam_word:
+        weekly = timetable_answer(text)
+        if weekly:
+            return weekly
+        if not rows:
+            return "nothing by that name on the timetable i have bro"
+
+    if asks_when and not class_word:
+        weekly = timetable_answer(text)
+        if weekly:
+            return weekly
+
     # A specific "when is …" question: pick the matching item(s).
-    qt = {w for w in low.split() if len(w) > 2 and w not in _QUERY_STOP}
+    qt = {w for w in low.split()
+          if len(w) > 2 and w not in _QUERY_STOP and w not in _KIND_WORDS}
     scored = []
     for kind, course, title, date, tm, note in rows:
         hay = norm(" ".join(str(x) for x in (course, title, note, kind) if x))
         score = len(qt & set(hay.split()))
         scored.append((score, kind, course, title, date, tm, note))
     scored.sort(key=lambda x: x[0], reverse=True)
-    picked = [r for r in scored if r[0] > 0][:2] or scored[:1]
+    picked = [r for r in scored if r[0] > 0][:2]
     parts = []
     for _sc, kind, course, title, date, tm, note in picked:
         d = dt.date.fromisoformat(date)
         item = _plain_item(kind, course, title, tm, note)
-        parts.append(f"{item} — {d.strftime('%a %d %b')}")
-    return "; ".join(parts)
+        parts.append(f"{item} — {d.strftime('%a %d %b')} "
+                     f"({_relative_day(d)})")
+    if parts:
+        return "; ".join(parts)
+    if class_word and not exam_word:
+        return "nothing by that name on the timetable i have bro"
+    return timetable_answer(text)
 
 
 # ------------------------------------------------------- fact discipline -----
@@ -3604,6 +3665,12 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
         "and language mix. He uses AI tools to build his coding projects; "
         "that is about his work and never about this conversation, which is "
         "simply him typing on his phone. Never confuse the two."
+    )
+    persona += (
+        f" Right now it is {dt.datetime.now():%A %d %B %Y, %H:%M} in Addis "
+        "Ababa. If they ask how soon or how long ago something is, work it "
+        "out from that and answer the way a person would ('in 2 days', "
+        "'like a month ago'), not by reciting a date."
     )
     lang = _lang_of(text)
     if lang not in _ALLOWED_REPLY_LANGS:
@@ -3949,8 +4016,13 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
     if sched:
         user += ("Authoritative schedule (use these facts, phrase it "
                  f"naturally, do not invent times):\n{sched}\n\n")
-    real = (class_knowledge_context(text, 6)
-            if _FACT_TOPIC.search(text or "") else "")
+    real = ""
+    if _FACT_TOPIC.search(text or "") or _class_cue(text or ""):
+        try:
+            real = await rag_context(text, 6, fast=live)
+        except Exception as e:
+            log(f"reply rag: {type(e).__name__}: {e}")
+            real = class_knowledge_context(text, 6)
     if real:
         user += ("Real posts from your class group / instructor channel "
                  f"(only use what is written here):\n{real}\n\n")
@@ -6692,6 +6764,66 @@ async def command(event, cmd: str, args: list[str]) -> bool:
         await event.respond(contacts_card(), buttons=contacts_buttons())
         return True
 
+    if cmd in ("/lookup", "/find", "/rag"):
+        rest = " ".join(args).strip()
+        low = rest.lower()
+        if cmd == "/rag":
+            sub = (args[0].lower() if args else "")
+            if sub in ("embed", "vectors"):
+                asyncio.create_task(_rag_embed_job(uid, event.client))
+                await event.respond(ui.card("🔎 **Filling vectors**", [
+                    "Embedding the class posts in the background.",
+                    "Search works already; vectors only improve it.",
+                ], "You get a short report when it finishes"),
+                    buttons=rag_buttons())
+                return True
+            if sub in ("index", "rebuild", "reindex"):
+                try:
+                    out = rag_engine().index_new(force=True)
+                except Exception as e:
+                    await event.respond(ui.error_card(
+                        "Index failed", type(e).__name__, str(e)[:200]))
+                    return True
+                asyncio.create_task(_rag_embed_job(uid, event.client))
+                await event.respond(ui.card("🔎 **Index rebuilt**", [
+                    f"**{out['chunks']}** chunks · +{out['added']} new · "
+                    f"~{out['updated']} updated · -{out['removed']} dropped",
+                    "Vectors are filling in the background.",
+                ], "`/lookup <question>` searches right away"),
+                    buttons=rag_buttons())
+                return True
+            await event.respond(rag_stats_card(), buttons=rag_buttons())
+            return True
+        if low.startswith("deep "):
+            rest = rest[5:].strip()
+            deep = True
+        else:
+            deep = False
+        if not rest:
+            LOOKING.add(uid)
+            await event.respond(ui.card("🔎 **Search your class posts**", [
+                "Send the question as your next message.",
+                "I search real class posts with keywords, embeddings and the "
+                "entity graph, then answer with sources.",
+                "`/lookup deep <topic>` gives a grouped summary.",
+            ], "For example: “what is the wireless mid coverage”"),
+                buttons=[[Button.inline("✖️ Cancel", b"menu:home")]])
+            return True
+        note = await event.respond("🔎 **Searching your class posts…**")
+        try:
+            card = await lookup_answer(rest, deep=deep)
+        except Exception as e:
+            card = ui.error_card("Search failed", ui.clip(rest, 40),
+                                 f"{type(e).__name__}: {str(e)[:160]}")
+        btns = [[Button.inline("📚 Class brief", b"cls:brief"),
+                 Button.inline("🗓 Schedule", b"menu:schedule")],
+                [Button.inline("🏠 Menu", b"menu:home")]]
+        try:
+            await note.edit(card, buttons=btns)
+        except Exception:
+            await event.respond(card, buttons=btns)
+        return True
+
     if cmd == "/health":
         await event.respond(health_card(), buttons=health_buttons())
         return True
@@ -7216,6 +7348,163 @@ def day_label(day: dt.date) -> str:
     return day.strftime("%A %d %b")
 
 
+TIMETABLE_DAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday",
+                  "Saturday", "Sunday")
+_TIME_RANGE = re.compile(
+    r"(?i)(\d{1,2}(?::\d{2})?)\s*(?:-|–|to)\s*(\d{1,2}(?::\d{2})?)\s*:?")
+
+
+def _parse_timetable(text: str) -> list[tuple[int, str, str, str]]:
+    """Read 'Monday: 2-4: Elective 4-6: Wireless' into weekly slots."""
+    t = " ".join((text or "").split())
+    if not t:
+        return []
+    marks = list(re.finditer(
+        r"(?i)\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b",
+        t))
+    slots = []
+    for i, mark in enumerate(marks):
+        day = TIMETABLE_DAYS.index(mark.group(1).capitalize())
+        end = marks[i + 1].start() if i + 1 < len(marks) else len(t)
+        section = t[mark.end():end]
+        ranges = list(_TIME_RANGE.finditer(section))
+        for j, rng in enumerate(ranges):
+            tail = section[rng.end():ranges[j + 1].start()
+                               if j + 1 < len(ranges) else len(section)]
+            course = tail.strip(" :,;.-–")
+            course = re.split(r"[.(]", course)[0].strip()
+            if len(course) < 2 or len(course) > 60:
+                continue
+            if re.match(r"(?i)^(there|note|and|but|will|no)\b", course):
+                continue
+            slots.append((day, rng.group(1), rng.group(2), course))
+    return slots
+
+
+def timetable_refresh() -> int:
+    """Use the newest real schedule post; older posts never overwrite it."""
+    raw = meta_get("timetable_src") or ""
+    try:
+        current = float(raw.split("|")[0])
+    except (IndexError, ValueError):
+        current = 0.0
+    for ref, mid, text, ts in db().execute(
+            "select ref,msg_id,text,ts from class_knowledge "
+            "where coalesce(kind,'')<>'deleted' order by ts desc limit 4000"):
+        body = text or ""
+        if re.search(r"(?i)\b(exam|quiz|midterm|final)\b", body) and not (
+                re.search(r"(?i)\b(class|lecture|schedule)\b", body)):
+            continue
+        slots = _parse_timetable(body)
+        if len(slots) < 3 or len({s[0] for s in slots}) < 2:
+            continue
+        if float(ts or 0) <= current:
+            return 0
+        db().execute("delete from timetable")
+        for day, start, stop, course in slots[:24]:
+            key = f"{day}|{start}|{stop}|{norm(course)[:40]}"
+            db().execute(
+                "insert or replace into timetable(day,start,end,course,source,"
+                "msg_id,ts,active,key) values (?,?,?,?,?,?,?,1,?)",
+                (day, start, stop, course[:60], str(ref), int(mid or 0),
+                 float(ts or 0), key))
+        db().commit()
+        meta_set("timetable_src", f"{float(ts or 0)}|{ref}|{mid}")
+        log(f"timetable: {len(slots)} slot(s) from {ref}/{mid}")
+        return len(slots)
+    return 0
+
+
+def timetable_rows() -> list:
+    return db().execute(
+        "select day,start,end,course,source,msg_id,ts from timetable "
+        "where active=1 order by day, id").fetchall()
+
+
+def timetable_for(day_index: int) -> list:
+    return [r for r in timetable_rows() if int(r[0]) == int(day_index)]
+
+
+def _timetable_line(row) -> str:
+    _day, start, stop, course = row[:4]
+    return f"📚 **{ui.clip(course, 50)}**\n   `{start}–{stop}`"
+
+
+def timetable_summary(limit: int = 8) -> list[str]:
+    out = []
+    for day, start, stop, course, *_rest in timetable_rows()[:limit]:
+        out.append(f"**{TIMETABLE_DAYS[int(day)][:3]}** · "
+                   f"{ui.clip(course, 34)} `{start}–{stop}`")
+    return out
+
+
+def timetable_note() -> str:
+    raw = meta_get("timetable_src") or ""
+    bits = raw.split("|")
+    if len(bits) < 3:
+        return "From the last posted class timetable"
+    try:
+        ts = float(bits[0])
+    except ValueError:
+        ts = 0
+    link = ref_post_link(bits[1], int(bits[2] or 0))
+    when = f"last timetable post {_ago(ts)}" if ts else "last posted timetable"
+    return when + (f" · [source]({link})" if link else "")
+
+
+_TT_STOP = {
+    "the", "and", "for", "you", "your", "with", "this", "that", "have",
+    "from", "was", "were", "are", "what", "when", "where", "which", "how",
+    "can", "could", "would", "should", "please", "about", "there", "here",
+    "his", "her", "him", "she", "they", "them", "our", "not", "but", "all",
+    "will", "just", "get", "got", "now", "today", "tomorrow", "week",
+    "hello", "hey", "thanks", "thank", "okay", "ok", "yes", "yeah",
+    "class", "classes", "lecture", "lectures", "lesson", "course", "courses",
+    "subject", "schedule", "timetable", "time", "start", "starts", "begin",
+    "begins", "again", "next", "is", "my", "me", "we", "do", "does", "did",
+    "on", "in", "at", "of", "to", "a", "an", "i", "it", "be", "any",
+    "has", "whats", "day", "days", "much", "many", "tell", "know",
+}
+
+
+_KIND_WORDS = {"exam", "exams", "quiz", "quizzes", "midterm", "midterms",
+               "final", "finals", "test", "tests", "class", "classes",
+               "lecture", "lectures", "deadline", "deadlines", "assignment",
+               "assignments", "schedule", "timetable"}
+
+
+def _tt_tokens(text: str) -> set:
+    """Query words that keep short course codes like AI, OS or ML."""
+    return {w for w in re.findall(r"[a-z][a-z0-9+#.]{1,}", (text or "").lower())
+            if w not in _TT_STOP}
+
+
+def timetable_answer(query: str = "") -> str:
+    """A short DM answer for 'when is my X class' from the weekly timetable."""
+    low = norm(query)
+    tokens = _tt_tokens(query)
+    if not tokens:
+        return ""
+    best = []
+    for day, start, stop, course, *_rest in timetable_rows():
+        hay = norm(course)
+        words = set(hay.split())
+        score = len(tokens & words)
+        if words and words == tokens:
+            score += 2                      # the whole course name was named
+        if hay and re.search(r"\b" + re.escape(hay) + r"\b", low):
+            score += 3                      # full label appears in the question
+        if score:
+            best.append((score, day, course, start, stop))
+    if not best:
+        return ""
+    best.sort(key=lambda x: -x[0])
+    top = best[0][0]
+    picked = [b for b in best if b[0] == top][:2]
+    return "; ".join(f"{c} — {TIMETABLE_DAYS[int(d)]} {s}–{e} (weekly)"
+                     for _sc, d, c, s, e in picked)
+
+
 def schedule_card(day: dt.date, focus_class: bool = False) -> str:
     """A plain, deterministic answer from the agenda table (no LLM)."""
     label = day_label(day)
@@ -7248,7 +7537,14 @@ def schedule_card(day: dt.date, focus_class: bool = False) -> str:
     else:
         head = f"🗓 **{label.title()}**"
     if not lines:
-        if focus_class:
+        slots = timetable_for(day.weekday())
+        if slots:
+            lines = [_timetable_line(s) for s in slots]
+            lines.append("No newer change was posted, so the weekly "
+                         "timetable still holds.")
+            if focus_class:
+                head = f"📚 **Class {label}**"
+        elif focus_class:
             lines = [f"I have no class notice for {label}.",
                      "Nothing was posted saying class is cancelled, moved or "
                      "extra. If a teacher posts a change, I will record it "
@@ -7258,13 +7554,15 @@ def schedule_card(day: dt.date, focus_class: bool = False) -> str:
                      "No class, exam or deadline was posted for that day."]
     elif focus_class and cancels and not classes:
         lines.append("So: **no class** — the notice above is the reason.")
-    return ui.card(head, lines,
-                   f"{day:%a %d %b} · from your class channels · ask anytime")
+    note = (timetable_note() if timetable_for(day.weekday())
+            else f"{day:%a %d %b} · from your class channels · ask anytime")
+    return ui.card(head, lines, note)
 
 
 def weekly_text() -> str:
     rows = agenda_between(8)
-    if not rows:
+    slots = timetable_rows()
+    if not rows and not slots:
         return ui.card("🗓 **This week**", [
             "Nothing scheduled yet.",
             "As soon as your class groups post exams, assignments, deadlines "
@@ -7283,7 +7581,14 @@ def weekly_text() -> str:
         lines.append(f"**{d.strftime('%a %d %b')}**")
         for kind, course, title, tm, note in by_day[date]:
             lines.append(agenda_line(kind, course, title, tm, note))
-    return ui.card("🗓 **This week**", lines, "Pinned · updates itself")
+    weekly = timetable_summary(8)
+    if weekly:
+        if lines:
+            lines.append(" ")
+        lines.append("🕘 **Weekly classes**")
+        lines.extend(weekly)
+    note = timetable_note() if slots else "Pinned · updates itself"
+    return ui.card("🗓 **This week**", lines, note)
 
 
 async def refresh_week(worker) -> None:
@@ -7878,6 +8183,10 @@ async def scan_class_sources(worker, initial: int = 150,
             db().commit()
             await asyncio.sleep(0.35)
         stats["titles"].append(title)
+    try:
+        timetable_refresh()
+    except Exception as e:
+        log(f"timetable refresh: {type(e).__name__}: {e}")
     log(f"class scan: {stats['sources']} source(s), {stats['topics']} "
         f"topic(s), new={stats['new']} edited={stats['edited']} "
         f"errors={stats['errors'][:3]}")
@@ -7960,9 +8269,131 @@ def class_changes_card(days: int = 7) -> str:
                    "Read from your real class sources · newest first")
 
 
+_RAG_BOOT = {"ready": False}
+_RAG_EMPTY = {"", "[photo]", "[video]", "[sticker]", "[gif]", "[file]",
+              "[document]", "[audio]", "[voice]", "[deleted]"}
+
+
+def rag_engine():
+    """Initialise the hybrid retriever with this module's helpers."""
+    if not _RAG_BOOT["ready"]:
+        rag.init(
+            db(), norm=norm, clip=ui.clip,
+            course_labels=lambda text: _course_labels(text or ""),
+            fix_typos=lambda text: _fix_class_typos(text or ""),
+            log=log, llm_json=llm_json, llm_ready=llm_ready,
+            ref_link=ref_post_link,
+            allowed_refs=lambda: {str(r) for r in class_sources()},
+        )
+        _RAG_BOOT["ready"] = True
+    rag.ensure()
+    return rag
+
+
+async def rag_context(query: str, limit: int = 6, *, fast: bool = False,
+                      days: int | None = None) -> str:
+    """Hybrid context for another prompt. Falls back to the old scan."""
+    if not (query or "").strip():
+        return class_knowledge_context("", limit, days or 21)
+    try:
+        block = await rag_engine().context(query, limit, fast=fast, days=days)
+        if block:
+            return block
+    except Exception as e:
+        log(f"rag context: {type(e).__name__}: {e}")
+    return class_knowledge_context(query, limit, days or 21)
+
+
+def rag_stats_card() -> str:
+    try:
+        s = rag_engine().stats()
+    except Exception as e:
+        return ui.card("🔎 **Class search**", [
+            f"Index is not ready: {type(e).__name__}", str(e)[:180]],
+            "`/lookup <question>` retries")
+    when = (dt.datetime.fromtimestamp(s["indexed"]).strftime("%d %b %H:%M")
+            if s["indexed"] else "never")
+    lines = [
+        f"**{s['chunks']}** class posts indexed · **{s['entities']}** entities "
+        f"· **{s['links']}** graph links",
+        f"Embeddings: **{s['vectors']}/{s['chunks']}** "
+        f"({s['coverage']*100:.0f}%) · {s['model']} · {s['dims']}d",
+        f"Last index: {when}",
+        "Search = BM25 + embeddings + entity graph, fused, then reranked by "
+        "the model. Answers cite the real posts only.",
+    ]
+    return ui.card("🔎 **Class search**", lines,
+                   "`/lookup <question>` · `/lookup deep <topic>` · "
+                   "`/rag embed` fills missing vectors")
+
+
+def rag_answer_card(question: str, res: dict) -> str:
+    lines = [(res.get("answer") or "").strip() or "Nothing confirmed yet."]
+    src = rag.sources_markdown(res.get("sources") or [])
+    if src:
+        lines += ["", "**Sources**"] + src
+    if res.get("bad"):
+        lines.append(f"Unverified dates dropped: {', '.join(res['bad'][:4])}")
+    note = ("Grouped summary · real class posts only" if res.get("broad")
+            else "Cited from real class posts · dates checked against sources")
+    return ui.card(f"🔎 **{ui.clip(question, 58)}**", lines, note)
+
+
+def rag_buttons():
+    return [
+        [Button.inline("🔄 Reindex now", b"rg:index"),
+         Button.inline("🧠 Fill vectors", b"rg:embed")],
+        [Button.inline("📚 Class brief", b"cls:brief"),
+         Button.inline("🏠 Menu", b"menu:home")],
+    ]
+
+
+async def _rag_embed_job(uid: int, bot) -> None:
+    """Fill missing embeddings in the background, then report once."""
+    try:
+        engine = rag_engine()
+        for _ in range(16):
+            got = engine.embed_pending(budget_s=28, batch=48)
+            if not got.get("embedded"):
+                break
+        s = engine.stats()
+        if bot is not None:
+            await safe_send(bot, uid,
+                            f"🔎 Index: {s['vectors']}/{s['chunks']} vectors "
+                            f"({s['coverage']*100:.0f}%) · {s['entities']} "
+                            f"entities")
+    except Exception as e:
+        log(f"rag embed job: {type(e).__name__}: {e}")
+
+
+async def lookup_answer(question: str, deep: bool = False) -> str:
+    """One cited answer card for /lookup and the ask-shortcut."""
+    engine = rag_engine()
+    res = (await engine.deep_summary(question) if deep
+           else await engine.answer(question))
+    return rag_answer_card(question, res)
+
+
 def class_knowledge_context(query: str = "", limit: int = 8,
                             days: int = 21) -> str:
-    """Recent class posts, best matching the question when one is given."""
+    """Class posts best matching the question, from the hybrid index."""
+    try:
+        hits = rag_engine().search_sync(query, limit, days=days)
+        out = []
+        for h in hits:
+            body = " ".join((h.get("text") or "").split())
+            if body in _RAG_EMPTY:
+                continue
+            when = (dt.datetime.fromtimestamp(h["ts"]).strftime("%d %b")
+                    if h.get("ts") else "")
+            out.append(f"- [{h.get('kind') or 'post'}] {when} "
+                       f"{ui.clip(h.get('topic') or 'class', 28)}: "
+                       f"{ui.clip(body, 240)}")
+        if out:
+            return "\n".join(out[:limit])
+    except Exception as e:
+        log(f"rag sync: {type(e).__name__}: {e}")
+    # legacy lexical fallback, used only if the index cannot be built
     since = time.time() - days * 86400
     rows = db().execute(
         "select topic_name, kind, text, link, ts, msg_id from class_knowledge "
@@ -7980,7 +8411,6 @@ def class_knowledge_context(query: str = "", limit: int = 8,
         scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
         picked = [r for _s, _t, r in scored[:limit]] or rows[:limit]
     else:
-        # announcements, changes and materials first, then the newest posts
         order = {"announcement": 0, "update": 1, "exam": 2, "deadline": 2,
                  "material": 3, "post": 4}
         picked = sorted(rows, key=lambda r: (order.get(r[1], 5), -r[4]))[:limit]
@@ -8002,6 +8432,22 @@ async def class_scan_loop(worker_getter) -> None:
         except Exception as e:
             log(f"class scan loop: {type(e).__name__}: {e}")
         await asyncio.sleep(max(180, int(SET.get("class_poll_secs") or 600)))
+
+
+async def rag_index_loop() -> None:
+    """Keep the hybrid index and its embeddings current, slowly."""
+    await asyncio.sleep(25)
+    while True:
+        try:
+            engine = rag_engine()
+            engine.index_new()
+            for _ in range(3):
+                got = engine.embed_pending(budget_s=25, batch=48)
+                if not got.get("embedded"):
+                    break
+        except Exception as e:
+            log(f"rag loop: {type(e).__name__}: {e}")
+        await asyncio.sleep(75)
 
 
 async def agenda_scan(worker, text: str, source: str, msg_id: int,
@@ -8693,7 +9139,21 @@ def _course_labels(text: str) -> list[str]:
     return found
 
 
+def _labels_match(labels: list[str], text: str) -> bool:
+    """Whole-word course match; 'AI' must not match 'email' or 'said'."""
+    if not labels:
+        return True
+    blob = " " + norm(text) + " "
+    for label in labels:
+        word = norm(label)
+        if word and re.search(rf"(?<![a-z0-9]){re.escape(word)}(?![a-z0-9])",
+                              blob):
+            return True
+    return False
+
+
 def _relative_day(d: dt.date) -> str:
+    """Speak in days from today, not in a bare date the reader must convert."""
     delta = (d - dt.date.today()).days
     if delta == 0:
         return "today"
@@ -8702,7 +9162,7 @@ def _relative_day(d: dt.date) -> str:
     if delta == -1:
         return "yesterday"
     if delta > 1:
-        return f"in {delta} days"
+        return f"{delta} days from today"
     return f"{-delta} days ago"
 
 
@@ -8800,6 +9260,120 @@ def _exam_line(row) -> str:
     if label == "Unnamed exam":
         bits += " · course not named"
     return f"• **{ui.clip(label, 52)}** — {bits}"
+
+
+_PAST_CUE = re.compile(
+    r"(\bwhen\s+(?:was|were)\b|"
+    r"\bwhen\s+did\s+we\b|"
+    r"\bhow\s+(?:long|many\s+days)\s+ago\b|"
+    r"\bhow\s+far\s+(?:back|we|did|have|has)\b|"
+    r"\bdays?\s+ago\b|"
+    r"\bdid\s+we\s+(?:already\s+)?(?:take|took|have|had|do|did|write|"
+    r"wrote|finish|finished)\b|"
+    r"\bhave\s+we\s+(?:already\s+)?(?:taken|had|done|written|finished)\b|"
+    r"\balready\s+(?:took|taken|had|done|wrote|written|finished)\b)",
+    re.I)
+
+
+def _is_past_question(low: str) -> bool:
+    """True for 'when was…', 'how long ago…', 'did we take…' questions."""
+    if _PAST_CUE.search(low):
+        return True
+    if (re.search(r"\b(?:last|previous|past)\s+(?:exam|test|quiz|midterm|"
+                  r"final)\b", low)
+            and re.search(r"\b(?:was|were|took|had|did|ago)\b", low)):
+        return True
+    return False
+
+
+def _past_event_rows(term: str = "", limit: int = 8) -> list[dict]:
+    """Past exams/deadlines that a real class post still proves."""
+    today = dt.date.today().isoformat()
+    refs = {str(r) for r in class_sources()}
+    rows = []
+    clause, args = _class_source_clause()
+    for kind, course, title, date, tm, note, source, mid, ts in db().execute(
+            "select kind,course,title,date,time,note,source,msg_id,ts "
+            "from agenda where date < ? and status in ('active','expired') "
+            "and kind in ('exam','quiz','midterm','final','test','deadline',"
+            "'assignment')" + clause + " order by date desc limit 200",
+            [today] + args):
+        rows.append({"kind": kind, "course": course, "title": title,
+                     "date": date, "time": tm, "note": note,
+                     "source": str(source or ""), "msg_id": int(mid or 0),
+                     "ts": float(ts or 0)})
+    for ref, mid, text, ts in db().execute(
+            "select ref,msg_id,text,ts from class_knowledge "
+            "where coalesce(kind,'')<>'deleted' order by ts desc limit 4000"):
+        if str(ref) not in refs:
+            continue
+        base = dt.datetime.fromtimestamp(ts or time.time())
+        for it in detect_exam(text or "", base):
+            date = str(it.get("date") or "").strip()[:10]
+            if not date or date >= today:
+                continue
+            rows.append({"kind": str(it.get("kind") or "exam")[:20],
+                         "course": str(it.get("course") or "")[:80],
+                         "title": str(it.get("title") or "")[:120],
+                         "date": date, "time": str(it.get("time") or "")[:8],
+                         "note": str(it.get("note") or "")[:200],
+                         "source": str(ref), "msg_id": int(mid or 0),
+                         "ts": float(ts or 0)})
+    labels = _course_labels(term)
+    qualifier = _exam_qualifier(term)
+    out = {}
+    for r in rows:
+        if labels:
+            blob = " ".join(str(r.get(k) or "") for k in
+                            ("course", "title", "note"))
+            if not _labels_match(labels, blob):
+                continue
+        if qualifier and not _matches_qualifier(
+                (r["kind"], r["course"], r["title"], r["date"], r["time"],
+                 r["note"]), qualifier):
+            continue
+        key = "|".join([str(r["kind"]), r["date"], norm(r["course"]),
+                        norm(r["title"])[:40]])
+        old = out.get(key)
+        if old is None or r["ts"] > old["ts"]:
+            out[key] = r
+    return sorted(out.values(),
+                  key=lambda r: (r["date"], r["time"] or ""),
+                  reverse=True)[:limit]
+
+
+def past_event_card(term: str = "") -> str:
+    """Answer 'when was…' / 'how long ago…' from real class posts only."""
+    rows = _past_event_rows(term, 8)
+    labels = _course_labels(term)
+    label = " / ".join(labels) if labels else ""
+    cats = _agenda_cats(term)
+    if "assignment" in cats:
+        noun = "Past deadlines"
+    elif "exam" in cats:
+        noun = "Past exams"
+    else:
+        noun = "Past class events"
+    title = f"🕘 **{noun}**" + (f" · {label}" if label else "")
+    today = dt.date.today()
+    if not rows:
+        bits = f" for {label}" if label else ""
+        return ui.card(title, [
+            f"No class post proves a past event{bits} in the records.",
+            "I will not guess a date. A real post will show up here.",
+        ], f"Today is {today:%a %d %b} · nothing invented")
+    lines = []
+    for r in rows:
+        row = (r["kind"], r["course"], r["title"], r["date"], r["time"],
+               r["note"])
+        line = _exam_line(row)
+        link = ref_post_link(r["source"], r["msg_id"])
+        if link:
+            line += f"\n   📡 [source]({link})"
+        lines.append(line)
+    return ui.card(title, lines,
+                   f"Today is {today:%a %d %b} · read from your real class "
+                   "posts")
 
 
 
@@ -9039,7 +9613,8 @@ def exam_brief_card(term: str = "") -> str:
             line += "\n" + src
         lines.append(line)
     return ui.card("📝 **Exams**", lines,
-                   "Dates come from your real class posts · nothing guessed")
+                   f"Today is {dt.date.today():%a %d %b} · dates come from "
+                   "your real class posts · nothing guessed")
 
 
 def class_materials_card(days: int = 30, term: str = "") -> str:
@@ -9214,8 +9789,8 @@ def _filtered_exams(term: str = "") -> list:
     if labels:
         rows = [r for r in rows
                 if exam_course(r) in labels
-                or any(lbl.lower() in " ".join(
-                    str(x or "") for x in r).lower() for lbl in labels)]
+                or _labels_match(labels, " ".join(
+                    str(x or "") for x in r))]
     return rows
 
 
@@ -9224,8 +9799,7 @@ def _filtered_assignment_posts(term: str = "", limit: int = 6,
     posts = _assignment_posts(limit, days)
     labels = _course_labels(term)
     if labels and posts:
-        posts = [p for p in posts
-                 if any(lbl.lower() in p.lower() for lbl in labels)]
+        posts = [p for p in posts if _labels_match(labels, p)]
     return posts
 
 
@@ -9233,7 +9807,7 @@ def _filtered_material_groups(term: str = "", days: int = 30) -> dict:
     groups = material_groups(days)
     labels = _course_labels(term)
     if labels:
-        groups = {k: v for k, v in groups.items() if k in labels}
+        groups = {k: v for k, v in groups.items() if _labels_match(labels, k)}
     return groups
 
 
@@ -9461,7 +10035,7 @@ def day_plan_card() -> str:
                    "Built from your real schedule and feed · ask me for details")
 
 
-def chat_context() -> str:
+def chat_context(rag_block: str = "") -> str:
     parts = []
     prof = (SET.get("profile") or "").strip()
     if prof:
@@ -9481,6 +10055,14 @@ def chat_context() -> str:
         parts.append("Upcoming exams and deadlines:\n" + "\n".join(
             f"- {d} {tm} {k}: {c} {t} — {n}".strip()
             for k, c, t, d, tm, n in exams))
+    past = _past_event_rows("", 8)
+    if past:
+        parts.append("Past exams and deadlines (for 'how long ago' questions):\n"
+                     + "\n".join(
+                         f"- {r['date']} {r['time']} {r['kind']}: "
+                         f"{r['course']} {r['title']} — "
+                         f"{_relative_day(dt.date.fromisoformat(r['date']))}"
+                         for r in past))
     notices = db().execute(
         "select date, title, note from agenda where kind='cancel' "
         "and status='active' and date >= ? order by date limit 10",
@@ -9496,10 +10078,11 @@ def chat_context() -> str:
                          f"{'edited' if change == 'edited' else 'new'} in "
                          f"{topic or ref}: {ui.clip(text, 180)}"
                          for ref, topic, _m, change, text, ts in changes))
-    classes = class_knowledge_context("", 10)
+    classes = rag_block or class_knowledge_context("", 10)
     if classes:
-        parts.append("Recent class group / instructor channel posts "
-                     "(the only class source of truth):\n" + classes)
+        parts.append("Class group / instructor channel posts, ranked for this "
+                     "question (the only class source of truth; cite them by "
+                     "number when you use them):\n" + classes)
     ms = db().execute("select cat, title, source, link, ts from matches "
                       "where ts >= ? order by ts desc limit 10",
                       (time.time() - 3 * 86400,)).fetchall()
@@ -11191,6 +11774,7 @@ def drafts_buttons():
 
 
 ASKING: set[int] = set()
+LOOKING: set[int] = set()
 
 
 def ask_card() -> str:
@@ -11229,6 +11813,14 @@ async def show_ask(event) -> None:
 
 def claims_ask(uid: int) -> bool:
     return uid in ASKING
+
+
+def claims_look(uid: int) -> bool:
+    return uid in LOOKING
+
+
+def clear_look(uid: int) -> None:
+    LOOKING.discard(uid)
 
 
 def clear_ask(uid: int) -> None:
@@ -11376,9 +11968,12 @@ async def chat(worker, uid: int, text: str, event) -> None:
     is_class = bool(re.search(r"\b(class|classes|lecture|lectures)\b", low))
     is_exam = bool(re.search(r"\b(exam|exams|midterm|midterms|mid|quiz|test|"
                              r"lab)\b", low))
+    asks_when_exam = bool(re.search(
+        r"\b(when|what time|what date|which day|how many days|how long|"
+        r"how far)\b", low)) and is_exam
     if (("schedule" in low or "timetable" in low)
             or (is_class and (has_day or asks))
-            or (is_exam and has_day)):
+            or (is_exam and has_day and not asks_when_exam)):
         if week_scope and not specific_day:
             await event.respond(
                 weekly_text(),
@@ -11388,6 +11983,14 @@ async def chat(worker, uid: int, text: str, event) -> None:
             return
         day = parse_day(low)
         await event.respond(schedule_card(day, focus_class=is_class))
+        return
+    if _is_past_question(low) and (_class_cue(low) or _course_labels(low)):
+        # 'when was…', 'how long ago…' — answer from past posts, never guess.
+        await event.respond(
+            past_event_card(low),
+            buttons=[[Button.inline("📝 Upcoming exams", b"cls:exams"),
+                      Button.inline("📚 Class brief", b"cls:brief")],
+                     [Button.inline("🏠 Menu", b"menu:home")]])
         return
     cats = _agenda_cats(low)
     if not cats and _class_ask(low):
@@ -11450,6 +12053,10 @@ async def chat(worker, uid: int, text: str, event) -> None:
                             "limit 10").fetchall()[::-1]
         system = (
             "You are Synapse, Hayredin's personal assistant in his Telegram. "
+            f"Today is {dt.datetime.now():%A %d %B %Y} and the local time is "
+            f"{dt.datetime.now():%H:%M}. When he asks how soon or how long "
+            "ago something happened, calculate it from that date and say it "
+            "plainly (for example 'in 11 days' or 'about a month ago'). "
             "Answer any question directly and practically. "
             "Use the context below; never invent schedules, deadlines or jobs. "
             "You also have a journal of his Telegram activity for today, "
@@ -11459,7 +12066,11 @@ async def chat(worker, uid: int, text: str, event) -> None:
             "Be warm, specific and useful, like a sharp friend who knows him. "
             + style_directive()
         )
-        msgs = [{"role": "system", "content": system + "\n\n" + chat_context()}]
+        rag_block = ""
+        if _class_cue(body) or _course_labels(body):
+            rag_block = await rag_context(body, 8, fast=True)
+        msgs = [{"role": "system",
+                 "content": system + "\n\n" + chat_context(rag_block)}]
         for role, t in hist:
             msgs.append({"role": role if role in ("user", "assistant") else "user",
                          "content": t})
@@ -12082,15 +12693,12 @@ def _backup_state() -> tuple[str, bool]:
     except OSError:
         same = True
     state = f"{_ago(ts) if ts else 'unknown'} · {reason}"
-    return state + (" · SAME DISK" if same else " · other disk"), same
+    return state, same
 
 
 def backup_note() -> str:
-    _state, same = _backup_state()
-    if same:
-        return ("⚠️ Same disk as the live database · set "
-                "SYNCMIRROR_BACKUP_DIR to another disk for real safety")
-    return f"Keeps the last {BACKUP_KEEP} snapshots"
+    return (f"Keeps the last {BACKUP_KEEP} snapshots · same disk is fine · "
+            "set SYNCMIRROR_BACKUP_DIR to keep them on another one")
 
 
 def backup_card(res: dict) -> str:
@@ -12190,7 +12798,7 @@ def health_card() -> str:
             model += f" · last fail {_ago(last_fail)}"
     rows.append(ui.field("🧠", "Model", model))
 
-    state, same = _backup_state()
+    state, _same = _backup_state()
     rows.append(ui.field("💾", "Backup", state))
     rows.append(ui.field("🪞", "Last mirror", _last_mirror()))
     issues = health_issues()
@@ -12323,6 +12931,10 @@ def rebuild_report(apply: bool = False) -> dict:
         meta_set("rebuild_last",
                  f"{int(time.time())}|{len(skip)}|{len(relink)}"
                  f"|{len(missing)}")
+        try:
+            timetable_refresh()
+        except Exception as e:
+            log(f"timetable refresh: {type(e).__name__}: {e}")
     return {"orphans": len(skip), "relinked": len(relink),
             "missing": len(missing), "applied": apply}
 
@@ -12414,6 +13026,10 @@ def register(bot, get_worker, owner: int | list[int]) -> None:
     _STARTED = True
     load()
     db()
+    try:
+        timetable_refresh()
+    except Exception as e:
+        log(f"timetable startup: {type(e).__name__}: {e}")
     owners = sorted({owner} if isinstance(owner, int) else set(owner))
     WORKER[0] = get_worker()
     BOT_REF[0] = bot
@@ -12427,6 +13043,7 @@ def register(bot, get_worker, owner: int | list[int]) -> None:
         loop.create_task(backfill_inbox(WORKER[0]))
         loop.create_task(backfill_activity())
         loop.create_task(class_scan_loop(get_worker))
+        loop.create_task(rag_index_loop())
         loop.create_task(daily_loop(get_worker))
         loop.create_task(backup_loop())
         loop.create_task(health_loop())
