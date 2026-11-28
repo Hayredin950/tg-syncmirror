@@ -12124,7 +12124,8 @@ async def chat(worker, uid: int, text: str, event) -> None:
 # --------------------------------------------------------------- callbacks ---
 
 def claims_cb(data: str) -> bool:
-    return data.startswith(("as:", "sty:", "hist:", "ask:", "ct:", "cls:"))
+    return data.startswith(("as:", "sty:", "hist:", "ask:", "ct:", "cls:",
+                            "rg:"))
 
 
 async def handle_cb(event, bot, worker, owner_id: int) -> None:
@@ -12265,6 +12266,25 @@ async def handle_cb(event, bot, worker, owner_id: int) -> None:
         days = max(1, min(60, days))
         await event.edit(class_brief_card(days),
                          buttons=class_brief_buttons(days))
+        return
+    if parts[0] == "rg":
+        act = parts[1] if len(parts) > 1 else "stats"
+        if act == "index":
+            try:
+                out = rag_engine().index_new(force=True)
+                await event.answer(f"{out['chunks']} posts indexed")
+            except Exception as e:
+                log(f"rag index button: {type(e).__name__}: {e}")
+                await event.answer("Index failed", alert=True)
+            await event.edit(rag_stats_card(), buttons=rag_buttons())
+            return
+        if act == "embed":
+            await event.answer("Filling vectors")
+            asyncio.create_task(_rag_embed_job(owner_id, bot))
+            await event.edit(rag_stats_card(), buttons=rag_buttons())
+            return
+        await event.answer()
+        await event.edit(rag_stats_card(), buttons=rag_buttons())
         return
     if parts[0] == "hl":
         act = parts[1] if len(parts) > 1 else "show"

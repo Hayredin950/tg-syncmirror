@@ -483,6 +483,8 @@ async def show_settings(event) -> None:
 
 CMD_DESC = {
     "ask": "ask about class, exams, assignments or the day",
+    "lookup": "search your real class posts and answer with sources",
+    "rag": "class index status, reindex and fill vectors",
     "changes": "newest class posts from your real sources",
     "brief": "the short, simplified class brief with insights",
     "exams": "only the exams, with countdown and coverage",
@@ -525,6 +527,8 @@ CMD_GROUPS = [
         ("📋", "Brief", "brief"),
         ("📝", "Exams", "exams"),
         ("📄", "Materials", "materials"),
+        ("🔎", "Search posts", "lookup"),
+        ("🧠", "Index", "rag"),
         ("🆕", "Raw posts", "changes"),
         ("❓", "Ask", "ask"),
         ("📅", "Today", "today"),
@@ -642,6 +646,19 @@ async def run_command_button(event, name: str) -> None:
 
     if name == "ask":
         await safe_edit(event, assistant.ask_card(), buttons=assistant.ask_buttons())
+        return
+    if name == "lookup":
+        await safe_edit(event, ui.card("🔎 **Search your class posts**", [
+            "Send `/lookup <question>` and I search your real class posts, "
+            "then answer with sources.",
+            "`/lookup deep <topic>` gives a grouped summary.",
+        ], "For example: “when is the wireless mid?”"),
+            buttons=[[Button.inline("📚 Class brief", b"cls:brief"),
+                      Button.inline("🏠 Menu", b"menu:home")]])
+        return
+    if name == "rag":
+        await safe_edit(event, assistant.rag_stats_card(),
+                        buttons=assistant.rag_buttons())
         return
     if name == "brief":
         await safe_edit(event, assistant.class_brief_card(7),

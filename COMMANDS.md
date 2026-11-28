@@ -129,6 +129,14 @@ the post's own timestamp), kept as a cancellation notice, and answered the next
 day. `/today`, `/yesterday`, `/history` show the journal; `what happened …`
 uses it too.
 
+### Class search with sources
+
+`/lookup <question>` searches the real class posts (keywords + embeddings +
+the entity graph), reranks them, then answers only from what the posts prove,
+with post numbers and links. `/lookup deep <topic>` groups the answer by
+course. `/rag` shows index coverage; its buttons reindex or fill vectors.
+Nothing is answered from guesswork, and dates are checked against the posts.
+
 ### Discovery — the feed fills itself
 
 Twice a day (08:00 and 17:00 by default) the assistant scans free public
@@ -331,6 +339,8 @@ dm - DM reply modes, master switch and per-person settings
 checkin - Send today's check-in
 mirror - Start a new mirror job
 ask - Ask the assistant a question
+lookup - Search your class posts and answer with sources
+rag - Class index status and reindex
 schedule - Show today's class schedule
 drafts - Waiting DM drafts
 today - What happened in your Telegram today

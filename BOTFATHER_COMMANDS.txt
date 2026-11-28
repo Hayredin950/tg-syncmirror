@@ -11,6 +11,8 @@ rebuild - Repair the agenda from real class posts
 jobs - Recent mirror jobs
 settings - Mirror defaults
 ask - Ask about class, exams, assignments or the day
+lookup - Search your real class posts and answer with sources
+rag - Class index status, reindex and fill vectors
 brief - Short simplified class brief with insights
 summary - Same as /brief
 class - Same as /brief
