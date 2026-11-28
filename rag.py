@@ -953,13 +953,39 @@ def _norm_date_token(token: str) -> set[str]:
     return out
 
 
+def _date_in_context(token: str, ctxn: str) -> bool:
+    """Is this date/time actually present in the retrieved posts?
+
+    The context is normalised (punctuation to spaces), so '8:00' must be
+    compared as '8 00', 'Dec 9' must match 'december 9', and so on.
+    """
+    norm = _ctx().norm
+    low = _one_line(token).lower().replace(",", "")
+    flat = norm(low)
+    if flat and flat in ctxn:
+        return True
+    m = re.match(r"(\d{1,2})(?:st|nd|rd|th)?\s+([a-z]{3,9})", low)
+    if m:
+        day, mon = int(m.group(1)), m.group(2)[:3]
+        return bool(re.search(rf"\b{mon}[a-z]*\s+{day}(?!\d)", ctxn))
+    m = re.match(r"([a-z]{3,9})\s+(\d{1,2})(?!\d)", low)
+    if m:
+        mon, day = m.group(1)[:3], int(m.group(2))
+        return bool(re.search(rf"\b{mon}[a-z]*\s+{day}(?!\d)", ctxn))
+    m = re.match(r"(\d{1,2}):(\d{2})", low)
+    if m:
+        hour, minute = int(m.group(1)), int(m.group(2))
+        return bool(re.search(rf"\b0?{hour}\s*{minute:02d}\b", ctxn))
+    return any(v and v in ctxn for v in _norm_date_token(token))
+
+
 def guard(answer: str, context: str) -> tuple[str, list[str]]:
     """Drop sentences with a date/time the retrieved posts do not contain."""
     ctxn = _ctx().norm(context)
     bad: list[str] = []
     for m in _DATE_RE.finditer(answer or ""):
         token = m.group(0)
-        if not any(v in ctxn for v in _norm_date_token(token)):
+        if not _date_in_context(token, ctxn):
             bad.append(token)
     if not bad:
         return (answer or "").strip(), []
