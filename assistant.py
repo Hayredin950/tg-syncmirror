@@ -6604,7 +6604,7 @@ async def command(event, cmd: str, args: list[str]) -> bool:
 
     if cmd == "/materials":
         await event.respond(
-            class_materials_card(30),
+            class_materials_card(30, " ".join(args)),
             buttons=[[Button.inline("📚 Class brief", b"cls:brief"),
                       Button.inline("📝 Exams", b"cls:exams")],
                      [Button.inline("🏠 Menu", b"menu:home")]])
@@ -8339,6 +8339,9 @@ _AGENDA_GENERIC = {
     "info", "information", "details", "detail", "brief", "summary",
     "summarize", "summarise", "simplify", "explain", "list", "all",
     "please", "now", "currently", "latest", "recent", "new",
+    "near", "future", "soon", "week", "weeks", "month", "months",
+    "semester", "year", "today", "tomorrow", "tonight", "yesterday",
+    "morning", "afternoon", "evening", "first", "last", "upcoming",
 }
 
 
@@ -8370,18 +8373,116 @@ def _fix_class_typos(text: str) -> str:
     return re.sub(r"[A-Za-z]{2,}", repl, text or "")
 
 
+_EXAM_WORDS = (
+    r"exams?|examination|mid|midterm|finals?|quiz(?:zes)?|tests?|"
+    r"assessments?|evaluations?|evals?|papers?|sittings?|sit\s+(?:for|in)|"
+    r"be\s+tested|written\s+(?:test|exam)|oral\s+(?:test|exam)"
+)
+_ASSIGN_WORDS = (
+    r"assign(?:ment)?s?|homeworks?|hws?|deadlines?|due|submit|submission|"
+    r"projects?|presentations?|deliverables?|tasks?|reports?|essays?|"
+    r"exercises?|problem\s+sets?|psets?|hand\s*-?\s*ins?|turn\s+in|"
+    r"lab\s+(?:report|assignment|work|submission)s?"
+)
+_MATERIAL_WORDS = (
+    r"files?|materials?|pdfs?|slides?|notes?|documents?|resources?|"
+    r"handouts?|books?|uploads?|chapters?|readings?|lecture\s+notes|"
+    r"study\s+(?:material|stuff)|soft\s*cop(?:y|ies)|past\s+papers?"
+)
+_UPDATE_WORDS = (
+    r"updates?|news|chang(?:e|es|ed|ing)|notices?|announcements?|"
+    r"schedule|timetable|what'?s\s+(?:new|going\s+on|happening)|"
+    r"going\s+on|happening|miss(?:ed)?|catch\s+(?:me\s+)?up|recap"
+)
+
+
 def _agenda_cats(term: str) -> list[str]:
     t = _fix_class_typos((term or "").lower())
     cats = []
-    if re.search(r"\b(exams?|mid|midterm|finals?|quiz(?:zes)?|tests?)\b", t):
+    if re.search(rf"\b(?:{_EXAM_WORDS})\b", t):
         cats.append("exam")
-    if re.search(r"\b(assign(?:ment)?s?|homework|deadlines?|submit|"
-                 r"submission|projects?|presentations?|labs?)\b", t):
+    if re.search(rf"\b(?:{_ASSIGN_WORDS})\b", t):
         cats.append("assignment")
-    if re.search(r"\b(updates?|news|changes?|notices?|announcements?|"
-                 r"class(?:es)?|lectures?|schedule|timetable)\b", t):
+    if re.search(rf"\b(?:{_MATERIAL_WORDS})\b", t):
+        cats.append("material")
+    if re.search(rf"\b(?:{_UPDATE_WORDS})\b", t):
         cats.append("update")
     return cats
+
+
+_CLASS_CUE = re.compile(
+    rf"\b(?:class(?:es)?|courses?|lectures?|instructors?|teachers?|"
+    rf"profs?|professors?|sections?|semesters?|departments?|"
+    rf"study|studying|prepare|preparing|prep|revise|revision|"
+    rf"syllabus|campus|uni|university|{_EXAM_WORDS}|{_ASSIGN_WORDS}|"
+    rf"{_MATERIAL_WORDS}|{_UPDATE_WORDS})\b")
+
+
+def _class_cue(text: str) -> bool:
+    """True when a message is plausibly about class, not small talk."""
+    return bool(_CLASS_CUE.search(_fix_class_typos((text or "").lower())))
+
+
+_ASK_WORDS = re.compile(
+    r"\b(?:what|when|which|where|who|how|any|can|could|should|would|tell|"
+    r"show|give|send|list|need|confirm|remind|check|explain)\b"
+    r"|\b(?:do|does|did|is|are|was|were|have|has)\s+"
+    r"(?:we|i|you|they|there|it)\b")
+
+
+def _class_ask(text: str) -> bool:
+    """A class question or request, as opposed to a passing remark."""
+    low = _fix_class_typos((text or "").lower())
+    return _class_cue(low) and bool(
+        _ASK_WORDS.search(low) or (text or "").strip().endswith("?"))
+
+
+_INTENT_CACHE: dict[str, dict] = {}
+
+
+async def _llm_intent(text: str) -> dict:
+    """Let the model classify a fuzzy class question into our categories.
+
+    The model only picks labels. Every fact still comes from the real class
+    posts afterwards, so a wrong label can at worst open the wrong safe card.
+    """
+    key = hashlib.sha1(_fix_class_typos((text or "").lower()).encode()).hexdigest()
+    cached = _INTENT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    fallback = {"reply": "none"}
+    system = (
+        "You classify a student's question about their university class. "
+        'Answer as JSON: {"reply": "LABELS"} where LABELS is up to three '
+        "comma-separated tokens. Allowed tokens: exam, assignment, material, "
+        "update, final, mid, plus a course name if one is named (wireless, "
+        "networking, formal, mobile, ai, database, coa, dsa, oop, swe, os, "
+        "graphics, discrete, probability). Use 'update' for general class "
+        "news or 'what did I miss'. If the question is not about class at "
+        'all answer {"reply": "none"}. No other words.'
+    )
+    data = await llm_json(system, text, fallback, fast=True,
+                          max_tokens=40, temperature=0,
+                          deadline=time.time() + 6)
+    raw = str(data.get("reply") or "").lower()
+    cats, courses, qualifier = [], [], ""
+    for tok in re.split(r"[,\s]+", raw):
+        tok = tok.strip(" .;:\"'")
+        if tok in ("exam", "assignment", "material", "update"):
+            if tok not in cats:
+                cats.append(tok)
+        elif tok in ("final", "mid"):
+            qualifier = tok
+        elif tok in _COURSE_LABEL_SET:
+            courses.append(_COURSE_LABEL_SET[tok])
+    if qualifier and "exam" not in cats:
+        cats.append("exam")
+    result = {"cats": cats, "courses": courses, "qualifier": qualifier}
+    if not data.get("_failed"):
+        if len(_INTENT_CACHE) > 400:
+            _INTENT_CACHE.clear()
+        _INTENT_CACHE[key] = result
+    return result
 
 
 def _agenda_terms(term: str) -> list[str]:
@@ -8415,6 +8516,12 @@ _COURSES = (
     ("inclusiveness", "Inclusiveness"), ("global trends", "Global Trends"),
 )
 
+# every short form and canonical label -> canonical label
+_COURSE_LABEL_SET = {}
+for _word, _label in _COURSES:
+    _COURSE_LABEL_SET[_label.lower()] = _label
+    _COURSE_LABEL_SET[_word.lower()] = _label
+
 
 def _course_key(text: str) -> str:
     low = _fold(text or "")
@@ -8422,6 +8529,18 @@ def _course_key(text: str) -> str:
         if re.search(rf"\b{re.escape(word)}\b", low):
             return label
     return ""
+
+
+def _course_labels(text: str) -> list[str]:
+    """Every course named in a question, in the order they appear."""
+    low = _fold(text or "")
+    found = []
+    for word, label in _COURSES:
+        if label in found:
+            continue
+        if re.search(rf"\b{re.escape(word)}\b", low):
+            found.append(label)
+    return found
 
 
 def _relative_day(d: dt.date) -> str:
@@ -8704,17 +8823,16 @@ def _cancel_label(row) -> str:
 
 def exam_brief_card(term: str = "") -> str:
     """Clean exam list: what, when, how soon, what it covers."""
-    rows = _upcoming_exams(60)
+    rows = _filtered_exams(term)
     qualifier = _exam_qualifier(term)
-    if qualifier:
-        rows = [r for r in rows if _matches_qualifier(r, qualifier)]
-    words = _agenda_terms(term) if term else []
-    if words:
-        rows = [r for r in rows
-                if all(w in " ".join(str(x or "") for x in r).lower()
-                       for w in words)]
+    labels = _course_labels(term)
     if not rows:
-        label = f" for {ui.clip(term, 40)}" if term else ""
+        bits = []
+        if labels:
+            bits.append(" for " + " / ".join(labels))
+        if qualifier:
+            bits.append(" (" + qualifier + ")")
+        label = "".join(bits)
         return ui.card("📝 **Exams**", [
             f"No confirmed exam{label} yet.",
             "Nothing is guessed — a real post will show up here.",
@@ -8731,16 +8849,38 @@ def exam_brief_card(term: str = "") -> str:
                    "Dates come from your real class posts · nothing guessed")
 
 
-def class_materials_card(days: int = 30) -> str:
+def class_materials_card(days: int = 30, term: str = "") -> str:
     groups = material_groups(days)
+    labels = _course_labels(term)
+    if labels:
+        groups = {k: v for k, v in groups.items() if k in labels}
     lines = _materials_lines(groups, 8)
     if not lines:
+        label = f" for {' / '.join(labels)}" if labels else ""
         return ui.card("📄 **Class materials**", [
-            "No files recorded in this window.",
+            f"No files recorded{label} in this window.",
             "Documents and PDFs appear here as soon as they are posted.",
         ], "`/changes` shows the rest of the class updates")
-    return ui.card(f"📄 **Class materials** · last {days} day(s)", lines,
-                   "Grouped by course · newest first")
+    title = f"📄 **Class materials** · last {days} day(s)"
+    if labels:
+        title += " · " + " / ".join(labels)
+    return ui.card(title, lines, "Grouped by course · newest first")
+
+
+def class_assignments_card(term: str = "", days: int = 14) -> str:
+    posts = _assignment_posts(6, days)
+    labels = _course_labels(term)
+    if labels and posts:
+        posts = [p for p in posts
+                 if any(lbl.lower() in p.lower() for lbl in labels)]
+    if not posts:
+        label = f" for {' / '.join(labels)}" if labels else ""
+        return ui.card("📌 **Assignments**", [
+            f"No confirmed assignment{label} yet.",
+            "Nothing is guessed — official notices only.",
+        ], "Read from your real class posts")
+    return ui.card("📌 **Assignments**", posts,
+                   "Recent official notices only · nothing guessed")
 
 
 def class_brief_card(days: int = 7) -> str:
@@ -8872,25 +9012,52 @@ def _assignment_posts(limit: int = 4, days: int = 14) -> list[str]:
     return out
 
 
+def _filtered_exams(term: str = "") -> list:
+    rows = _upcoming_exams(60)
+    qualifier = _exam_qualifier(term)
+    if qualifier:
+        rows = [r for r in rows if _matches_qualifier(r, qualifier)]
+    labels = _course_labels(term)
+    if labels:
+        rows = [r for r in rows
+                if exam_course(r) in labels
+                or any(lbl.lower() in " ".join(
+                    str(x or "") for x in r).lower() for lbl in labels)]
+    return rows
+
+
+def _filtered_assignment_posts(term: str = "", limit: int = 6,
+                               days: int = 14) -> list[str]:
+    posts = _assignment_posts(limit, days)
+    labels = _course_labels(term)
+    if labels and posts:
+        posts = [p for p in posts
+                 if any(lbl.lower() in p.lower() for lbl in labels)]
+    return posts
+
+
+def _filtered_material_groups(term: str = "", days: int = 30) -> dict:
+    groups = material_groups(days)
+    labels = _course_labels(term)
+    if labels:
+        groups = {k: v for k, v in groups.items() if k in labels}
+    return groups
+
+
 def _agenda_cat_card(cats: list[str], term: str = "") -> str:
-    """Answer a whole category (exams, assignments, updates), not one word."""
-    if cats == ["update"]:
+    """Answer a whole category, and mix categories when asked for both."""
+    if "update" in cats:
         return class_brief_card(7)
     if cats == ["exam"]:
         return exam_brief_card(term)
-    today = dt.date.today().isoformat()
-    rows = db().execute(
-        "select kind, course, title, date, time, note from agenda "
-        "where status='active' and date >= ? "
-        "order by date, coalesce(time,'') limit 40", (today,)).fetchall()
-    rows = _dedupe_rows(rows, 3, 4, 2, 5)
+    if cats == ["assignment"]:
+        return class_assignments_card(term)
+    if cats == ["material"]:
+        return class_materials_card(30, term)
 
     out = []
     if "exam" in cats:
-        found = _upcoming_exams(60)
-        qualifier = _exam_qualifier(term)
-        if qualifier:
-            found = [r for r in found if _matches_qualifier(r, qualifier)]
+        found = _filtered_exams(term)
         coverage = coverage_notes()
         out.append("📝 **Exams**")
         for row in found[:6]:
@@ -8902,29 +9069,47 @@ def _agenda_cat_card(cats: list[str], term: str = "") -> str:
         if not found:
             out.append("No confirmed exam yet — nothing is guessed.")
     if "assignment" in cats:
-        found = [r for r in rows if r[0] in ("deadline", "assignment")]
+        posts = _filtered_assignment_posts(term, 4, 14)
         out.append("📚 **Assignments**")
-        out.extend(_agenda_line(r) for r in found[:5])
-        if not found:
-            posts = _assignment_posts(4)
-            if posts:
-                out.extend(posts)
-            else:
-                out.append("No confirmed assignment yet — nothing is guessed.")
-    return ui.card("🔎 **Exams & assignments**", out[:12],
+        if posts:
+            out.extend(posts)
+        else:
+            out.append("No confirmed assignment yet — nothing is guessed.")
+    if "material" in cats:
+        groups = _filtered_material_groups(term, 30)
+        lines = _materials_lines(groups, 4)
+        out.append("📄 **Materials**")
+        if lines:
+            out.extend(lines)
+        else:
+            out.append("No files recorded yet — nothing is guessed.")
+    names = []
+    if "exam" in cats:
+        names.append("Exams")
+    if "assignment" in cats:
+        names.append("Assignments")
+    if "material" in cats:
+        names.append("Materials")
+    heading = " & ".join(names) or "Class"
+    return ui.card(f"🔎 **{heading}**", out[:14],
                    "Read from your real class posts — never guessed")
+
+
+def _search_title(term: str) -> str:
+    """A heading built from what we understood, never the raw sentence."""
+    labels = _course_labels(term)
+    if labels:
+        return "🔎 **" + " / ".join(labels) + "**"
+    return "🔎 **Class search**"
 
 
 def agenda_search_card(term: str) -> str:
     today = dt.date.today().isoformat()
     term = _fix_class_typos(term)
     cats = _agenda_cats(term)
-    words = _agenda_terms(term)
-    if cats and not words:
+    if cats:
         return _agenda_cat_card(cats, term)
-    if (cats == ["exam"] and words
-            and all(_course_key(w) for w in words)):
-        return exam_brief_card(term)
+    words = _agenda_terms(term)
     generic = "deadline" if "deadline" in (term or "").lower() else (
         "assignment" if "assignment" in (term or "").lower() else
         "quiz" if "quiz" in (term or "").lower() else "exam")
@@ -8991,11 +9176,11 @@ def agenda_search_card(term: str) -> str:
                 out.append(f"**{when}** · {head}"
                            f"\n📚 {ui.clip(topic or 'class', 40)}"
                            + (f"\n🔗 {link}" if link else ""))
-            return ui.card(f"🔎 **{term.title()}**", out,
+            return ui.card(_search_title(term), out,
                            "Read from your real class posts — never guessed")
         if not known and need:
-            return ui.card(f"🔎 **{term.title()}**", [
-                f"No confirmed {term} is posted in your class sources yet.",
+            return ui.card(_search_title(term), [
+                "No matching class notice is recorded yet.",
                 "Nothing is guessed — if an instructor posts it, it will "
                 "show up here."],
                 "Only your real class group and instructor channel count")
@@ -9029,11 +9214,11 @@ def agenda_search_card(term: str) -> str:
                 first = f"**{when}** · {head}" if when else head
                 out.append(first + f"\n📡 {ui.clip(source or 'feed', 40)}"
                            + (f"\n🔗 {link}" if link else ""))
-            return ui.card(f"🔎 **{term.title()}**", out,
+            return ui.card(_search_title(term), out,
                            "Read from your real class posts — never guessed")
     if not matched:
-        return ui.card(f"🔎 **{term.title()}**", [
-            f"No {term} is recorded from your class channels yet.",
+        return ui.card(_search_title(term), [
+            "No matching class notice is recorded yet.",
             "The schedule updates automatically when a notice arrives."],
             "Ask me again later, or `/today` for the day's activity.")
     out = []
@@ -9042,7 +9227,7 @@ def agenda_search_card(term: str) -> str:
             out.append(_exam_line((kind, course, title, date, tm, note)))
         else:
             out.append(_agenda_line((kind, course, title, date, tm, note)))
-    return ui.card(f"🔎 **{term.title()}**", out,
+    return ui.card(_search_title(term), out,
                    "Read from your real class posts — never guessed")
 
 
@@ -10908,6 +11093,11 @@ async def chat(worker, uid: int, text: str, event) -> None:
         return
     if re.search(r"\b(what happened|what did i miss|recap|catch me up|"
                  r"what was going on|any update)\b", low):
+        if re.search(r"\b(class(?:es)?|course|lecture|exams?|assign(?:ment)?s?|"
+                     r"materials?|instructor)\b", low):
+            await event.respond(class_brief_card(7),
+                                buttons=class_brief_buttons(7))
+            return
         off = (1 if ("yesterday" in low or "last night" in low)
                else 2 if "day before" in low else 0)
         await event.respond(day_card(off),
@@ -10978,6 +11168,12 @@ async def chat(worker, uid: int, text: str, event) -> None:
     has_day = bool(re.search(
         r"\b(today|tonight|tomorrow|tmrw|yesterday|this week|next week|"
         + "|".join(WEEKDAYS) + r")\b", low))
+    specific_day = bool(re.search(
+        r"\b(today|tonight|tomorrow|tmrw|yesterday|"
+        + "|".join(WEEKDAYS) + r")\b", low))
+    week_scope = bool(re.search(
+        r"\b(this week|next week|near future|soon|upcoming|coming up)\b",
+        low))
     asks = bool(re.search(r"\b(do we|is there|are there|any|have|has|what|when)\b",
                           low))
     is_class = bool(re.search(r"\b(class|classes|lecture|lectures)\b", low))
@@ -10986,15 +11182,43 @@ async def chat(worker, uid: int, text: str, event) -> None:
     if (("schedule" in low or "timetable" in low)
             or (is_class and (has_day or asks))
             or (is_exam and has_day)):
+        if week_scope and not specific_day:
+            await event.respond(
+                weekly_text(),
+                buttons=[[Button.inline("📚 Class brief", b"cls:brief"),
+                          Button.inline("📝 Exams", b"cls:exams")],
+                         [Button.inline("🏠 Menu", b"menu:home")]])
+            return
         day = parse_day(low)
         await event.respond(schedule_card(day, focus_class=is_class))
         return
-    if (re.search(r"\b(exam|exams|midterm|midterms|mid|quiz|test|"
-                  r"assignment|assignments|deadline)\b", low)
-            and not has_day):
-        await event.respond(agenda_search_card(low),
+    cats = _agenda_cats(low)
+    if not cats and _class_ask(low):
+        # Wording that our synonyms miss still gets a semantic read. The
+        # model only picks a category; the posts below stay authoritative.
+        intent = await _llm_intent(body)
+        cats = intent["cats"]
+        if cats:
+            low = " ".join([low] + intent["courses"]
+                           + ([intent["qualifier"]] if intent["qualifier"]
+                              else []))
+    if cats:
+        await event.respond(_agenda_cat_card(cats, low),
                             buttons=[[Button.inline("🗓 Schedule", b"menu:schedule")],
                                      [Button.inline("🏠 Menu", b"menu:home")]])
+        return
+    if _course_labels(low):
+        # A course with no clear category: search that course, do not guess.
+        await event.respond(agenda_search_card(low),
+                            buttons=[[Button.inline("📚 Class brief", b"cls:brief"),
+                                      Button.inline("📝 Exams", b"cls:exams")],
+                                     [Button.inline("🏠 Menu", b"menu:home")]])
+        return
+    if _class_ask(low):
+        # A class question we cannot classify still gets the honest brief
+        # instead of a dead end or a made-up answer.
+        await event.respond(class_brief_card(7),
+                            buttons=class_brief_buttons(7))
         return
     if re.match(r"^(clear|reset)\s+(chat|history|conversation)$", low):
         await event.respond(
