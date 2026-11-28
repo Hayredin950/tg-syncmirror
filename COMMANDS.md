@@ -121,6 +121,8 @@ syncmirror login --status
   timestamp, plus notices that state no date and must stay silent.
 - **Index recall@5** — real class posts used as their own query; the right
   post must come back in the top five.
+- **Review queue** — posts that should wait for you (exam with no date) must
+  be queued, and ordinary chatter must not be.
 - **Invented dates** — an answer that names a date the posts do not contain
   must be caught. This is a hard fail, not a score.
 

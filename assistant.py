@@ -8004,6 +8004,19 @@ def record_agenda_item(source: str, msg_id: int, item: dict) -> bool:
 _REVIEW_RE = re.compile(
     r"(?i)\b(exam(?:ination)?s?|mid[\s-]?(?:term|exam)|quiz(?:zes)?|"
     r"tests?|finals?|assign(?:ment)?s?|submissions?|deadlines?|due|project)\b")
+# Only a notice that talks about scheduling is worth reviewing; ordinary
+# chatter like "the exam was hard" must not fill the queue.
+_REVIEW_NOTICE_RE = re.compile(
+    r"(?i)\b(will|going to|scheduled?|date|on|next|this|coming|upcoming|"
+    r"due|deadline|submit|submission|postpon\w*|moved?|cancell?ed|tba|"
+    r"announc\w*|room|at|starts?|begins?)\b")
+
+
+def review_worthy(text: str) -> bool:
+    """True when a post mentions a class deadline but may have lost its date."""
+    body = " ".join((text or "").split())
+    return bool(body and _REVIEW_RE.search(body)
+                and _REVIEW_NOTICE_RE.search(body))
 
 
 def queue_review(ref: str, msg_id: int, text: str, reason: str) -> bool:
@@ -8013,7 +8026,7 @@ def queue_review(ref: str, msg_id: int, text: str, reason: str) -> bool:
     dismisses it, so a real notice is not silently dropped.
     """
     body = " ".join((text or "").split())[:1200]
-    if not body or not _REVIEW_RE.search(body):
+    if not review_worthy(body):
         return False
     cur = db().execute(
         "insert or ignore into review_queue(ref,msg_id,text,reason,status,ts)"
@@ -8093,10 +8106,11 @@ def resolve_review(item_id: int, date: str | None = None) -> str:
 
 
 def run_eval() -> dict:
-    """Frozen date, index and invented-date checks. Data only, no code edits."""
+    """Frozen date, index, review and invented-date checks. Data only."""
     import evals
     engine = rag_engine()
-    return evals.run(db(), _notice_date, engine.search_sync, guard=engine.guard)
+    return evals.run(db(), _notice_date, engine.search_sync,
+                     guard=engine.guard, review=review_worthy)
 
 
 def eval_card(result: dict | None = None, ran: bool = True) -> str:
@@ -8113,6 +8127,7 @@ def eval_card(result: dict | None = None, ran: bool = True) -> str:
     dates = d.get("dates") or {}
     index = d.get("index") or {}
     guard = d.get("guard") or {}
+    review = d.get("review") or {}
     passed = result.get("passed", result.get("ok", False))
     head = "✅ **Eval passed**" if passed else "⚠️ **Eval failed**"
     rows = [
@@ -8120,6 +8135,8 @@ def eval_card(result: dict | None = None, ran: bool = True) -> str:
                  f"{dates.get('ok', 0)}/{dates.get('total', 0)} exact"),
         ui.field("🔎", "Index recall@5",
                  f"{index.get('ok', 0)}/{index.get('total', 0)} posts found"),
+        ui.field("🧐", "Review queue",
+                 f"{review.get('ok', 0)}/{review.get('total', 0)} classified"),
         ui.field("🛡", "Invented dates escaped",
                  str(guard.get("invented", 0))),
         ui.field("📊", "Score", f"{result.get('score', 0):.0%}"),
@@ -8127,13 +8144,16 @@ def eval_card(result: dict | None = None, ran: bool = True) -> str:
     if not ran and result.get("ts"):
         rows.append(ui.field("🕒", "Last run",
                              _ago(result["ts"])))
-    bad = (dates.get("fail") or [])[:3] + (index.get("fail") or [])[:2]
+    bad = ((dates.get("fail") or [])[:3] + (index.get("fail") or [])[:2]
+           + (review.get("fail") or [])[:2])
     if bad:
         rows.append("**Failures**")
-        for f in bad[:4]:
-            if "want" in f:
+        for f in bad[:5]:
+            if "want" in f and "got" in f:
                 rows.append(f"• `{ui.clip(f['case'], 34)}` "
                             f"want {f['want']} got {f['got']}")
+            elif "want" in f:
+                rows.append(f"• `{ui.clip(f['case'], 34)}` want {f['want']}")
             else:
                 rows.append(f"• `{ui.clip(f['query'], 34)}` missing {f['want']}")
     if guard.get("fail"):
@@ -8427,7 +8447,8 @@ async def scan_class_sources(worker, initial: int = 150,
                                       c["date"], c["time"], c["note"])
                     floor = (dt.date.today()
                              - dt.timedelta(days=1)).isoformat()
-                    for it in detect_exam(body, base):
+                    exams = detect_exam(body, base)
+                    for it in exams:
                         if str(it.get("date") or "") < floor:
                             continue       # history stays out of the agenda
                         if record_agenda_item(ref, m.id, it):
@@ -8440,7 +8461,12 @@ async def scan_class_sources(worker, initial: int = 150,
                                  f"{it.get('title') or 'Schedule'}: "
                                  f"{it.get('date')} {it.get('time') or ''}"
                                  f" — {ui.clip(body, 140)}", ts))
-                            db().commit()
+                    if not exams and _EXAM_RE.search(body) \
+                            and not _NO_EXAM_RE.search(body) \
+                            and ts >= time.time() - 7 * 86400:
+                        queue_review(ref, m.id, body,
+                                     "exam without a date")
+                    db().commit()
             db().execute(
                 "insert into class_scan(ref,topic_id,last_id,title,ts,checked)"
                 " values (?,?,?,?,?,?) on conflict(ref,topic_id) do update "

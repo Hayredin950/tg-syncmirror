@@ -59,6 +59,19 @@ GUARD_CASES: list[tuple[str, str, bool]] = [
      "Class moved to 14:30 in room 204.", False),
 ]
 
+# Posts that should wait for a human because the date is missing, and posts
+# that must not fill the queue with ordinary chatter.
+REVIEW_CASES: list[tuple[str, bool]] = [
+    ("Mid exam next month, room 204", True),
+    ("Exam starts at 8:00 in room 204", True),
+    ("Quiz on chapters 3 and 4", True),
+    ("Assignment due soon, submit on the portal", True),
+    ("The exam was hard", False),
+    ("No exam tomorrow", False),
+    ("Study for the exam", False),
+    ("Lecture notes for chapter 3 are uploaded", False),
+]
+
 
 def ensure(conn) -> None:
     conn.executescript("""
@@ -118,7 +131,7 @@ def seed_index_cases(conn, limit: int = 20) -> int:
     return added
 
 
-def run(conn, parse_date, search, guard=None) -> dict:
+def run(conn, parse_date, search, guard=None, review=None) -> dict:
     """Run every frozen case. Never raises for a single bad case."""
     ensure(conn)
     seed(conn)
@@ -177,16 +190,37 @@ def run(conn, parse_date, search, guard=None) -> dict:
             if should_flag and not flagged:
                 invented += 1
 
-    total = len(dates) + len(cases) + (len(GUARD_CASES) if guard else 0)
-    passed = date_ok + index_ok + (
-        (len(GUARD_CASES) - len(guard_fail)) if guard else 0)
+    review_ok, review_fail = 0, []
+    if review is not None:
+        for text, should_queue in REVIEW_CASES:
+            try:
+                got = bool(review(text))
+            except Exception as e:                   # noqa: BLE001
+                got = False
+                review_fail.append({"case": text[:50],
+                                    "error": type(e).__name__})
+                continue
+            if got == should_queue:
+                review_ok += 1
+            else:
+                review_fail.append({"case": text[:50],
+                                    "want": "queue" if should_queue else "ignore"})
+
+    total = (len(dates) + len(cases)
+             + (len(GUARD_CASES) if guard else 0)
+             + (len(REVIEW_CASES) if review else 0))
+    passed = (date_ok + index_ok
+              + ((len(GUARD_CASES) - len(guard_fail)) if guard else 0)
+              + review_ok)
     score = round(passed / total, 3) if total else 0.0
-    ok = not date_fail and not index_fail and not guard_fail
+    ok = not date_fail and not index_fail and not guard_fail and not review_fail
 
     detail = json.dumps({
         "dates": {"ok": date_ok, "total": len(dates), "fail": date_fail[:8]},
         "index": {"ok": index_ok, "total": len(cases), "fail": index_fail[:8]},
         "guard": {"invented": invented, "fail": guard_fail[:8]},
+        "review": {"ok": review_ok, "total": len(REVIEW_CASES) if review else 0,
+                   "fail": review_fail[:8]},
     }, ensure_ascii=False)
     conn.execute(
         "insert into learning_runs(ts,name,passed,score,detail) "
@@ -196,7 +230,10 @@ def run(conn, parse_date, search, guard=None) -> dict:
     return {"ok": ok, "score": score, "total": total,
             "dates": {"ok": date_ok, "total": len(dates), "fail": date_fail},
             "index": {"ok": index_ok, "total": len(cases), "fail": index_fail},
-            "guard": {"invented": invented, "fail": guard_fail}}
+            "guard": {"invented": invented, "fail": guard_fail},
+            "review": {"ok": review_ok,
+                       "total": len(REVIEW_CASES) if review else 0,
+                       "fail": review_fail}}
 
 
 def last_run(conn) -> dict | None:
