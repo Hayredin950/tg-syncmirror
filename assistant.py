@@ -8472,6 +8472,24 @@ def exam_title(row) -> str:
     return title
 
 
+def _exam_qualifier(term: str) -> str:
+    low = _fold(term or "")
+    if re.search(r"\bfinals?\b", low):
+        return "final"
+    if re.search(r"\b(mid|midterms?)\b", low):
+        return "mid"
+    return ""
+
+
+def _matches_qualifier(row, qualifier: str) -> bool:
+    if not qualifier:
+        return True
+    blob = _fold(f"{row[1] or ''} {row[2] or ''}")
+    if qualifier == "final":
+        return "final" in blob
+    return "mid" in blob or "midterm" in blob
+
+
 def _dedupe_exams(rows) -> list:
     """One row per exam; a dated official post wins over a vague repost."""
     out = []
@@ -8687,6 +8705,9 @@ def _cancel_label(row) -> str:
 def exam_brief_card(term: str = "") -> str:
     """Clean exam list: what, when, how soon, what it covers."""
     rows = _upcoming_exams(60)
+    qualifier = _exam_qualifier(term)
+    if qualifier:
+        rows = [r for r in rows if _matches_qualifier(r, qualifier)]
     words = _agenda_terms(term) if term else []
     if words:
         rows = [r for r in rows
@@ -8867,6 +8888,9 @@ def _agenda_cat_card(cats: list[str], term: str = "") -> str:
     out = []
     if "exam" in cats:
         found = _upcoming_exams(60)
+        qualifier = _exam_qualifier(term)
+        if qualifier:
+            found = [r for r in found if _matches_qualifier(r, qualifier)]
         coverage = coverage_notes()
         out.append("📝 **Exams**")
         for row in found[:6]:
