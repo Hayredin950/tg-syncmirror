@@ -491,6 +491,132 @@ async def test_learning() -> None:
     A.db().commit()
 
 
+async def test_starter() -> None:
+    print("\n\033[1mstarter mode and human wording\033[0m")
+    check("duplicate word collapsed",
+          A._dedupe_words("i was was going to to call") == "i was going to call",
+          A._dedupe_words("i was was going to to call"))
+    check("repeated connective collapsed",
+          A._dedupe_words("we talked and and and left") == "we talked and left",
+          A._dedupe_words("we talked and and and left"))
+    check("natural sentence untouched",
+          A._dedupe_words("i called you and you did not pick")
+          == "i called you and you did not pick")
+    check("run-on detected",
+          A._run_on("i woke up and ate and went out and came back and slept"))
+    check("run-on allows one connective",
+          not A._run_on("i woke up and ate, then went out"))
+    check("hour window day",
+          A._in_hour_window(dt.datetime(2026, 11, 29, 12), [9, 22]))
+    check("hour window rejects night",
+          not A._in_hour_window(dt.datetime(2026, 11, 29, 3), [9, 22]))
+    check("hour window wraps midnight",
+          A._in_hour_window(dt.datetime(2026, 11, 29, 23), [22, 7]))
+    check("starter mode is a real DM mode", "starter" in A.DM_MODES)
+    check("starter replies like auto", "starter" in A.AUTO_MODES)
+    # A person, not a dictionary.
+    for t in ("Define algebra", "what is a derivative",
+              "what's photosynthesis", "what does entropy mean"):
+        check(f"definition request detected: {t[:24]}", A._is_define_ask(t))
+    for t in ("what is your name", "what is the schedule tomorrow",
+              "what is the wireless exam date", "define your problem"):
+        check(f"personal question is not a definition: {t[:24]}",
+              not A._is_define_ask(t))
+    check("dictionary reply is recognised",
+          A._explains_too_much(
+              "Algebra is the branch of math that uses symbols and letters "
+              "to represent numbers and quantities in formulas and equations"))
+    check("a long explanation is recognised",
+          A._explains_too_much(
+              "the derivative measures how a function changes, it is the "
+              "slope of the tangent line at a point, you compute it with "
+              "limits, then use rules like the power rule, product rule, "
+              "chain rule and quotient rule"))
+    check("lazy line is accepted",
+          not A._explains_too_much("idk man, ask the group"))
+    check("definition after a full stop is caught",
+          A._is_define_ask("ok forget it. define algebra"))
+    check("personal explanation is not a definition",
+          not A._is_define_ask("explain what happened yesterday"))
+    check("English never gets an Amharic reply",
+          A._bad_reply("almagegnim, grup yizebt", "en"))
+    check("grief is not a fake shared past",
+          not A._FAKE_PAST.search(A._fold("my grandma passed away last week"))
+          and bool(A._GRIEF.search(A._fold("my grandma passed away last week"))))
+    check("real fake past still caught",
+          bool(A._FAKE_PAST.search(A._fold("you remember me from the library"))))
+    check("no assistant stall lines",
+          not any("one sec" in x or "get back to you" in x
+                  for x in A._STALL_LINES["en"]), str(A._STALL_LINES["en"]))
+    check("a condolence is not assistant talk",
+          not A._bad_reply("damn, i'm sorry to hear that. you holding up?", "en"))
+    check("a service apology is still assistant talk",
+          A._bad_reply("sorry for the inconvenience", "en"))
+    check("math refusal is not 'google it'",
+          not any("google" in x for x in A._PESTER_NO["en"]),
+          str(A._PESTER_NO["en"]))
+    check("guard-style refusal is spotted",
+          bool(A._POLICY_REFUSAL.search(A._fold("what no, i'm not doing that"))))
+    check("confused probe lines exist", bool(A._JAILBREAK_CONFUSED["en"]))
+    check("push after a definition is spotted",
+          bool(A._PUSH_ASK.search("bro come on just answer properly")))
+    sched = A._schedule_answer("whats my schedule tomorrow")
+    check("schedule reads like a person",
+          "you got" in sched and "14:00" in sched and "16:00" in sched
+          and ";" not in sched, sched)
+    check("schedule keeps the day",
+          "tomorrow" in sched.lower() and "elective" in sched.lower(), sched)
+    # Offline opener: no model, English peer, a real quiet transcript.
+    peer = "999000222"
+    now = time.time()
+    A.db().execute("delete from drafts where peer=?", (peer,))
+    A.db().execute("delete from peer_modes where peer=?", (peer,))
+    A.db().execute(
+        "insert into drafts(peer,user_name,incoming,reply,status,ts) "
+        "values (?,?,?,?,'sent',?)",
+        (peer, "Test", "are we still on for the lab", "yeah 2pm", now - 20 * 3600))
+    A.db().commit()
+    A.set_peer_mode(peer, "starter")
+    saved_enabled = A.SET.get("dm_enabled")
+    saved_hours = A.SET.get("starter_hours")
+    A.SET["dm_enabled"] = True
+    A.SET["starter_hours"] = [0, 24]
+    A.meta_set(f"starter_ts:{peer}", 0)
+    A.meta_set(f"starter_unanswered:{peer}", 0)
+    check("starter ready for a quiet person",
+          A._starter_ready(peer, dt.datetime.now()))
+    A.meta_set(f"starter_unanswered:{peer}", 2)
+    check("starter stops after ignored openers",
+          not A._starter_ready(peer, dt.datetime.now()))
+    A.meta_set(f"starter_unanswered:{peer}", 0)
+    old_ready = A.llm_ready
+    A.llm_ready = lambda: False
+    am = "999000333"
+    try:
+        opener = await A.starter_opener(peer, "Test")
+        check("offline opener is a real line", bool(opener), opener)
+        check("opener is not a bare greeting",
+              not A._pure_greet(opener), opener)
+        check("opener has no AI words", not A._bad_reply(opener, "en"), opener)
+        check("opener does not repeat a connective", not A._run_on(opener),
+              opener)
+        A.db().execute(
+            "insert into drafts(peer,user_name,incoming,reply,status,ts) "
+            "values (?,?,?,?,'sent',?)",
+            (am, "Test", "ሰላም እንዴት ነህ", "ጥሩ", now - 20 * 3600))
+        A.db().commit()
+        check("non-English never gets a broken opener",
+              await A.starter_opener(am, "Test") == "")
+    finally:
+        A.llm_ready = old_ready
+        A.SET["dm_enabled"] = saved_enabled
+        A.SET["starter_hours"] = saved_hours
+        A.db().execute("delete from drafts where peer in (?,?)", (peer, am))
+        A.db().execute("delete from peer_modes where peer in (?,?)",
+                       (peer, am))
+        A.db().commit()
+
+
 async def test_rag() -> None:
     print("\n\033[1mrag (live)\033[0m")
     engine = A.rag_engine()
@@ -529,6 +655,7 @@ async def main() -> int:
     test_prompts()
     await test_dm_memory()
     await test_learning()
+    await test_starter()
     await test_commands()
     await test_chat()
     await test_buttons()
