@@ -152,6 +152,33 @@ def test_dates() -> None:
     ]:
         got = A._relative_day(day, today=dt.date(2026, 11, 28))
         check(f"_relative_day({day})", want in got, got)
+    # a day word must never silently become "today" because of a misspelling
+    today = dt.date.today()
+    for text, want_off in [
+        ("do we have class tommorow", 1),
+        ("class tomorow", 1),
+        ("class 2moro", 1),
+        ("any class tmrw", 1),
+        ("class today", 0),
+        ("class yesterday", -1),
+        ("class in 3 days", 3),
+        ("class in two weeks", 14),
+        ("class the day after tommorow", 2),
+    ]:
+        got, found = A.resolve_day(text)
+        off = (got - today).days if got else None
+        check(f"resolve_day({text!r})", found and off == want_off,
+              f"{off} found={found} (want {want_off})")
+    got, found = A.resolve_day("what is a class")
+    check("resolve_day never defaults to today", not found, str(got))
+    got, found = A.resolve_day("2026-12-09")
+    check("resolve_day(ISO date)",
+          found and got.isoformat() == "2026-12-09", str(got))
+    got, found = A.resolve_day("class next monday")
+    want = ((0 - today.weekday()) % 7) or 7
+    check("resolve_day(next monday)",
+          found and (got - today).days == want,
+          f"{(got - today).days if got else None} (want {want})")
 
 
 def test_routing() -> None:
@@ -251,6 +278,18 @@ async def test_chat() -> None:
         check("coverage question reads real posts",
               "wireless" in text.lower(), text.splitlines()[0] if text else "no text")
         ev = FakeEvent()
+        await A.chat(None, 999001, "do we have class tommorow", ev)
+        text = ev.text or ""
+        check("misspelled tomorrow answers about tomorrow",
+              "Class tomorrow" in text,
+              text.splitlines()[0] if text else "no text")
+        ev = FakeEvent()
+        await A.chat(None, 999001, "do we have class", ev)
+        text = ev.text or ""
+        check("missing day asks instead of guessing today",
+              "Which day" in text,
+              text.splitlines()[0] if text else "no text")
+        ev = FakeEvent()
         await A.chat(None, 999001, "tell me a joke", ev)
         check("off-topic chat does not crash", bool(ev.text),
               (ev.text or "").splitlines()[0] if ev.text else "no text")
@@ -281,6 +320,11 @@ async def test_buttons() -> None:
     check("style buttons expose learning",
           b"sty:learn" in style_data and b"sty:learned" in style_data,
           str(sorted(x for x in style_data if x))[:120])
+    ev = FakeEvent(data="sty:learned")
+    await A.handle_cb(ev, None, None, 1)
+    check("learned callback renders the guide",
+          "What I learned" in (ev.text or ""),
+          (ev.text or "").splitlines()[0] if ev.text else "no text")
 
 
 async def test_dm_memory() -> None:

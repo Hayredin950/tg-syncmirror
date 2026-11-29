@@ -7711,20 +7711,113 @@ DAY_WORDS = (("day after tomorrow", 2), ("tomorrow", 1), ("tmrw", 1),
 WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday",
             "saturday", "sunday")
 
+# spellings people actually type; the fuzzy match below catches the rest
+_DAY_ALIASES = {
+    "today": 0, "tonight": 0, "tonite": 0, "tday": 0, "2day": 0,
+    "tomorrow": 1, "tmrw": 1, "tmw": 1, "tmr": 1, "tmrrw": 1,
+    "tmoz": 1, "tomoz": 1, "tomo": 1, "2moro": 1, "2morrow": 1,
+    "2morro": 1, "2mrw": 1,
+    "yesterday": -1, "yday": -1, "yest": -1,
+}
+_DAY_LOOKALIKES = (("tomorrow", 1), ("today", 0), ("yesterday", -1))
 
-def parse_day(low: str) -> dt.date:
-    """Turn 'today', 'tomorrow', 'next friday' into a date. Default: today."""
+
+def _fuzzy_day_offset(word: str) -> int | None:
+    """Map a possibly misspelled day word to an offset from today.
+
+    People type 'tommorow', 'tomorow', '2moro', 'tmrw'. Instead of chasing
+    each spelling, accept any close match, so a new typo still lands on the
+    right day instead of silently meaning 'today'.
+    """
+    w = re.sub(r"[^a-z0-9]", "", (word or "").lower())
+    if not w:
+        return None
+    if w in _DAY_ALIASES:
+        return _DAY_ALIASES[w]
+    if len(w) < 4:
+        return None
+    for target, off in _DAY_LOOKALIKES:
+        if difflib.SequenceMatcher(None, w, target).ratio() >= 0.75:
+            return off
+    return None
+
+
+def _relative_day_offset(low: str) -> int | None:
+    """Offset from today for a stated day word, or None when none is stated."""
+    t = (low or "").lower()
+    m = re.search(r"\bday\s+after\s+([a-z0-9]+)", t)
+    if m and (m.group(1) == "next" or _fuzzy_day_offset(m.group(1)) == 1):
+        return 2
     for word, off in DAY_WORDS:
-        if re.search(rf"\b{word}\b", low):
-            return dt.date.today() + dt.timedelta(days=off)
+        if re.search(rf"\b{re.escape(word)}\b", t):
+            return off
+    for token in re.findall(r"[a-z0-9]+", t):
+        off = _fuzzy_day_offset(token)
+        if off is not None:
+            return off
+    return None
+
+
+def _weekday_match(low: str) -> tuple[int, str] | None:
+    """Return (weekday index, qualifier) for a weekday, tolerating typos."""
     for i, name in enumerate(WEEKDAYS):
         if re.search(rf"\b{name}\b", low):
-            today = dt.date.today()
-            delta = (i - today.weekday()) % 7
-            if delta == 0 and "next" in low:
-                delta = 7
-            return today + dt.timedelta(days=delta)
-    return dt.date.today()
+            m = re.search(rf"\b(next|this|coming)\s+{name}\b", low)
+            return i, (m.group(1) if m else "")
+    for token in re.findall(r"[a-z]{5,}", low or ""):
+        close = difflib.get_close_matches(token, WEEKDAYS, n=1, cutoff=0.82)
+        if close:
+            i = WEEKDAYS.index(close[0])
+            m = re.search(rf"\b(next|this|coming)\s+{token}\b", low or "")
+            return i, (m.group(1) if m else "")
+    return None
+
+
+def resolve_day(text: str, base: dt.date | None = None) -> tuple[dt.date | None, bool]:
+    """Resolve the day a message is about, or (None, False) if it says none.
+
+    Understands the phrasings people actually use — misspellings, '2moro',
+    'in 3 days', 'next friday', 'the day after tomorrow'. It never falls back
+    to today: the caller decides what to do when no day is stated, so a
+    misread word can never quietly answer about the wrong day.
+    """
+    t = (text or "").lower()
+    today = base or dt.date.today()
+    off = _relative_day_offset(t)
+    if off is not None:
+        return today + dt.timedelta(days=off), True
+    m = re.search(r"\bin\s+(\d{1,2})\s+(day|week)s?\b", t)
+    if m:
+        n = int(m.group(1))
+        return today + dt.timedelta(days=n * (7 if m.group(2) == "week" else 1)), True
+    m = re.search(r"\bin\s+(a|an|one|two|three|four|five|six|seven|eight|nine|"
+                  r"ten|eleven|twelve|couple|few)\s+(day|week)s?\b", t)
+    if m:
+        n = _NUM_WORDS.get(m.group(1), 1)
+        return today + dt.timedelta(days=n * (7 if m.group(2) == "week" else 1)), True
+    if re.search(r"\bnext\s+week\b", t):
+        return today + dt.timedelta(days=7), True
+    wd = _weekday_match(t)
+    if wd:
+        i, qualifier = wd
+        delta = (i - today.weekday()) % 7
+        if delta == 0 and qualifier == "next":
+            delta = 7
+        return today + dt.timedelta(days=delta), True
+    m = re.fullmatch(r"\s*(\d{4})-(\d{1,2})-(\d{1,2})\s*", t)
+    if m:
+        try:
+            return dt.date(int(m.group(1)), int(m.group(2)),
+                           int(m.group(3))), True
+        except ValueError:
+            return None, False
+    return None, False
+
+
+def parse_day(low: str) -> dt.date:
+    """Turn a stated day into a date. Defaults to today only when none is said."""
+    day, found = resolve_day(low)
+    return day if found else dt.date.today()
 
 
 def day_label(day: dt.date) -> str:
@@ -7949,6 +8042,14 @@ def schedule_card(day: dt.date, focus_class: bool = False) -> str:
     return ui.card(head, lines, note)
 
 
+def day_clarify_card() -> str:
+    return ui.card("📅 **Which day?**", [
+        "I couldn't tell which day you meant.",
+        "Pick one and I will answer from the real timetable and class posts "
+        "— never a guess.",
+    ], "Today · Tomorrow · or type e.g. “next monday”")
+
+
 def weekly_text() -> str:
     rows = agenda_between(8)
     slots = timetable_rows()
@@ -8134,14 +8235,9 @@ _NUM_WORDS = {
 def _weekday_date(low: str, base: dt.datetime) -> dt.date | None:
     """Resolve 'today', 'tomorrow', 'next Friday', 'in 3 days' against the
     post's own timestamp, never against the current clock."""
-    if re.search(r"\bday\s+after\s+tomorrow\b", low):
-        return base.date() + dt.timedelta(days=2)
-    if re.search(r"\b(tomorrow|tmrw|tomorow)\b", low):
-        return base.date() + dt.timedelta(days=1)
-    if re.search(r"\b(today|tonight)\b", low):
-        return base.date()
-    if re.search(r"\byesterday\b", low):
-        return base.date() - dt.timedelta(days=1)
+    off = _relative_day_offset(low)
+    if off is not None:
+        return base.date() + dt.timedelta(days=off)
     m = re.search(r"\bin\s+(\d{1,2})\s+(day|week)s?\b", low)
     if m:
         n = int(m.group(1))
@@ -9749,6 +9845,45 @@ async def _llm_intent(text: str) -> dict:
             _INTENT_CACHE.clear()
         _INTENT_CACHE[key] = result
     return result
+
+
+_DAY_LABEL_CACHE: dict[str, dt.date | None] = {}
+
+
+async def _llm_day(text: str) -> dt.date | None:
+    """Let the model read which day a question is about.
+
+    Only the day comes from the model. The schedule itself is still read from
+    the timetable and real class posts, so unusual wording is understood
+    without any fact being invented. Returns None when the day is unclear,
+    and the caller asks instead of answering about the wrong day.
+    """
+    key = _fix_class_typos((text or "").lower()).strip()
+    if key in _DAY_LABEL_CACHE:
+        return _DAY_LABEL_CACHE[key]
+    today = dt.date.today()
+    fallback = {"day": "unknown"}
+    system = (
+        f"Today is {today:%Y-%m-%d} ({today:%A}). "
+        "You read the day a student's message is about. Reply as JSON "
+        '{"day": "..."} using exactly one label: today, tomorrow, yesterday, '
+        "monday, tuesday, wednesday, thursday, friday, saturday, sunday, "
+        "'next <weekday>', 'this week', 'next week', 'in N days', or a date "
+        "as YYYY-MM-DD when they name a numbered day. If they misspell a day "
+        "word, answer the day they clearly meant. If no day is mentioned at "
+        "all, answer unknown. No other words."
+    )
+    data = await llm_json(system, text, fallback, fast=True, max_tokens=24,
+                          temperature=0, deadline=time.time() + 5)
+    label = str(data.get("day") or "").strip().lower()
+    day, found = resolve_day(label)
+    if not found:
+        day = None
+    if not data.get("_failed"):
+        if len(_DAY_LABEL_CACHE) > 300:
+            _DAY_LABEL_CACHE.clear()
+        _DAY_LABEL_CACHE[key] = day
+    return day
 
 
 def _agenda_terms(term: str) -> list[str]:
@@ -13630,15 +13765,12 @@ async def chat(worker, uid: int, text: str, event) -> None:
         return
 
     # schedule questions are answered from the agenda table, never guessed
-    has_day = bool(re.search(
-        r"\b(today|tonight|tomorrow|tmrw|yesterday|this week|next week|"
-        + "|".join(WEEKDAYS) + r")\b", low))
-    specific_day = bool(re.search(
-        r"\b(today|tonight|tomorrow|tmrw|yesterday|"
-        + "|".join(WEEKDAYS) + r")\b", low))
     week_scope = bool(re.search(
         r"\b(this week|next week|near future|soon|upcoming|coming up)\b",
         low))
+    day_guess, day_stated = resolve_day(low)
+    has_day = day_stated or week_scope
+    specific_day = day_stated and not week_scope
     asks = bool(re.search(r"\b(do we|is there|are there|any|have|has|what|when)\b",
                           low))
     is_class = bool(re.search(r"\b(class|classes|lecture|lectures)\b", low))
@@ -13657,7 +13789,26 @@ async def chat(worker, uid: int, text: str, event) -> None:
                           Button.inline("📝 Exams", b"cls:exams")],
                          [Button.inline("🏠 Menu", b"menu:home")]])
             return
-        day = parse_day(low)
+        if ("schedule" in low or "timetable" in low) and not specific_day:
+            await event.respond(
+                weekly_text(),
+                buttons=[[Button.inline("📚 Class brief", b"cls:brief"),
+                          Button.inline("📝 Exams", b"cls:exams")],
+                         [Button.inline("🏠 Menu", b"menu:home")]])
+            return
+        day = day_guess
+        if not day_stated:
+            # The wording our words missed gets a semantic read. Only the day
+            # comes from the model; the timetable and posts stay the facts.
+            day = await _llm_day(body)
+        if day is None:
+            await event.respond(
+                day_clarify_card(),
+                buttons=[[Button.inline("📅 Today", b"ask:class:0"),
+                          Button.inline("📅 Tomorrow", b"ask:class:1")],
+                         [Button.inline("🗓 This week", b"menu:schedule"),
+                          Button.inline("🏠 Menu", b"menu:home")]])
+            return
         await event.respond(schedule_card(day, focus_class=is_class))
         return
     if _is_past_question(low) and (_class_cue(low) or _course_labels(low)):
