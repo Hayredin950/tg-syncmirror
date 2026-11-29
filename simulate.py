@@ -181,6 +181,56 @@ def test_dates() -> None:
           f"{(got - today).days if got else None} (want {want})")
 
 
+def test_human_schedule() -> None:
+    print("\n\033[1mhuman schedule wording\033[0m")
+    check("14:00 becomes 2:00 PM", A._fmt_clock("14:00") == "2:00 PM",
+          A._fmt_clock("14:00"))
+    check("09:05 becomes 9:05 AM", A._fmt_clock("09:05") == "9:05 AM",
+          A._fmt_clock("09:05"))
+    check("a bare hour is not given a guessed AM/PM",
+          A._fmt_clock("2") == "2", A._fmt_clock("2"))
+    check("LT is recognised as local time",
+          A._is_lt("LT") and A._is_lt("L.T."), "LT")
+    check("a real note is not mistaken for LT",
+          not A._is_lt("room 204"), "room 204")
+    # A synthetic Monday far enough out that no real post can collide.
+    day = dt.date(2031, 6, 2)
+    refs = A.class_sources()
+    source = refs[0] if refs else ""
+    A.db().execute("delete from agenda where date=?", (day.isoformat(),))
+    for course, tm in (("Elective", "14:00"), ("Wireless", "16:00")):
+        A.db().execute(
+            "insert into agenda(key,kind,course,title,date,time,note,"
+            "status,source,msg_id,ts) values (?,?,?,?,?,?,?,?,?,?,?)",
+            (f"class|{day}|{course.lower()}", "class", course, course,
+             day.isoformat(), tm, "LT", "active", source, 1,
+             time.time() - 3600))
+    A.db().commit()
+    card = A.schedule_card(day, focus_class=True)
+    check("card uses 12-hour times", "2:00 PM" in card and "4:00 PM" in card,
+          card)
+    check("card explains LT instead of showing it",
+          "LT" not in card and "local time" in card, card)
+    check("card does not repeat the course as both title and detail",
+          card.count("Elective") == 1, card)
+    check("card quotes the fresh post, not the old timetable",
+          "latest class post" in card, card)
+    facts = A.schedule_facts(day)
+    check("facts keep the real post for the model",
+          "Elective" in facts and "14:00" in facts, facts[:120])
+    A.db().execute("delete from agenda where date=?", (day.isoformat(),))
+    A.db().commit()
+    # Splitting a long answer must break at sentences, not mid-word.
+    text = " ".join(f"This is sentence number {i}." for i in range(1, 400))
+    parts = A.split_text(text, 500)
+    check("long answer is split", len(parts) > 1, str(len(parts)))
+    check("no split part ends mid-sentence",
+          all(p.rstrip().endswith((".", "!", "?")) for p in parts[:-1]),
+          repr(parts[0][-40:]))
+    check("no split part is over the limit",
+          all(len(p) <= 500 for p in parts), str(max(map(len, parts))))
+
+
 def test_routing() -> None:
     print("\n\033[1mrouting\033[0m")
     for text, want in evals.INTENT_CASES:
@@ -473,6 +523,7 @@ async def main() -> int:
 
     print(f"simulating on {DB_COPY}")
     test_dates()
+    test_human_schedule()
     test_routing()
     test_review()
     test_prompts()

@@ -1246,40 +1246,6 @@ def short_duration(seconds: float) -> str:
 
 # --------------------------------------------------------------------- llm ---
 
-def _pair_order(models: list[str], keys: list[str]) -> list[tuple[str, str]]:
-    """The model/key that worked last time, then every other combination.
-
-    Keys vary fastest, so a dead key is left behind after one failure instead
-    of being retried once per model.
-    """
-    pairs = [(m, k) for m in models for k in keys]
-    try:
-        good = meta_get("llm_good") or ""
-    except Exception:
-        good = ""
-    if "|" in good:
-        good_model, idx = good.rsplit("|", 1)
-        try:
-            gi = int(idx)
-        except (TypeError, ValueError):
-            gi = -1
-        if 0 <= gi < len(keys):
-            first = (good_model, keys[gi])
-            pairs = [first] + [p for p in pairs if p != first]
-    # a key that just hit a quota error goes to the back for a while
-    try:
-        bi, stamp = (meta_get("llm_bad") or "").rsplit("|", 1)
-        bi, stamp = int(bi), int(stamp)
-        if (0 <= bi < len(keys) and len(keys) > 1
-                and time.time() - stamp < 900):
-            dead = keys[bi]
-            pairs = [p for p in pairs if p[1] != dead] + \
-                    [p for p in pairs if p[1] == dead]
-    except (ValueError, TypeError):
-        pass
-    return pairs
-
-
 def _remember_good(model: str, keys: list[str], key: str) -> None:
     try:
         meta_set("llm_good", f"{model}|{keys.index(key)}")
@@ -1290,6 +1256,10 @@ def _remember_good(model: str, keys: list[str], key: str) -> None:
 
 def _remember_bad(keys: list[str], key: str) -> None:
     """Skip a quota-dead key for a while instead of leading with it."""
+    try:
+        _BAD_KEYS[key] = time.time()
+    except Exception:
+        pass
     try:
         meta_set("llm_bad", f"{keys.index(key)}|{int(time.time())}")
         day = dt.date.today().isoformat()
@@ -1319,12 +1289,26 @@ def _llm_keys() -> list[str]:
     return out
 
 
+def _nvidia_keys() -> list[str]:
+    """The NVIDIA NIM key(s), kept separate from the Gemini rotation."""
+    raw = [os.environ.get("NVIDIA_API_KEY", "")]
+    for name, value in os.environ.items():
+        if re.fullmatch(r"NVIDIA_API_KEY_\d+", name):
+            raw.append(value)
+    out = []
+    for key in raw:
+        key = (key or "").strip()
+        if key and key not in out:
+            out.append(key)
+    return out
+
+
 def llm_ready() -> bool:
-    return bool(_llm_keys())
+    return bool(_llm_keys() or _nvidia_keys())
 
 
 def _model_chain() -> list[str]:
-    """Every model we can rotate through when one is rate-limited."""
+    """Gemini models, in the order we try them."""
     order = [
         os.environ.get("LLM_MODEL", "").strip(),
         "gemini-flash-lite-latest",
@@ -1341,10 +1325,78 @@ def _model_chain() -> list[str]:
     return out
 
 
+def _nvidia_models() -> list[str]:
+    """NVIDIA models that answer with plain text and finish cleanly.
+
+    The lightning/mistral models on this endpoint spend the whole budget on
+    hidden reasoning and return no content, so they are not in the chain.
+    """
+    order = [
+        os.environ.get("NVIDIA_MODEL", "").strip(),
+        "nvidia/nemotron-3-ultra-550b-a55b",
+        "nvidia/nemotron-3.5-super-vl-120b-a12b",
+    ]
+    out = []
+    for m in order:
+        if m and m not in out:
+            out.append(m)
+    return out
+
+
+_NVIDIA_BASE = "https://integrate.api.nvidia.com/v1"
+_BAD_KEYS: dict[str, float] = {}
+
+
+def _providers(kind: str = "text", prefer_human: bool = False):
+    """(base, keys, models) groups in the order they should be tried.
+
+    Human answers go to NVIDIA first because it writes like a person. Fast
+    JSON classification stays on Gemini: it is quicker, and the NVIDIA
+    reasoning models need a much larger budget for a 20-token label.
+    """
+    gem = _llm_keys()
+    nv = _nvidia_keys()
+    gbase = os.environ.get("LLM_BASE_URL",
+                           "https://api.openai.com/v1").rstrip("/")
+    gem_group = (gbase, gem, _model_chain()) if gem else None
+    nv_group = (_NVIDIA_BASE, nv, _nvidia_models()) if nv else None
+    if kind == "json" and not prefer_human:
+        return [g for g in (gem_group or nv_group,) if g]
+    return [g for g in (nv_group, gem_group) if g]
+
+
+def _attempts(kind: str = "text", prefer_human: bool = False):
+    """(base, model, key) in order, with recently dead keys moved last."""
+    out = []
+    for base, keys, models in _providers(kind, prefer_human):
+        for model in models:
+            for key in keys:
+                out.append((base, model, key))
+    cutoff = time.time() - 900
+    fresh = [a for a in out if _BAD_KEYS.get(a[2], 0) <= cutoff]
+    stale = [a for a in out if _BAD_KEYS.get(a[2], 0) > cutoff]
+    return fresh + stale
+
+
+def _attempt_wait(base: str, fast: bool) -> float:
+    if "nvidia" in base:
+        return 25.0 if fast else 60.0
+    return 3.0 if fast else 40.0
+
+
+def _json_budget(base: str, requested: int | None) -> int:
+    budget = requested or 700
+    if "nvidia" in base:
+        return max(budget, 1200)      # hidden reasoning counts here
+    return budget
+
+
 def _llm_call(payload: dict, timeout: float = 45,
-              key: str | None = None) -> dict:
-    base = os.environ.get("LLM_BASE_URL", "https://api.openai.com/v1").rstrip("/")
-    key = (key or (os.environ.get("LLM_API_KEY") or "")).strip()
+              key: str | None = None, base: str | None = None) -> dict:
+    base = (base or os.environ.get("LLM_BASE_URL",
+                                   "https://api.openai.com/v1")).rstrip("/")
+    key = (key or (os.environ.get("LLM_API_KEY")
+                   or os.environ.get("NVIDIA_API_KEY") or "")).strip()
     req = urllib.request.Request(
         base + "/chat/completions",
         data=json.dumps(payload).encode(),
@@ -1358,46 +1410,49 @@ def _llm_call(payload: dict, timeout: float = 45,
 async def llm_json(system: str, user: str, fallback: dict, *,
                    fast: bool = False, max_tokens: int | None = None,
                    temperature: float = 0.2,
-                   deadline: float | None = None) -> dict:
-    """A JSON answer from the model, or `fallback` when there is no key.
+                   deadline: float | None = None,
+                   prefer_human: bool = False) -> dict:
+    """A JSON answer from the model, or `fallback` when nothing works.
 
-    `fast=True` is for live auto-replies: one short attempt, one fallback
-    model, no long backoff. A late reply is worse than a simple one.
+    `fast=True` is for live auto-replies: one short attempt per key, no long
+    backoff. `prefer_human=True` puts NVIDIA first for persona replies, with
+    Gemini right behind it as the fallback that was already working.
     """
     if not llm_ready():
         return fallback
-    payload = {
-        "model": os.environ.get("LLM_MODEL", "gpt-4o-mini"),
-        "temperature": temperature,
-        "max_tokens": max_tokens or 700,
-        "response_format": {"type": "json_object"},
-        "messages": [{"role": "system", "content": system},
-                     {"role": "user", "content": user}],
-    }
-    models = _model_chain()
-    keys = _llm_keys() or [""]
-    # try the primary model on every key before moving to the next model
-    pairs = _pair_order(models, keys)
-    # With many keys, try every key on the first models before moving on.
-    attempts = min(len(pairs), max(10, 2 * len(keys)))
-    queue = list(pairs)
+    attempts = _attempts("json", prefer_human=prefer_human)
+    limit = max(12, 2 * len(_llm_keys()) + 4)
+    attempts = attempts[:limit]
     last = None
-    for attempt in range(attempts):
-        if not queue:
-            break
+    for attempt, (base, model, key) in enumerate(attempts):
         if deadline and time.time() >= deadline:
             break
-        model, key = queue.pop(0)
-        payload["model"] = model
-        # a short per-attempt wait lets one hung key fall through to the
-        # others instead of eating the whole deadline by itself
-        wait = 3 if fast else 40
+        budget = _json_budget(base, max_tokens)
+        payload = {
+            "model": model,
+            "temperature": temperature,
+            "max_tokens": budget,
+            "response_format": {"type": "json_object"},
+            "messages": [{"role": "system", "content": system},
+                         {"role": "user", "content": user}],
+        }
+        wait = _attempt_wait(base, fast)
         if deadline:
             wait = max(1.5, min(wait, deadline - time.time()))
         try:
-            out = await asyncio.to_thread(_llm_call, payload, wait, key)
-            message = (out.get("choices") or [{}])[0].get("message") or {}
+            out = await asyncio.to_thread(_llm_call, payload, wait, key, base)
+            choice = (out.get("choices") or [{}])[0]
+            message = choice.get("message") or {}
             text = (message.get("content") or "").strip()
+            if (not text and choice.get("finish_reason") == "length"
+                    and message.get("reasoning_content")):
+                # hidden reasoning ate the budget; give it room once
+                payload["max_tokens"] = max(budget * 2, 2000)
+                out = await asyncio.to_thread(_llm_call, payload, wait, key,
+                                              base)
+                choice = (out.get("choices") or [{}])[0]
+                message = choice.get("message") or {}
+                text = (message.get("content") or "").strip()
             if "{" not in text or "}" not in text:
                 raise ValueError("empty content")
             data = json.loads(text[text.index("{"): text.rindex("}") + 1])
@@ -1407,19 +1462,16 @@ async def llm_json(system: str, user: str, fallback: dict, *,
             # items/headline/body instead, so only enforce what was asked for
             if "reply" in fallback and not isinstance(data.get("reply"), str):
                 raise ValueError("no reply field")
-            _remember_good(model, keys, key)
+            _remember_good(model, [key], key)
             return data
         except Exception as e:
             last = e
-            log(f"llm try {attempt + 1}/{attempts} "
-                f"({model} key {keys.index(key) + 1}/{len(keys)}): "
+            log(f"llm try {attempt + 1}/{len(attempts)} "
+                f"({model} {base.split('//')[-1].split('/')[0]}): "
                 f"{type(e).__name__}: {e}")
             if re.search(r"\b(?:429|401|403)\b", str(e)):
-                _remember_bad(keys, key)
-            # this key just failed: try every other key before it again
-            queue = [p for p in queue if p[1] != key] + \
-                    [p for p in queue if p[1] == key]
-            if attempt < attempts - 1:
+                _remember_bad([key], key)
+            if attempt < len(attempts) - 1:
                 await asyncio.sleep(0.15 if fast else 0.8)
     log(f"llm failed: {type(last).__name__}: {last}")
     try:
@@ -3701,7 +3753,8 @@ async def _quick_fix(system: str, user: str, fallback: str, lang: str,
     try:
         out = await llm_json(
             system, user, {"reply": fallback, "react": "", "why": "rewrite"},
-            fast=True, max_tokens=120, temperature=0.8, deadline=deadline)
+            fast=True, max_tokens=120, temperature=0.8, deadline=deadline,
+            prefer_human=True)
         text = strip_emoji((out.get("reply") or "").strip())[:max_len]
         if text and not _bad_reply(text, lang):
             return text
@@ -4068,7 +4121,7 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
     social = social_context(text, 5)
     memory = week_context(text)
     rel = rel_context(peer, named)
-    history = peer_transcript(peer, 2, 24) or peer_history(peer, lang)
+    history = peer_transcript(peer, 7, 60) or peer_history(peer, lang)
     recall = bool(_RECALL_ASK.search(_fold(text)))
     user = ""
     if card:
@@ -4160,9 +4213,10 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
     out = await llm_json(
         system, user, fallback,
         fast=live,
-        max_tokens=260,
+        max_tokens=900,
         temperature=0.55 if live else 0.45,
         deadline=deadline,
+        prefer_human=True,
     )
     react = (out.get("react") or "").strip()
     if react not in REACTION_SET:
@@ -4172,8 +4226,8 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
         gif = ""
     if gif:
         react = ""                      # one expression, not both
-    reply = strip_emoji((out.get("reply") or "").strip(),
-                       allow_one=True)[:1200]
+    reply = _cut_words(strip_emoji((out.get("reply") or "").strip(),
+                                  allow_one=True), 1200)
     if gif and peer and not gif_allowed(peer):
         reply = reply or GIF_WORDS.get(gif, "")
         gif = ""
@@ -7688,11 +7742,18 @@ def agenda_between(days: int = 8):
 
 def agenda_line(kind, course, title, tm, note) -> str:
     icon = KIND_ICON.get(kind, "•")
-    bits = " · ".join(x for x in (tm, course) if x)
-    out = f"{icon} **{ui.clip(title or kind, 52)}**"
+    name = title or course or kind
+    bits = []
+    if tm:
+        bits.append(_fmt_clock(tm))
+    if course and str(course).strip().lower() != str(name).strip().lower():
+        bits.append(course)
+    out = f"{icon} **{ui.clip(name, 52)}**"
     if bits:
-        out += f"\n   `{bits}`"
-    if note:
+        out += f"\n   {' · '.join(bits)}"
+    if _is_lt(note):
+        out += " — local time"
+    elif note:
         out += f" — {ui.clip(note, 90)}"
     return out
 
@@ -7988,20 +8049,78 @@ def timetable_answer(query: str = "") -> str:
                      for _sc, d, c, s, e in picked)
 
 
+_LT_NOTE = re.compile(r"(?i)^\s*l\.?\s*t\.?\s*$")
+
+
+def _fmt_clock(value: str) -> str:
+    """'14:00' -> '2:00 PM'. Text that is already human is left alone."""
+    text = " ".join((value or "").split())
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})", text)
+    if not m:
+        return text
+    hh, mm = int(m.group(1)), int(m.group(2))
+    if hh > 23 or mm > 59:
+        return text
+    suffix = "AM" if hh < 12 else "PM"
+    return f"{hh % 12 or 12}:{mm:02d} {suffix}"
+
+
+def _bare_clock(value: str) -> str:
+    """'2' -> '2:00'. Used for the weekly post, which has no AM/PM."""
+    text = " ".join((value or "").split())
+    if re.fullmatch(r"\d{1,2}", text):
+        return f"{int(text)}:00"
+    return text
+
+
+def _is_lt(note: str) -> bool:
+    return bool(_LT_NOTE.fullmatch(" ".join((note or "").split())))
+
+
+def _schedule_source_note(day: dt.date) -> str:
+    """Point at the newest post that actually shaped this day's answer.
+
+    The old card always quoted the weekly timetable post, so a fresh
+    'tomorrow' announcement still showed 'last timetable post 28d ago'.
+    """
+    clause, args = _class_source_clause()
+    try:
+        row = db().execute(
+            "select source, msg_id, ts from agenda where date=? and "
+            "status='active'" + clause + " order by ts desc limit 1",
+            [day.isoformat()] + args).fetchone()
+    except Exception:
+        row = None
+    if row and row[2]:
+        link = ref_post_link(row[0], int(row[1] or 0))
+        when = _ago(float(row[2]))
+        return ("From the latest class post " + when
+                + (f" · [source]({link})" if link else ""))
+    return timetable_note()
+
+
 def schedule_card(day: dt.date, focus_class: bool = False) -> str:
     """A plain, deterministic answer from the agenda table (no LLM)."""
     label = day_label(day)
     rows = agenda_on(day)
     cancels = [r for r in rows if r[0] == "cancel"]
     items = [r for r in rows if r[0] != "cancel"]
+    local_time = False
     lines = []
     for kind, course, title, tm, note in items:
         icon = KIND_ICON.get(kind, "•")
-        head = f"{icon} **{ui.clip(title or kind, 60)}**"
-        bits = " · ".join(x for x in (tm, course) if x)
+        name = title or course or kind
+        head = f"{icon} **{ui.clip(name, 60)}**"
+        bits = []
+        if tm:
+            bits.append(_fmt_clock(tm))
+        if course and course.strip().lower() != name.strip().lower():
+            bits.append(ui.clip(course, 40))
         if bits:
-            head += f"\n   `{bits}`"
-        if note:
+            head += f"\n   {' · '.join(bits)}"
+        if _is_lt(note):
+            local_time = True
+        elif note:
             head += f"\n   {ui.clip(note, 160)}"
         lines.append(head)
     for _kind, _course, title, _tm, note in cancels:
@@ -8022,7 +8141,9 @@ def schedule_card(day: dt.date, focus_class: bool = False) -> str:
     if not lines:
         slots = timetable_for(day.weekday())
         if slots:
-            lines = [_timetable_line(s) for s in slots]
+            lines = [f"📚 **{ui.clip(s[3], 50)}**\n"
+                     f"   {_bare_clock(s[1])}–{_bare_clock(s[2])}"
+                     for s in slots]
             lines.append("No newer change was posted, so the weekly "
                          "timetable still holds.")
             if focus_class:
@@ -8037,8 +8158,14 @@ def schedule_card(day: dt.date, focus_class: bool = False) -> str:
                      "No class, exam or deadline was posted for that day."]
     elif focus_class and cancels and not classes:
         lines.append("So: **no class** — the notice above is the reason.")
-    note = (timetable_note() if timetable_for(day.weekday())
-            else f"{day:%a %d %b} · from your class channels · ask anytime")
+    if items or cancels:
+        note = _schedule_source_note(day)
+        if local_time:
+            note = "Times are local time. " + note
+    elif timetable_for(day.weekday()):
+        note = timetable_note()
+    else:
+        note = f"{day:%a %d %b} · from your class channels · ask anytime"
     return ui.card(head, lines, note)
 
 
@@ -8048,6 +8175,67 @@ def day_clarify_card() -> str:
         "Pick one and I will answer from the real timetable and class posts "
         "— never a guess.",
     ], "Today · Tomorrow · or type e.g. “next monday”")
+
+
+def schedule_facts(day: dt.date) -> str:
+    """The real schedule for a day, as facts for the model to phrase."""
+    lines = []
+    for kind, course, title, tm, note in agenda_on(day):
+        bits = [f"{kind}: {title or course}"]
+        if tm:
+            bits.append(f"starts {tm}")
+        if _is_lt(note):
+            bits.append("time is local time")
+        elif note:
+            bits.append(f"posted note: {note}")
+        lines.append("- " + ", ".join(bits))
+    for _d, start, stop, course, *_ in timetable_for(day.weekday()):
+        lines.append(f"- weekly timetable: {course} {start}-{stop}")
+    try:
+        posts = db().execute(
+            "select text, ts from class_knowledge where ts >= ? and "
+            "(text like '%schedule%' or text like '%timetable%' or "
+            "text like '%class%') order by ts desc limit 6",
+            (time.time() - 14 * 86400,)).fetchall()
+    except Exception:
+        posts = []
+    for text, ts in posts:
+        when = dt.datetime.fromtimestamp(float(ts or 0)).strftime("%d %b %H:%M")
+        lines.append(f"- real post ({when}): {text[:500]}")
+    return "\n".join(lines)
+
+
+async def schedule_answer(question: str, day: dt.date,
+                          focus_class: bool) -> str:
+    """Answer a schedule question in plain human language from real facts.
+
+    The model only phrases the answer; the timetable and the real class posts
+    are the only facts it is allowed to use. This replaces the old card that
+    dumped raw fields like '14:00' and 'LT' at the owner.
+    """
+    facts = schedule_facts(day)
+    today = dt.date.today()
+    system = (
+        "You are Synapse, Hayredin's personal assistant. He asked about his "
+        "university class schedule. Answer in plain, human language using "
+        "ONLY the facts below. Do not dump field names or labels. Convert "
+        "24-hour times to 12-hour with AM/PM (14:00 -> 2:00 PM). If a real "
+        "post says '2:00-4:00LT', that means 2:00-4:00 PM local time. Say "
+        "'local time' at most once, and never just 'LT'. If the facts are "
+        "empty, say there is no notice and do not guess. Never invent a "
+        "class, time or date. Keep it to 1-3 short sentences, like a friend "
+        "answering a text."
+    )
+    user = (
+        f"Today is {today:%A %d %B %Y}.\n"
+        f"Question: {question}\n"
+        f"Day asked about: {day:%A %d %B %Y}\n\n"
+        f"Facts:\n{facts or '(none)'}"
+    )
+    answer = await llm_text(
+        [{"role": "system", "content": system},
+         {"role": "user", "content": user}], "", max_tokens=700)
+    return (answer or "").strip()
 
 
 def weekly_text() -> str:
@@ -9588,27 +9776,38 @@ async def daily_loop(get_worker) -> None:
 
 # ------------------------------------------------------------------- chat -----
 
-async def llm_text(messages: list, fallback: str) -> str:
+async def llm_text(messages: list, fallback: str,
+                   max_tokens: int = 1200) -> str:
+    """Plain human text: NVIDIA first, then the Gemini keys that already work."""
     if not llm_ready():
         return fallback
-    models = _model_chain()
-    keys = _llm_keys() or [""]
-    pairs = _pair_order(models, keys)
+    attempts = _attempts("text")
+    limit = max(12, 2 * len(_llm_keys()) + 4)
+    attempts = attempts[:limit]
     last = None
-    for attempt, (model, key) in enumerate(pairs):
+    for attempt, (base, model, key) in enumerate(attempts):
         payload = {"model": model, "temperature": 0.4,
-                   "messages": messages}
+                   "max_tokens": max_tokens, "messages": messages}
         try:
-            out = await asyncio.to_thread(_llm_call, payload, 45, key)
-            message = (out.get("choices") or [{}])[0].get("message") or {}
+            out = await asyncio.to_thread(_llm_call, payload, 45, key, base)
+            choice = (out.get("choices") or [{}])[0]
+            message = choice.get("message") or {}
             text = (message.get("content") or "").strip()
+            if (not text and choice.get("finish_reason") == "length"
+                    and message.get("reasoning_content")):
+                payload["max_tokens"] = max(max_tokens * 2, 2400)
+                out = await asyncio.to_thread(_llm_call, payload, 60, key,
+                                              base)
+                choice = (out.get("choices") or [{}])[0]
+                message = choice.get("message") or {}
+                text = (message.get("content") or "").strip()
             if text:
-                _remember_good(model, keys, key)
+                _remember_good(model, [key], key)
                 return text
         except Exception as e:
             last = e
-            log(f"chat llm try {attempt + 1}/{len(pairs)} "
-                f"({model} key {keys.index(key) + 1}/{len(keys)}): "
+            log(f"chat llm try {attempt + 1}/{len(attempts)} "
+                f"({model} {base.split('//')[-1].split('/')[0]}): "
                 f"{type(e).__name__}: {e}")
             await asyncio.sleep(0.5)
     log(f"chat llm failed: {type(last).__name__}: {last}")
@@ -12595,7 +12794,7 @@ def peer_history(peer, lang: str = "") -> str:
         return ""
     rows = db().execute(
         "select incoming,reply,status from drafts where peer=? "
-        "and reply!='' order by ts desc limit 10", (str(peer),)).fetchall()
+        "and reply!='' order by ts desc limit 14", (str(peer),)).fetchall()
     lines = []
     for incoming, reply, status in reversed(rows):
         if reply.lower().strip(" .!") in GENERIC_REPLIES:
@@ -12607,9 +12806,15 @@ def peer_history(peer, lang: str = "") -> str:
             continue                 # never learn to slam the door again
         if lang and _lang_of(incoming) != lang:
             continue                 # same language in, same language out
-        lines.append(f"Them: {ui.clip(incoming, 240)}\n"
-                     f"Him: {ui.clip(reply, 280)}")
-    return "\n".join(lines[-6:])[:1500]
+        lines.append(f"Them: {_cut_words(incoming, 700)}\n"
+                     f"Him: {_cut_words(reply, 900)}")
+    kept, size = [], 0
+    for block in reversed(lines):
+        if kept and size + len(block) + 2 > 3500:
+            break
+        kept.append(block)
+        size += len(block) + 2
+    return "\n".join(reversed(kept))
 
 
 _RECALL_ASK = re.compile(
@@ -12619,11 +12824,28 @@ _RECALL_ASK = re.compile(
     r"|\b(remember|recall) (what|when|our|the) (we|i|you|chat|talk)\b")
 
 
-def peer_transcript(peer, days: int = 2, limit: int = 24) -> str:
+def _cut_words(text: str, n: int) -> str:
+    """Cut at a word boundary, never in the middle of a word or sentence."""
+    text = (text or "").strip()
+    if len(text) <= n:
+        return text
+    window = text[:n]
+    for mark in (". ", "! ", "? ", "\n", " "):
+        cut = window.rfind(mark)
+        if cut > n // 2:
+            return text[:cut + len(mark)].rstrip()
+    return window.rstrip()
+
+
+def peer_transcript(peer, days: int = 7, limit: int = 60,
+                    budget: int = 6000) -> str:
     """A real two-sided transcript with dates, for continuity and recall.
 
     `drafts` keeps every burst after it is sent, so this is the actual
-    conversation, not a summary. Day headers make "yesterday" answerable.
+    conversation, not a summary. Messages are kept whole: the old code
+    clipped each line to 240 chars and sliced the result, which fed the
+    model chopped-off sentences. Now only whole oldest lines are dropped
+    when the budget is reached.
     """
     if not peer:
         return ""
@@ -12649,12 +12871,18 @@ def peer_transcript(peer, days: int = 2, limit: int = 24) -> str:
         inc = " ".join((incoming or "").split())
         rep = " ".join((reply or "").split())
         if inc:
-            lines.append(f"Them ({when:%H:%M}): {ui.clip(inc, 240)}")
+            lines.append(f"Them ({when:%H:%M}): {_cut_words(inc, 1000)}")
         if rep and rep.lower().strip(" .!") not in GENERIC_REPLIES \
                 and not _COLD_DOOR.search(rep) \
                 and not _WRONG_PERSON.search(rep):
-            lines.append(f"Him ({when:%H:%M}): {ui.clip(rep, 280)}")
-    return "\n".join(lines)[-2800:]
+            lines.append(f"Him ({when:%H:%M}): {_cut_words(rep, 1000)}")
+    kept, size = [], 0
+    for line in reversed(lines):
+        if kept and size + len(line) + 1 > budget:
+            break
+        kept.append(line)
+        size += len(line) + 1
+    return "\n".join(reversed(kept))
 
 
 def _peer_day_rows(peer, day: dt.date) -> list:
@@ -12972,30 +13200,37 @@ async def show_history(event) -> None:
                             buttons=[[Button.inline("⬅️ Back", b"sty:show")]])
 
 
-def split_text(text: str, limit: int = 3200) -> list[str]:
-    """Split a long answer on line boundaries, never mid-word if avoidable."""
+def split_text(text: str, limit: int = 3500) -> list[str]:
+    """Split a long answer at paragraph, then sentence, then word boundaries.
+
+    The old version could cut a sentence in half between two messages, which
+    is exactly what makes a reply feel chopped. This one only breaks at a
+    natural boundary when one exists in the second half of the window.
+    """
     text = (text or "").strip()
     if not text:
         return ["…"]
     if len(text) <= limit:
         return [text]
-    parts, cur = [], ""
-    for block in text.split("\n"):
-        while len(block) > limit:
-            cut = block.rfind(" ", 0, limit)
-            cut = cut if cut > limit // 2 else limit
-            if cur:
-                parts.append(cur)
-                cur = ""
-            parts.append(block[:cut].rstrip())
-            block = block[cut:].lstrip()
-        if len(cur) + len(block) + 1 > limit:
-            parts.append(cur)
-            cur = block
-        else:
-            cur = f"{cur}\n{block}" if cur else block
-    if cur:
-        parts.append(cur)
+    parts, rest = [], text
+    while len(rest) > limit:
+        window = rest[:limit]
+        cut = window.rfind("\n\n")
+        if cut < limit // 2:
+            cut = max(window.rfind(". "), window.rfind("! "),
+                      window.rfind("? "))
+            if cut >= 0:
+                cut += 1
+        if cut < limit // 2:
+            cut = window.rfind("\n")
+        if cut < limit // 2:
+            cut = window.rfind(" ")
+        if cut <= 0:
+            cut = limit
+        parts.append(rest[:cut].rstrip())
+        rest = rest[cut:].lstrip()
+    if rest:
+        parts.append(rest)
     return [p for p in parts if p] or [text[:limit]]
 
 
@@ -13809,7 +14044,15 @@ async def chat(worker, uid: int, text: str, event) -> None:
                          [Button.inline("🗓 This week", b"menu:schedule"),
                           Button.inline("🏠 Menu", b"menu:home")]])
             return
-        await event.respond(schedule_card(day, focus_class=is_class))
+        answer = await schedule_answer(body, day, is_class)
+        if answer:
+            await event.respond(
+                answer,
+                buttons=[[Button.inline("📅 Today", b"ask:class:0"),
+                          Button.inline("📅 Tomorrow", b"ask:class:1")],
+                         [Button.inline("🏠 Menu", b"menu:home")]])
+        else:
+            await event.respond(schedule_card(day, focus_class=is_class))
         return
     if _is_past_question(low) and (_class_cue(low) or _course_labels(low)):
         # 'when was…', 'how long ago…' — answer from past posts, never guess.
@@ -13890,7 +14133,7 @@ async def chat(worker, uid: int, text: str, event) -> None:
         log(f"chat placeholder: {type(e).__name__}: {e}")
     try:
         hist = db().execute("select role, text from chat order by id desc "
-                            "limit 10").fetchall()[::-1]
+                            "limit 24").fetchall()[::-1]
         system = (
             "You are Synapse, Hayredin's personal assistant in his Telegram. "
             f"Today is {dt.datetime.now():%A %d %B %Y} and the local time is "
@@ -13932,10 +14175,10 @@ async def chat(worker, uid: int, text: str, event) -> None:
         db().execute("insert into chat(role, text, ts) values ('user',?,?)",
                      (text[:1500], time.time()))
         db().execute("insert into chat(role, text, ts) values ('assistant',?,?)",
-                     (answer[:3000], time.time()))
+                     (answer[:4000], time.time()))
         db().commit()
         db().execute("delete from chat where id not in "
-                     "(select id from chat order by id desc limit 40)")
+                     "(select id from chat order by id desc limit 120)")
         db().commit()
         log(f"chat: answered {len(answer)} chars in {len(chunks)} part(s)")
     except Exception as e:
@@ -13991,7 +14234,8 @@ async def handle_cb(event, bot, worker, owner_id: int) -> None:
         day = dt.date.today() + dt.timedelta(days=val)
         await event.answer()
         if act == "class":
-            await event.edit(schedule_card(day, focus_class=True),
+            answer = await schedule_answer("do we have class", day, True)
+            await event.edit(answer or schedule_card(day, focus_class=True),
                              buttons=ask_back_buttons())
         elif act == "sched":
             await event.edit(schedule_card(day), buttons=ask_back_buttons())
