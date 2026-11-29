@@ -3630,10 +3630,11 @@ REACTION_SET = {"👍", "❤️", "😂", "🔥", "🎉", "😮", "😢", "👏"
 
 # A tiny hand-drawn GIF pack, so an emotion can land without saying a word.
 GIF_MOODS = {"laugh", "bruh", "angry", "sad", "wow"}
+GIF_VARIANTS = 3                 # different faces per mood, not one reused file
 GIF_WORDS = {"laugh": "haha", "bruh": "bruh", "angry": "smh",
              "sad": "damn", "wow": "wow"}
 GIF_DIR = HERE / "gifs"
-_GIF_FILES: dict[str, str] = {}
+_GIF_FILES: dict[str, list[str]] = {}
 _EMOJI_RUN = re.compile(
     r"(?:[\U0001F300-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u200D])+")
 _EMOJI_BASE = re.compile(
@@ -3798,6 +3799,30 @@ def _schedule_answer(text: str) -> str:
     if class_word and not exam_word:
         return "nothing by that name on the timetable i have bro"
     return timetable_answer(text)
+
+
+# A grudge does not evaporate because they changed the subject. When a
+# hostile chat asks about class, the facts stay right but the tone stays cold.
+_COLD_MARK = re.compile(
+    r"(?i)\b(dont|don'?t|why|ask|group|figure|yourself|told you|no idea|"
+    r"idk|check|whatever|seriously|tf|stop|not (?:my|your) (?:job|problem)|"
+    r"nice try|still no)\b")
+
+
+def _cold_schedule(sched: str, grudge) -> str:
+    """Keep the schedule facts but answer in the mood they earned."""
+    s = (sched or "").strip()
+    if not s or not grudge:
+        return s
+    if _COLD_MARK.search(s):
+        return s
+    s = re.sub(r"(?i)\b(today|tomorrow|tmrw|monday|tuesday|wednesday|"
+               r"thursday|friday|saturday|sunday)\s+you got\s+",
+               lambda m: m.group(1) + ". ", s)
+    s = re.sub(r"(?i)\s*,?\s*then\s+", ", ", s)
+    s = s.rstrip(" .")
+    tail = "still no" if grudge.get("fake") else "dont ask me again"
+    return f"{s}. {tail}"
 
 
 # ------------------------------------------------------- fact discipline -----
@@ -4040,6 +4065,9 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
             "react": "", "why": "every model and key failed — retrying"}
 
     sched = _schedule_answer(text)
+    grudge0 = grudge_get(peer) if peer else None
+    if grudge0 and sched:
+        sched = _cold_schedule(sched, grudge0)
     fallback = {"reply": sched or base["reply"], "react": "",
                 "why": "weekly schedule" if sched else base["why"]}
     if not llm_ready():
@@ -4132,7 +4160,10 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
             "This person insulted you earlier: "
             f"“{(grudge.get('text') or '')[:140]}”. Do not forget it. Stay "
             "cold and short with them: dismissive, no warmth, no help, no "
-            "jokes yet. "
+            "jokes yet. Even if they suddenly ask about class, exams or the "
+            "schedule, do not switch to a clean, helpful answer: give it "
+            "grudgingly in a cold clipped line, or tell them to check the "
+            "group. The mood does not reset just because the subject changed. "
             + ("They just said sorry and immediately asked you for something. "
                "That is not a real apology: do not soften, do not do the "
                "favour, and do not suddenly become helpful to prove anything. "
@@ -4144,6 +4175,9 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
         )
     else:
         grudge_rule = ""
+    # Keep the cold tone on the schedule facts too.
+    if grudge and sched:
+        sched = _cold_schedule(sched, grudge)
     lang_name = _LANG_NAME.get(lang, "English")
     if lang == "en":
         language_rule = (
@@ -4213,9 +4247,11 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
         "friendly stranger you can joke, tease, play along or prank them a "
         "little, as long as it stays fun and you never pretend to share a "
         "history that is not real. "
-        "Almost always leave gif as an empty string. Only rarely, when a GIF "
-        "shows the emotion much better than words, set gif to one of: laugh, "
-        "bruh, angry, sad, wow. Do not set gif and react together. "
+        "Usually leave gif as an empty string. When the emotion is strong "
+        "and words would be flat, set gif to one of: laugh, bruh, angry, sad, "
+        "wow, and let it carry the feeling. Use different moods as the chat "
+        "changes; do not send the same one twice in a row. Do not set gif "
+        "and react together. "
         "Write in the normal script of the language you answer in, except "
         "Amharic, which is always Latin letters. Never use Ethiopic script. "
         "Usually no emoji at all. Now and then, only when the vibe really "
@@ -5212,6 +5248,13 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
             react, gif = "", ""
         if not reply and not (react or gif):
             reply = "what"
+    # They insulted you and then switched to class talk. A real person does
+    # not snap back to a clean, helpful schedule answer; keep the cold tone.
+    if (reply and grudge and sched
+            and not _COLD_MARK.search(_fold(reply))):
+        log(f"warm schedule answer while angry: {reply!r} — staying cold")
+        reply = _cold_schedule(sched, grudge)
+        react, gif = "", ""
     # A death or bad news must never get a flat "huh" because a model died.
     if (_GRIEF.search(_fold(text)) and lang == "en"
             and (not reply or reply.strip().lower().strip(" .!?")
@@ -5718,7 +5761,7 @@ async def _flush_peer_locked(bot, worker, owners, p: str) -> None:
         gif = (info.get("gif") or "").strip().lower()
         if gif not in GIF_MOODS:
             gif = ""
-        if gif and len(reply.split()) > 6:
+        if gif and len(reply.split()) > 10:
             gif = ""                     # words already carry the feeling
         if gif and mode not in AUTO_MODES:
             gif = ""
@@ -6179,24 +6222,32 @@ async def react_to(worker, peer, msg_id: int, emoji: str) -> bool:
         return False
 
 
-def _mood_frame(mood: str, i: int, n: int):
+def _mood_frame(mood: str, i: int, n: int, variant: int = 0):
     """Draw one frame of a simple reaction face."""
     from PIL import Image, ImageDraw, ImageFont
     S = 640
-    img = Image.new("RGB", (S, S), (250, 248, 242))
+    bg = [(250, 248, 242), (240, 244, 250), (248, 240, 244)][variant % 3]
+    img = Image.new("RGB", (S, S), bg)
     d = ImageDraw.Draw(img)
     ink = (28, 28, 32)
-    yellow = (255, 210, 60)
-    red = (255, 110, 100)
+    palettes = {
+        "laugh": [(255, 210, 60), (255, 185, 70), (250, 225, 120)],
+        "bruh": [(255, 210, 60), (205, 212, 226), (240, 198, 120)],
+        "angry": [(255, 110, 100), (235, 92, 78), (250, 140, 90)],
+        "sad": [(255, 210, 60), (188, 205, 236), (226, 205, 160)],
+        "wow": [(255, 210, 60), (198, 226, 180), (245, 198, 220)],
+    }
+    yellow = palettes.get(mood, [(255, 210, 60)])[variant % 3]
+    red = yellow if mood == "angry" else (255, 110, 100)
     blue = (80, 150, 235)
     t = i / max(1, n - 1)
 
     if mood == "laugh":
-        bob = 7 if i % 4 < 2 else -7
+        bob = (7 if i % 4 < 2 else -7) + (variant - 1) * 3
     elif mood == "angry":
-        bob = 6 if i % 2 else -6
+        bob = (6 if i % 2 else -6) + (variant - 1) * 2
     else:
-        bob = 0
+        bob = (variant - 1) * 2
     cx, cy = 320 + bob, 300
     fill = red if mood == "angry" else yellow
     d.ellipse((cx - 190, cy - 180, cx + 190, cy + 200),
@@ -6270,36 +6321,39 @@ def _gif_font(size: int):
     return ImageFont.load_default()
 
 
-def _ensure_gifs() -> dict[str, str]:
-    """Build the tiny reaction pack once and reuse it."""
+def _ensure_gifs() -> dict[str, list[str]]:
+    """Build a few different faces per mood once and reuse them."""
     from PIL import Image
     GIF_DIR.mkdir(parents=True, exist_ok=True)
-    out = {}
+    out: dict[str, list[str]] = {}
     for mood in GIF_MOODS:
-        path = GIF_DIR / f"{mood}.gif"
-        out[mood] = str(path)
-        if path.exists() and path.stat().st_size > 800:
-            continue
-        frames = []
-        for i in range(14):
-            frame = _mood_frame(mood, i, 14)
-            frames.append(frame.convert("P", palette=Image.ADAPTIVE,
-                                        colors=128))
-        frames[0].save(path, save_all=True, append_images=frames[1:],
-                       duration=85, loop=0, optimize=True)
+        paths = []
+        for variant in range(GIF_VARIANTS):
+            path = GIF_DIR / f"{mood}_{variant}.gif"
+            paths.append(str(path))
+            if path.exists() and path.stat().st_size > 800:
+                continue
+            frames = []
+            for i in range(14):
+                frame = _mood_frame(mood, i, 14, variant)
+                frames.append(frame.convert("P", palette=Image.ADAPTIVE,
+                                            colors=128))
+            frames[0].save(path, save_all=True, append_images=frames[1:],
+                           duration=85, loop=0, optimize=True)
+        out[mood] = paths
     return out
 
 
 def gif_allowed(peer) -> bool:
-    """Rare by design: one per person a day, one every two hours overall."""
+    """Rare by design, but not once a day: moods need room to change."""
     if str(meta_get("gif_enabled", "1")).strip().lower() in (
             "0", "false", "off", "no"):
         return False
     try:
         now = time.time()
-        if now - float(meta_get(f"gif_ts:{peer}") or 0) < 24 * 3600:
+        if now - float(meta_get(f"gif_ts:{peer}") or 0) < 4 * 3600:
             return False
-        if now - float(meta_get("gif_ts:global") or 0) < 2 * 3600:
+        if now - float(meta_get("gif_ts:global") or 0) < 30 * 60:
             return False
     except (TypeError, ValueError):
         pass
@@ -6316,9 +6370,12 @@ async def send_gif(client, peer, mood: str, reply_to=None) -> bool:
         except Exception as e:
             log(f"gif build failed: {type(e).__name__}: {e}")
             return False
-    path = _GIF_FILES.get(mood)
-    if not path or not os.path.exists(path):
+    paths = [p for p in (_GIF_FILES.get(mood) or []) if p and os.path.exists(p)]
+    if not paths:
         return False
+    last = meta_get(f"gif_last:{peer}:{mood}") or ""
+    choices = [p for p in paths if p != last] or paths
+    path = random.choice(choices)
     try:
         await client.send_file(int(peer), path, reply_to=reply_to)
     except ValueError:
@@ -6330,7 +6387,8 @@ async def send_gif(client, peer, mood: str, reply_to=None) -> bool:
         return False
     meta_set(f"gif_ts:{peer}", time.time())
     meta_set("gif_ts:global", time.time())
-    log(f"gif sent: {mood} to {peer}")
+    meta_set(f"gif_last:{peer}:{mood}", path)
+    log(f"gif sent: {mood} ({os.path.basename(path)}) to {peer}")
     return True
 
 
@@ -11588,7 +11646,9 @@ _RUDE_RE = re.compile(
     r"(?i)\b(f+u+c*k+|f+k+|fck|f[*!@#$%^&._-]{0,3}u?c?k|"
     r"b[*!@#$%^&._-]{1,3}t?ch|sh[*!@#$%^&._-]{0,2}t|shit|"
     r"idiot|dummy|stupid|junk|moron|dumb|retard|stfu|shut up|boss|bitch|"
-    r"asshole|pervert|donkey|clown|fool|loser|trash|garbage|waste|dumbass)\b")
+    r"bastard|basterd|asshole|pervert|donkey|clown|fool|loser|trash|"
+    r"garbage|waste|dumbass|piece of (?:shi+t?|crap)|pis+ of (?:shi+t?)|"
+    r"watch your mouth|motherf\w*|mofo)\b")
 
 
 _SOFT_COMEBACKS = {

@@ -566,6 +566,20 @@ async def test_starter() -> None:
           and ";" not in sched, sched)
     check("schedule keeps the day",
           "tomorrow" in sched.lower() and "elective" in sched.lower(), sched)
+    check("bastard is real rudeness",
+          bool(A._RUDE_RE.search("watch your mouth bastard")))
+    check("misspelled piece of shit is real rudeness",
+          bool(A._RUDE_RE.search("you're a pis of shi")))
+    cold = A._cold_schedule(sched, {"text": "you moron"})
+    check("cold schedule keeps the facts",
+          "14:00" in cold and "16:00" in cold, cold)
+    check("cold schedule stays cold",
+          "dont ask me again" in cold and "you got" not in cold, cold)
+    check("an already cold schedule line is left alone",
+          A._cold_schedule("check the group", {"text": "x"}) == "check the group")
+    check("gif pack varies the same mood",
+          A._mood_frame("laugh", 0, 14, 0).tobytes()
+          != A._mood_frame("laugh", 0, 14, 1).tobytes())
     # Offline opener: no model, English peer, a real quiet transcript.
     peer = "999000222"
     now = time.time()
