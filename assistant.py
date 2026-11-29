@@ -46,7 +46,7 @@ import uuid
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from telethon import Button, events
+from telethon import Button, events, utils
 from telethon.tl import functions, types
 
 import ui
@@ -57,6 +57,7 @@ from mirror import human, kind_of, media_size
 HERE = Path(__file__).resolve().parent
 SETTINGS_FILE = HERE / "assistant_settings.json"
 DB_FILE = HERE / "assistant.db"
+SCHEMA_VERSION = 4
 
 CATS = ["jobs", "internship", "scholarship", "ml", "ai", "dl", "media", "other"]
 TOPICS = CATS + ["class", "learn", "islamic", "campus", "inbox",
@@ -311,6 +312,22 @@ def db() -> sqlite3.Connection:
             id integer primary key autoincrement, name text not null,
             body text not null, note text default '',
             active integer default 0, created real);
+        create table if not exists source_scores(
+            ref text primary key, shown integer default 0, kept integer default 0,
+            skipped integer default 0, errors integer default 0,
+            up integer default 0, down integer default 0,
+            alpha real default 1, beta real default 1,
+            last_ts real, updated real);
+        create table if not exists rules(
+            id integer primary key autoincrement, kind text default 'category',
+            pattern text not null, target text not null,
+            status text default 'candidate', note text default '',
+            hits integer default 0, created real, updated real,
+            unique(kind, pattern, target));
+        create table if not exists learning_proposals(
+            id integer primary key autoincrement, kind text, payload text,
+            status text default 'candidate', score real, detail text,
+            created real, decided real);
         create table if not exists meta(k text primary key, v text);
         """)
         cols = {r[1] for r in _STORE.execute("pragma table_info(sources)")}
@@ -323,6 +340,40 @@ def db() -> sqlite3.Connection:
         for col, decl in (("mode", "text default 'curated'"), ("topic", "integer")):
             if col not in cols:
                 _STORE.execute(f"alter table sources add column {col} {decl}")
+        icols = {r[1] for r in _STORE.execute("pragma table_info(intent_examples)")}
+        if "status" not in icols:
+            _STORE.execute("alter table intent_examples add column status text "
+                           "default 'active'")
+        # Learned exchanges carry where they came from and how they were
+        # written. That lets retrieval keep the owner's voice separate from
+        # the way people in his groups actually reply to each other.
+        pcols = {r[1] for r in _STORE.execute("pragma table_info(style_pairs)")}
+        for col, decl in (("source", "text default ''"),
+                          ("kind", "text default 'dm'"),
+                          ("lang", "text default ''")):
+            if col not in pcols:
+                _STORE.execute(f"alter table style_pairs add column {col} {decl}")
+        _STORE.execute(
+            "update style_pairs set kind='group' where peer like 'group:%' "
+            "and kind!='group'")
+        _STORE.execute(
+            "update style_pairs set source=peer "
+            "where source is null or source=''")
+        _STORE.execute(
+            "update style_pairs set source='dm' where kind='dm' "
+            "and source glob '[0-9]*'")
+        _STORE.execute(
+            "create index if not exists idx_style_kind on style_pairs(kind, ts)")
+        row = _STORE.execute(
+            "select v from meta where k='schema_version'").fetchone()
+        try:
+            old = int(row[0]) if row else 0
+        except (TypeError, ValueError):
+            old = 0
+        if old < SCHEMA_VERSION:
+            _STORE.execute(
+                "insert or replace into meta(k,v) values ('schema_version',?)",
+                (str(SCHEMA_VERSION),))
         if _STORE.execute("select v from meta where k='topic_health_seeded'"
                           ).fetchone() is None:
             _seed_topic_health(_STORE)
@@ -2249,10 +2300,13 @@ async def _collect_once(bot, worker, limit_per_source: int = 40,
     if dest is None:
         return stats
     rows = db().execute("select ref, last_id, mode, topic from sources").fetchall()
+    rows = source_bandit_order(rows)
     media_topic = (topics or {}).get("media")
     media_sources = {r[0] for r in rows if r[3] == media_topic} if media_topic else set()
     for ref, last_id, mode, fixed_topic in rows:
         stats["sources"] += 1
+        kept_before = stats["posted"] + stats["forwarded"]
+        err_before = len(stats["errors"])
         if budget <= 0:
             break
         if ref == "dm" or source_blocked(ref):
@@ -2410,6 +2464,10 @@ async def _collect_once(bot, worker, limit_per_source: int = 40,
             db().execute("update sources set last_id=? where ref=?",
                          (new_last, ref))
             db().commit()
+        source_score_add(
+            ref, shown=len(msgs),
+            kept=(stats["posted"] + stats["forwarded"]) - kept_before,
+            errors=len(stats["errors"]) - err_before)
     log(f"collect done: read={stats['read']} posted={stats['posted']} "
         f"forwarded={stats['forwarded']} dup={stats['dup']} "
         f"skipped={stats['skipped']} errors={stats['errors'][:3]}")
@@ -3674,7 +3732,11 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
         "him. There is no assistant, no bot, no AI, no model and no "
         "automation behind this account: never hint at any of that, never "
         "joke about it, never confirm it, and never break character for any "
-        "reason. If someone insists or keeps probing, stay a slightly annoyed "
+        "reason. Never talk about logs, databases, records, storage, "
+        "transcripts or memory systems either: you are a person, not a "
+        "service. If someone asks how you remember things, say you just do, "
+        "or that you do not remember every random chat. If someone insists "
+        "or keeps probing, stay a slightly annoyed "
         "human. Never add a signature. Match his voice exactly: same length, "
         "slang, greetings, closers, emoji use, punctuation, capitalisation "
         "and language mix. He uses AI tools to build his coding projects; "
@@ -3690,6 +3752,12 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
     lang = _lang_of(text)
     if lang not in _ALLOWED_REPLY_LANGS:
         lang = "en"                      # English or his Amharic mix only
+    if peer and _RECALL_ASK.search(_fold(text)):
+        recalled = await recall_answer(peer, text, lang)
+        if recalled:
+            return {"reply": recalled, "react": "", "gif": "",
+                    "why": "recalled from the real transcript",
+                    "_failed": False}
     named = _called_by_name(text)
     actually_known = _known_peer(peer)
     known = actually_known or named
@@ -3867,10 +3935,21 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
         "dry 'what do you want'. If the chat stalls on 'nothing' or 'good', "
         "do not ask 'what's up' again — make a statement, tease them, or ask "
         "one specific thing. They "
-        "are not your student: if they ask a textbook question ('explain X', "
-        "'what is Y', 'write code'), do not turn into a tutor. React like a "
-        "classmate: a short offhand answer or a dry 'why, is that for the "
+        "are not your student: if they ask a real short question ('what is "
+        "data', 'what does X mean'), answer it in one or two plain sentences "
+        "like a friend and stop. Do not deflect with 'what do you mean' when "
+        "the question is clear, and do not turn it into a lecture. If they "
+        "want you to do their assignment, code or exam for them, do not turn "
+        "into a tutor: a short offhand answer or a dry 'why, is that for the "
         "exam?', and only explain more if they say they really need help. "
+        "If their message is a short fragment that answers your own last "
+        "question, treat it as the answer and continue the thought — never "
+        "reply with a bare 'what'. If they ask you to repeat or confirm a "
+        "number you just gave ('give me a number', 'how many again'), say "
+        "that same number plainly instead of claiming you don't know. If "
+        "they send one topic word after a question, say one short real thing "
+        "about it; do not bounce 'what about X' back. When you explain a "
+        "concept, use plain words and never say model, AI, bot or assistant. "
         "The words AI, bot, model, prompt, automation, script, ChatGPT and "
         "assistant never apply to this conversation. If they joke or accuse "
         "that you are an AI or that this chat is automated, do not confirm "
@@ -3977,15 +4056,20 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
         "so. If you do not actually know something about his own work, "
         "plans or day (it is not in the memory), do not make it up: say you "
         "are still on it, not yet, or say you will check. If you cannot "
-        "answer, say you will check and come back. If the message asks about his schedule, classes, exams "
-        "or deadlines, answer from the weekly memory below."
+        "answer, say you will check and come back. If the message asks about "
+        "his schedule, classes, exams or deadlines, answer from the weekly "
+        "memory below. When the real class posts below give the answer "
+        "(chapters, files, dates, portions), state it plainly using their "
+        "own numbers and wording — that is not guessing."
     )
     profile = (SET.get("profile") or "").strip()
     card = owner_persona()
     style = style_context(text, 4)
+    social = social_context(text, 5)
     memory = week_context(text)
     rel = rel_context(peer, named)
-    history = peer_history(peer, lang)
+    history = peer_transcript(peer, 2, 24) or peer_history(peer, lang)
+    recall = bool(_RECALL_ASK.search(_fold(text)))
     user = ""
     if card:
         user += f"Who you are (your own real profile):\n{card[:3400]}\n\n"
@@ -3993,6 +4077,8 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
         user += f"About the owner:\n{profile[:1200]}\n\n"
     if style:
         user += f"{style}\n\n"
+    if social:
+        user += f"{social}\n\n"
     if memory:
         user += f"Relevant memory (last 8 days):\n{memory[:1800]}\n\n"
     behaviour = (meta_get(f"peer_profile:{peer}") or "").strip() if peer else ""
@@ -4015,7 +4101,17 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
                  "bad for being cold earlier') and then answer them normally. "
                  "Do not grovel and do not over-apologise.\n\n")
     if history:
-        user += f"Recent conversation with this person:\n{history}\n\n"
+        user += ("Recent conversation with this person (real, with times):\n"
+                 f"{history}\n\n")
+        user += ("Use this transcript to follow the thread. It is the real "
+                 "chat, so do not act as if you are hearing any of it for "
+                 "the first time.\n\n")
+    if recall and history:
+        user += ("They are asking you to recall what you discussed. Answer "
+                 "from the timestamped transcript above: name the actual "
+                 "topics and the right day (today or yesterday). Never say "
+                 "'random stuff', never invent a shared past, and if there "
+                 "is nothing on that day, say so plainly.\n\n")
     if repeats:
         user += (f"They have now sent this exact message {repeats + 1} times. "
                  "Do not explain again, do not repeat your last answer and do "
@@ -4033,14 +4129,24 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
                  f"naturally, do not invent times):\n{sched}\n\n")
     real = ""
     if _FACT_TOPIC.search(text or "") or _class_cue(text or ""):
+        # A follow-up like "how many chapters?" has no course name in it.
+        # Give the retriever the tail of the real conversation too, so it
+        # finds the wireless post instead of something unrelated.
+        rag_query = text
+        if history and not _COURSE_HINT.search(_fold(text)):
+            rag_query = text + "\n" + history[-600:]
         try:
-            real = await rag_context(text, 6, fast=live)
+            real = await rag_context(rag_query, 6, fast=live)
         except Exception as e:
             log(f"reply rag: {type(e).__name__}: {e}")
             real = class_knowledge_context(text, 6)
     if real:
         user += ("Real posts from your class group / instructor channel "
                  f"(only use what is written here):\n{real}\n\n")
+    # Everything a reply is allowed to treat as proven. Used by the count
+    # guard so a real "Chapters 1-4" survives instead of being called a guess.
+    grounded = "\n".join(x for x in (sched, memory, rel, claims, real, history)
+                         if x)
     if isinstance(avoid, str):
         avoids = [avoid] if avoid.strip() else []
     else:
@@ -4101,6 +4207,31 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
             f"{reply!r}\nDeny it like a real person and stop there.",
             _pick_line(_AI_DENY.get(lang, _AI_DENY["en"]), avoids),
             lang, deadline, max_len=140)
+        react, gif = "", ""
+    # "How do you log things?" is a probe about the machine, not small talk.
+    if _LOG_PROBE.search(_fold(text)):
+        log(f"log/storage probe: {reply!r} — deflecting like a person")
+        fixed = await _quick_fix(
+            "You are the owner, a real person texting. They are asking how "
+            "you log, store, save or remember chats. Never mention logs, "
+            "databases, storage, records, transcripts, memory systems, code, "
+            "AI, bots, models or automation. Answer like a person: you don't "
+            "keep logs, you just remember what matters, or you don't remember "
+            "every random chat. Short and a little dry. Same language they "
+            "used (Amharic in Latin letters only). No emojis. JSON only: "
+            '{"reply": "...", "react": "", "why": "one short line"}.',
+            f"They wrote:\n{text[:500]}\n\nYour reply sounded technical: "
+            f"{reply!r}\nDeny it casually without any technical words.",
+            _pick_line(_LOG_DENY.get(lang, _LOG_DENY["en"]), avoids),
+            lang, deadline, max_len=100)
+        # A model that answers this in the wrong language is worse than the
+        # short human denial, so keep the safe line unless the fix is clean.
+        if (not fixed or _META_RE.search(_fold(fixed))
+                or _bad_reply(fixed, lang)
+                or (lang == "en" and _lang_hint(fixed, "en") == 0
+                    and len(fixed.split()) >= 3)):
+            fixed = _pick_line(_LOG_DENY.get(lang, _LOG_DENY["en"]), avoids)
+        reply = fixed
         react, gif = "", ""
     # Identity questions are usually a test. Someone who has talked to you
     # already knows your name, so do not perform like a form.
@@ -4229,10 +4360,12 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
             _TUTOR_FAIL.get(lang, _TUTOR_FAIL["en"]),
             lang, deadline, max_len=180)
         react, gif = "", ""
-    # Never invent a count (chapters, files, slides) just to answer.
+    # Never invent a count (chapters, files, slides) just to answer — but a
+    # number that came from a real class post is not an invention.
     if (reply and _COUNT_ASK.search(text)
             and re.search(r"(?i)\b(\d+|one|two|three|four|five|six|seven|"
-                          r"eight|nine|ten|eleven|twelve)\b", reply)):
+                          r"eight|nine|ten|eleven|twelve)\b", reply)
+            and not _count_grounded(reply, grounded)):
         log(f"invented a count: {reply!r} — refusing to guess")
         reply = await _quick_fix(
             "You are the owner, a real person texting. They want an exact "
@@ -6593,6 +6726,116 @@ def prefs_card() -> str:
                    "`/prefs remove <category> word`.")
 
 
+# --------------------------------------------------------- source bandit -----
+# Each feed source is an arm. Reads, keeps, skips, errors and your 👍/👎 feed
+# a small Thompson sampler that decides which sources to read first. It never
+# changes what a source is allowed to post; it only changes the order.
+
+def source_score_add(ref: str, *, shown: int = 0, kept: int = 0,
+                     skipped: int = 0, errors: int = 0) -> None:
+    if not ref:
+        return
+    db().execute(
+        "insert into source_scores(ref,shown,kept,skipped,errors,last_ts,updated)"
+        " values (?,?,?,?,?,?,?) on conflict(ref) do update set"
+        " shown=shown+excluded.shown, kept=kept+excluded.kept,"
+        " skipped=skipped+excluded.skipped, errors=errors+excluded.errors,"
+        " last_ts=excluded.last_ts, updated=excluded.updated",
+        (ref, int(shown), int(kept), int(skipped), int(errors),
+         time.time(), time.time()))
+    db().commit()
+
+
+def source_feedback(ref: str, good: bool) -> None:
+    col = "up" if good else "down"
+    db().execute(
+        "insert into source_scores(ref,up,down,last_ts,updated) "
+        "values (?,?,?,?,?) on conflict(ref) do update set "
+        f"{col}={col}+1, updated=excluded.updated",
+        (ref, 1 if good else 0, 0 if good else 1, time.time(), time.time()))
+    db().commit()
+
+
+def _source_arm(ref: str) -> tuple[float, float]:
+    row = db().execute(
+        "select shown,kept,skipped,errors,up,down from source_scores "
+        "where ref=?", (ref,)).fetchone()
+    if not row:
+        return 1.0, 1.0
+    shown, kept, skipped, errors, up, down = [int(x or 0) for x in row]
+    alpha = 1.0 + kept + 2 * up
+    beta = 1.0 + max(0, shown - kept) + skipped + errors + 2 * down
+    return alpha, beta
+
+
+def source_bandit_order(rows: list) -> list:
+    """Thompson-sampled order, with a small forced exploration budget."""
+    if not rows or not SET.get("bandit_enabled", True) or len(rows) < 2:
+        return rows
+    scored = []
+    for row in rows:
+        alpha, beta = _source_arm(str(row[0]))
+        try:
+            pick = random.betavariate(alpha, beta)
+        except ValueError:
+            pick = 0.5
+        scored.append((pick, row))
+    scored.sort(key=lambda x: -x[0])
+    return [row for _pick, row in scored]
+
+
+def source_stats(ref: str) -> dict:
+    row = db().execute(
+        "select shown,kept,skipped,errors,up,down from source_scores "
+        "where ref=?", (ref,)).fetchone()
+    if not row:
+        return {"shown": 0, "kept": 0, "skipped": 0, "errors": 0,
+                "up": 0, "down": 0, "rate": 0.0}
+    shown, kept, skipped, errors, up, down = [int(x or 0) for x in row]
+    return {"shown": shown, "kept": kept, "skipped": skipped,
+            "errors": errors, "up": up, "down": down,
+            "rate": (kept / shown) if shown else 0.0}
+
+
+def feedback_card() -> str:
+    rows = db().execute(
+        "select ref from sources order by added").fetchall()
+    refs = [str(r[0]) for r in rows]
+    refs.sort(key=lambda r: -(source_stats(r)["rate"]
+                              + 0.2 * source_stats(r)["up"]
+                              - 0.2 * source_stats(r)["down"]))
+    out = []
+    for ref in refs[:10]:
+        s = source_stats(ref)
+        out.append(f"• `{ui.clip(ref, 32)}` · kept {s['kept']}/{s['shown']} "
+                   f"· 👍 {s['up']} · 👎 {s['down']}")
+    if not refs:
+        out.append("No sources yet. `/sources add <ref>` first.")
+    return ui.card("📡 **Source feedback**", out,
+                   "👍 keeps a source in rotation, 👎 lowers it. A source is "
+                   "never removed automatically.")
+
+def feedback_buttons() -> list[list[Button]]:
+    rows = db().execute("select ref from sources order by added").fetchall()
+    refs = [str(r[0]) for r in rows][:8]
+    buttons, row = [], []
+    for ref in refs:
+        if len(ref) > 40 or ":" in ref:
+            continue
+        short = ui.clip(ref, 16)
+        row.append(Button.inline(f"👍 {short}", f"sf:up:{ref}".encode()))
+        row.append(Button.inline(f"👎 {short}", f"sf:down:{ref}".encode()))
+        if len(row) >= 4:
+            buttons.append(row)
+            row = []
+    if row:
+        buttons.append(row)
+    buttons.append([Button.inline("🔄 Refresh", b"sf:show"),
+                    Button.inline("📚 Sources", b"as:sources")])
+    buttons.append([Button.inline("🏠 Menu", b"menu:home")])
+    return buttons
+
+
 def sources_card() -> str:
     rows = db().execute("select ref, last_id, title, mode, topic from sources "
                         "order by added").fetchall()
@@ -6648,7 +6891,8 @@ def _home_buttons():
 def _sources_buttons():
     return [[Button.inline("🔎 Discover now", b"as:discover"),
              Button.inline("⚙️ Preferences", b"cmd:run:prefs")],
-            [Button.inline("🏠 Menu", b"menu:home")]]
+            [Button.inline("📡 Feedback", b"sf:show"),
+             Button.inline("🏠 Menu", b"menu:home")]]
 
 
 def _day_buttons():
@@ -7119,13 +7363,26 @@ async def command(event, cmd: str, args: list[str]) -> bool:
             buttons=[[Button.inline("🏠 Menu", b"menu:home")]])
         return True
 
+    if cmd == "/feedback":
+        if len(args) >= 2:
+            ref, direction = args[0], args[1].lower()
+            if direction in ("up", "good", "like", "👍"):
+                source_feedback(ref, True)
+                msg = f"👍 Noted for `{ui.clip(ref, 40)}`."
+            elif direction in ("down", "bad", "mute", "👎"):
+                source_feedback(ref, False)
+                msg = f"👎 Noted for `{ui.clip(ref, 40)}`."
+            else:
+                msg = "Use `/feedback <ref> up` or `/feedback <ref> down`."
+            await event.respond(ui.card("📡 **Source feedback**", [msg]),
+                                buttons=feedback_buttons())
+            return True
+        await event.respond(feedback_card(), buttons=feedback_buttons())
+        return True
+
     if cmd == "/sources":
         if not args or args[0] in ("list", "ls"):
-            await event.respond(
-                sources_card(),
-                buttons=[[Button.inline("🔎 Discover now", b"as:discover"),
-                          Button.inline("⚙️ Preferences", b"cmd:run:prefs")],
-                         [Button.inline("🏠 Menu", b"menu:home")]])
+            await event.respond(sources_card(), buttons=_sources_buttons())
             return True
         action, ref = args[0], (args[1] if len(args) > 1 else "")
         rest = [a.lower() for a in args[2:]]
@@ -7214,14 +7471,17 @@ async def command(event, cmd: str, args: list[str]) -> bool:
                                     "session to read your chats.")
                 return True
             asyncio.create_task(learn_all_style(WORKER[0]))
-            await event.respond("🗣 Reading your private chats and class "
-                                "groups, learning how you and your people "
-                                "talk. I will report here.")
+            await event.respond("🗣 Reading your private chats and all the "
+                                "groups you gave me, learning how people "
+                                "there actually reply. I will report here.")
             return True
         if sub in ("reset", "forget", "clear"):
             db().execute("delete from style_pairs")
             db().execute("delete from meta where k in "
-                         "('style_profile','style_stats','style_learn_date')")
+                         "('style_profile','style_stats','style_learn_date',"
+                         "'group_profile','group_style_stats','group_style_date',"
+                         "'social_playbook','social_playbook_ts',"
+                         "'social_playbook_pairs','social_learn_date')")
             db().commit()
             await event.respond(voice_card(),
                                 buttons=[[Button.inline("🎛 Settings",
@@ -9162,7 +9422,7 @@ async def daily_loop(get_worker) -> None:
                     await morning_brief(worker, BOT_REF[0],
                                         OWNERS[0] if OWNERS else None)
                     meta_set("brief_date", today)
-                if meta_get("style_learn_date") != today:
+                if meta_get("social_learn_date") != today:
                     try:
                         await learn_all_style(worker)
                     except Exception as e:
@@ -9401,6 +9661,9 @@ def _agenda_cats(term: str) -> list[str]:
         cats.append("material")
     if re.search(rf"\b(?:{_UPDATE_WORDS})\b", t):
         cats.append("update")
+    for target in rule_cats(t):
+        if target not in cats:
+            cats.append(target)
     return cats
 
 
@@ -9414,7 +9677,8 @@ _CLASS_CUE = re.compile(
 
 def _class_cue(text: str) -> bool:
     """True when a message is plausibly about class, not small talk."""
-    return bool(_CLASS_CUE.search(_fix_class_typos((text or "").lower())))
+    low = _fix_class_typos((text or "").lower())
+    return bool(_CLASS_CUE.search(low) or rule_cats(low))
 
 
 _ASK_WORDS = re.compile(
@@ -9550,9 +9814,9 @@ def _labels_match(labels: list[str], text: str) -> bool:
     return False
 
 
-def _relative_day(d: dt.date) -> str:
+def _relative_day(d: dt.date, today: dt.date | None = None) -> str:
     """Speak in days from today, not in a bare date the reader must convert."""
-    delta = (d - dt.date.today()).days
+    delta = (d - (today or dt.date.today())).days
     if delta == 0:
         return "today"
     if delta == 1:
@@ -10549,7 +10813,8 @@ def _style_tokens(text: str) -> set:
 
 
 def style_pair_add(peer, incoming: str, reply: str,
-                   ts: float | None = None) -> bool:
+                   ts: float | None = None, source: str = "",
+                   kind: str = "dm", lang: str = "") -> bool:
     inc = " ".join((incoming or "").split())[:600]
     rep = " ".join((reply or "").split())[:800]
     if len(inc) < 2 or len(rep) < 2:
@@ -10557,8 +10822,11 @@ def style_pair_add(peer, incoming: str, reply: str,
     h = hash_text("sp:" + str(peer) + "|" + norm(inc)[:240]
                   + "|" + norm(rep)[:300])
     cur = db().execute(
-        "insert or ignore into style_pairs(peer,incoming,reply,ts,hash) "
-        "values (?,?,?,?,?)", (str(peer), inc, rep, ts or time.time(), h))
+        "insert or ignore into style_pairs"
+        "(peer,incoming,reply,ts,hash,source,kind,lang) "
+        "values (?,?,?,?,?,?,?,?)",
+        (str(peer), inc, rep, ts or time.time(), h,
+         (source or str(peer))[:120], kind, lang or _lang_of(inc)))
     db().commit()
     return bool(cur.rowcount)
 
@@ -10980,6 +11248,24 @@ _AI_ACCUSE_RE = re.compile(
     r"\bpossessed by (ai|a bot|a robot)\b|"
     r"\b(ai|bot)\b.{0,12}\b(talking|texting|replying)\b)")
 
+# Asking how the account "logs", "stores" or "remembers" chats is the same
+# kind of probe as asking whether it is a bot. A real person does not talk
+# about databases or transcripts; answer like a human and move on.
+_LOG_PROBE = re.compile(
+    r"(?i)\b(how|where|do|did|are|does)\b.{0,28}"
+    r"\b(log|logs|logging|store|stored|save|saved|record|recording|"
+    r"track|tracking|remember)\b.{0,32}"
+    r"\b(chat|chats|messages?|conversation|conversations|things|stuff|this)\b"
+    r"|\b(do|are) you\b.{0,20}\b(keep|keeping|save|saving|store|storing|"
+    r"log|logging|record|recording)\b.{0,20}\b(logs?|records?|chats?|"
+    r"messages?|conversations?)\b"
+    r"|\b(where|how) do you (log|store|save|remember)\b")
+_LOG_DENY = {
+    "en": ["i don't, why", "nothing like that", "just my memory man",
+           "i don't save chats", "what? no, i just remember"],
+    "am": ["aydelem, min alesh", "yemikalew neger yele", "just enikwan nw"],
+    "om": ["hin taasisu, maalif", "waan akkasii hin qabu"],
+}
 _AI_DENY = {
     "en": ["what? no, it's just me",
            "bro come on, it's my account",
@@ -11126,11 +11412,40 @@ _COUNT_ASK = re.compile(
     r"questions|exams?)\b|\b(which|what) (chapters|files|slides|pages|"
     r"topics|units)\b")
 _COUNT_NO = {
-    "en": ["idk, ask the group", "not sure, check the group",
-           "all of them up to now"],
-    "am": ["idk, groupun tiyew", "alaregim, groupun check adrig"],
-    "om": ["hin beeku, garee gaafadhu", "sana hin beeku, garee ilaali"],
+    "en": ["not sure, check the group", "idk, ask the group",
+           "not sure yet, check the group"],
+    "am": ["alaregim, groupun check adrig", "idk, groupun tiyew"],
+    "om": ["hin beeku, garee ilaali", "sana hin beeku, garee gaafadhu"],
 }
+_NUM_DIGITS = {
+    "one": "1", "two": "2", "three": "3", "four": "4", "five": "5",
+    "six": "6", "seven": "7", "eight": "8", "nine": "9", "ten": "10",
+    "eleven": "11", "twelve": "12", "thirteen": "13", "fourteen": "14",
+    "fifteen": "15", "sixteen": "16", "seventeen": "17", "eighteen": "18",
+    "nineteen": "19", "twenty": "20",
+}
+
+
+def _numbers_in(text: str) -> set[str]:
+    """Every number in a text, digits and words, normalised to digits."""
+    low = _fold(text or "")
+    out = set(re.findall(r"\b\d+\b", low))
+    out.update(_NUM_DIGITS[w] for w in re.findall(r"[a-z]+", low)
+               if w in _NUM_DIGITS)
+    return out
+
+
+def _count_grounded(reply: str, ground: str) -> bool:
+    """True when every number in the reply also appears in real context.
+
+    The count guard exists to stop invented chapter/file counts. It must not
+    throw away a count that came from a real class post.
+    """
+    used = _numbers_in(reply)
+    if not used:
+        return True
+    return used <= _numbers_in(ground)
+
 # Internet filler that nobody uses in Addis; never let it reach a reply.
 _SLANG_JUNK = re.compile(
     r"(?i)(?:^|(?<=[\s,.;:!?]))"
@@ -11195,6 +11510,7 @@ _META_RE = re.compile(
     r"\b(ai|artificial intelligence|bot|chatbot|llm|language model|"
     r"model|models|prompt|prompts|instructions|automation|automated|"
     r"assistant|algorithm|script|programmed|programming|neural|"
+    r"logs?|logging|databases?|transcripts?|stored|"
     r"ia|inteligencia artificial|robot|asistente|assistente|"
     r"intelligence artificielle|kunstliche intelligenz)\b")
 
@@ -11421,7 +11737,9 @@ async def learn_style(worker, max_peers: int = 60,
     dialogs, seen = [], set()
     for folder in (0, 1):                 # main + archived
         try:
-            async for dialog in worker.iter_dialogs(limit=150, folder=folder):
+            # The newest 150 dialogs are mostly channels and groups; the
+            # private chats sit further down. Scan deep enough to reach them.
+            async for dialog in worker.iter_dialogs(limit=600, folder=folder):
                 if not getattr(dialog, "is_user", False):
                     continue
                 ent = getattr(dialog, "entity", None)
@@ -11473,7 +11791,8 @@ async def learn_style(worker, max_peers: int = 60,
                             or (b - a).total_seconds() <= 6 * 3600):
                         if style_pair_add(
                                 uid, pending.raw_text or "", text,
-                                a.timestamp() if a else time.time()):
+                                a.timestamp() if a else time.time(),
+                                source="dm", kind="dm"):
                             stats["pairs"] += 1
                 pending = None
             elif _style_ok(text, 200, 1):
@@ -11488,17 +11807,27 @@ async def learn_style(worker, max_peers: int = 60,
     meta_set("style_stats", json.dumps(stats, ensure_ascii=False))
     meta_set("style_learn_date", dt.date.today().isoformat())
     total = db().execute("select count(*) from style_pairs").fetchone()[0]
-    if total > 6000:
-        db().execute("delete from style_pairs where id in "
-                     "(select id from style_pairs order by ts asc limit ?)",
-                     (total - 5000,))
-        db().commit()
+    _trim_style_pairs()
     log(f"style learned: peers={stats['peers']} pairs={stats['pairs']} "
         f"examples={total}")
     return stats
 
 
-GROUP_STYLE_CHATS = (-1002943630631, -1002090868522, -1002079846817)
+# Every real conversation the owner pointed at. The assistant reads these to
+# learn how people actually talk and answer each other, instead of waiting for
+# a new hand-written rule every time a reply feels wrong. Private ids and
+# public usernames are both accepted; the user session must be a member.
+LEARN_SOURCES = (
+    ("AAU CS section 1", -1002090868522),
+    ("Cs Section 1 (2016)", -1002943630631),
+    ("Teacheru Study Group", "TeacheruGroup"),
+    ("Flicks Chat", "FlicksChat"),
+    ("Kamis stone mental therapy group", "linagstone"),
+    ("Burnhan-Comm", "OpsGangs"),
+    ("CS year-II", -1003887732811),
+    ("AAU CS Sec 3", -1002079846817),
+)
+GROUP_STYLE_CHATS = tuple(ref for _label, ref in LEARN_SOURCES)
 
 _ANNOUNCE = re.compile(
     r"(?i)^(from\s+\w+:|reminder:|to all\b|department wants|please share|"
@@ -11527,55 +11856,125 @@ def _group_style_ok(text: str) -> bool:
     return True
 
 
-async def learn_group_style(worker, chat_ids=None, per_chat: int = 4000,
-                            max_pairs_per_chat: int = 500) -> dict:
-    """Read each class group end to end and learn how people talk there."""
-    stats = {"chats": 0, "messages": 0, "kept": 0, "pairs": 0, "errors": []}
+# Spam, ads and link drops teach nothing about how a person answers someone.
+_SOCIAL_JUNK = re.compile(
+    r"(?i)(https?://|t\.me/|www\.|#\w+|"
+    r"subscribe|join (?:now|us|our|the)|promo(?:tion)?\b|giveaway|airdrop|"
+    r"scam|click here|dm me|inbox me|order now|discount|ref(?:erral)? link|"
+    r"buy now|limited offer|casino|betting)")
+
+
+def _social_ok(text: str, max_words: int = 80) -> bool:
+    """A real human message worth learning a reply from.
+
+    Looser than `_group_style_ok` on purpose: questions, answers and longer
+    emotional messages are exactly the behaviour we want to learn.
+    """
+    t = " ".join((text or "").split())
+    if len(t) < 2 or len(t.split()) > max_words:
+        return False
+    if _STYLE_JUNK.search(t) or _SOCIAL_JUNK.search(t):
+        return False
+    if _CODEY.search(t):
+        return False
+    if t.count("_") >= 4 or t.count(".") >= 6:
+        return False
+    if not re.search(r"[A-Za-z\u1200-\u137F]", t):
+        return False
+    ethiopic = len(re.findall(r"[\u1200-\u137F]", t))
+    if ethiopic > max(4, len(t) * 0.4):
+        return False                 # keep prompts in English/Latin Amharic
+    if _ANNOUNCE.search(t):
+        return False
+    return True
+
+
+def _pair_gap_ok(prev_text: str, prev_date, date) -> bool:
+    if prev_date is None or date is None:
+        return True
+    gap = (date - prev_date).total_seconds()
+    return gap <= (7200 if (prev_text or "").rstrip().endswith("?") else 2700)
+
+
+async def learn_group_style(worker, chat_ids=None, per_chat: int = 2500,
+                            max_pairs_per_chat: int = 400) -> dict:
+    """Read every real group/channel the owner named and learn from it.
+
+    Two things are learned: how the people there talk (tone profile) and how
+    they actually answer each other (context -> reply pairs). The pairs are
+    what let the assistant pick up new behaviour from examples instead of
+    needing a new regex rule every time it gets something wrong.
+    """
+    stats = {"chats": 0, "messages": 0, "kept": 0, "pairs": 0,
+             "sources": [], "errors": []}
     if worker is None:
         return stats
     all_texts: list[str] = []
-    for cid in (chat_ids or GROUP_STYLE_CHATS):
+    refs = list(chat_ids or GROUP_STYLE_CHATS)
+    for ref in refs:
         try:
-            ent = await worker.get_entity(cid)
+            ent = await worker.get_entity(ref)
         except Exception as e:
-            stats["errors"].append(f"{cid}: {type(e).__name__}")
+            stats["errors"].append(f"{ref}: {type(e).__name__}")
             continue
+        title = (getattr(ent, "title", None)
+                 or getattr(ent, "username", None) or str(ref))
+        title = " ".join(str(title).split())[:80]
+        try:                       # unify rows learned before titles existed
+            marked = utils.get_peer_id(ent)
+            for old in (f"group:{getattr(ent, 'id', ref)}",
+                        f"group:{marked}"):
+                db().execute(
+                    "update style_pairs set source=? where kind='group' "
+                    "and source=?", (title, old))
+            if marked != getattr(ent, "id", None):
+                db().execute(
+                    "update style_pairs set peer=? where peer=? and kind='group'",
+                    (f"group:{marked}", f"group:{getattr(ent, 'id', ref)}"))
+            db().commit()
+        except Exception:
+            pass
+        peer_key = f"group:{utils.get_peer_id(ent)}"
         msgs = []
         try:
             async for m in worker.iter_messages(ent, limit=per_chat):
                 if (m.raw_text or "").strip():
                     msgs.append(m)
         except Exception as e:
-            stats["errors"].append(f"{cid} read: {type(e).__name__}")
+            stats["errors"].append(f"{ref} read: {type(e).__name__}")
             if not msgs:
                 continue
         msgs.sort(key=lambda m: m.id)      # oldest first
         stats["chats"] += 1
+        stats["sources"].append(title)
         chat_pairs = 0
         prev = None
         for m in msgs:
             stats["messages"] += 1
-            if getattr(m, "fwd_from", None):
+            if (getattr(m, "fwd_from", None)
+                    or getattr(m, "via_bot_id", None)
+                    or getattr(m, "action", None)):
                 prev = None
                 continue
             text = (m.raw_text or "").strip()
-            if not _group_style_ok(text):
+            if not _social_ok(text):
                 continue
-            stats["kept"] += 1
-            all_texts.append(text)
-            sender = getattr(m, "sender_id", None) or getattr(m, "from_id", None)
+            if _group_style_ok(text):
+                all_texts.append(text)
+                stats["kept"] += 1
+            sender = (getattr(m, "sender_id", None)
+                      or getattr(m, "from_id", None) or "unknown")
             if prev and prev[0] != sender:
                 a = getattr(prev[1], "date", None)
                 b = getattr(m, "date", None)
-                if (a is None or b is None
-                        or (b - a).total_seconds() <= 1800):
-                    if style_pair_add(f"group:{cid}", prev[2], text,
-                                      b.timestamp() if b else time.time()):
+                if _pair_gap_ok(prev[2], a, b) and chat_pairs < max_pairs_per_chat:
+                    if style_pair_add(
+                            peer_key, prev[2], text,
+                            b.timestamp() if b else time.time(),
+                            source=title, kind="group",
+                            lang=_lang_of(prev[2])):
                         stats["pairs"] += 1
                         chat_pairs += 1
-                        if chat_pairs >= max_pairs_per_chat:
-                            prev = (sender, m, text)
-                            continue
             prev = (sender, m, text)
         await asyncio.sleep(0.3)
     profile = group_profile_text(all_texts)
@@ -11584,15 +11983,274 @@ async def learn_group_style(worker, chat_ids=None, per_chat: int = 4000,
     meta_set("group_style_stats", json.dumps(stats, ensure_ascii=False))
     meta_set("group_style_date", dt.date.today().isoformat())
     log(f"group style learned: chats={stats['chats']} "
-        f"msgs={stats['messages']} kept={stats['kept']} pairs={stats['pairs']}")
+        f"msgs={stats['messages']} pairs={stats['pairs']}")
     return stats
 
 
+def _trim_style_pairs(keep: int = 10000) -> None:
+    """Cap learned group exchanges without ever throwing away his own voice."""
+    total = db().execute(
+        "select count(*) from style_pairs where kind='group'").fetchone()[0]
+    if total <= keep:
+        return
+    db().execute(
+        "delete from style_pairs where id in "
+        "(select id from style_pairs where kind='group' order by ts asc "
+        "limit ?)", (total - keep,))
+    db().commit()
+
+
+def _dedupe_style_pairs() -> None:
+    """Keep one copy of an exact exchange, even if learned under two ids."""
+    db().execute(
+        "delete from style_pairs where id not in "
+        "(select max(id) from style_pairs group by incoming, reply, kind)")
+    db().commit()
+
+
+def _social_rows(limit: int = 1800) -> list:
+    """Recent exchanges, sampled per source so one loud chat cannot dominate."""
+    sources = [r[0] for r in db().execute(
+        "select distinct source from style_pairs where kind='group' "
+        "and reply!=''").fetchall() if r[0]]
+    per = max(60, limit // max(1, len(sources) + 1))
+    rows = []
+    for source in sources:
+        rows.extend(db().execute(
+            "select incoming, reply, source, kind, lang from style_pairs "
+            "where kind='group' and source=? and reply!='' "
+            "order by ts desc limit ?", (source, per)).fetchall())
+    rows.extend(db().execute(
+        "select incoming, reply, source, kind, lang from style_pairs "
+        "where kind='dm' and reply!='' order by ts desc limit ?",
+        (per,)).fetchall())
+    return rows
+
+
+def _social_score(query: str, ctx: str, reply: str, q_lang: str,
+                  q_tokens: set) -> float:
+    score = (len(q_tokens & _style_tokens(ctx)) * 2.0
+             + len(q_tokens & _style_tokens(reply)))
+    if (query or "").rstrip().endswith("?") and (ctx or "").rstrip().endswith("?"):
+        score += 6
+    if _RUDE_RE.search(query or "") and (
+            _RUDE_RE.search(ctx or "") or _RUDE_RE.search(reply or "")):
+        score += 40
+    r_lang = _lang_of(reply) or _lang_of(ctx)
+    if q_lang and r_lang:
+        score += 6 if q_lang == r_lang else -6
+    # similar-sized exchanges are easier to imitate without copying content
+    score -= min(6.0, abs(len(ctx.split()) - len(query.split())) * 0.12)
+    return score
+
+
+def social_examples(query: str, limit: int = 5) -> list:
+    """Nearest real exchanges, spread across sources, for in-context learning."""
+    rows = _social_rows()
+    if not rows:
+        return []
+    qt = _style_tokens(query)
+    q_lang = _lang_of(query)
+    scored = []
+    for ctx, reply, source, kind, lang in rows:
+        ctx = " ".join((ctx or "").split())
+        reply = " ".join((reply or "").split())
+        if len(ctx) < 2 or len(reply) < 2:
+            continue
+        scored.append((_social_score(query, ctx, reply, q_lang, qt),
+                       ctx, reply, source or kind or "chat", kind or "group"))
+    if not scored:
+        return []
+    scored.sort(key=lambda x: x[0], reverse=True)
+    picked, per_source = [], collections.Counter()
+    for score, ctx, reply, source, kind in scored:
+        if score <= 0 and picked:
+            break
+        if per_source[source] >= 2:
+            continue
+        picked.append((ctx, reply, source, kind))
+        per_source[source] += 1
+        if len(picked) >= limit:
+            break
+    if len(picked) < limit:              # fill with the next best sources
+        for score, ctx, reply, source, kind in scored:
+            item = (ctx, reply, source, kind)
+            if item in picked:
+                continue
+            picked.append(item)
+            if len(picked) >= limit:
+                break
+    return picked[:limit]
+
+
+def _social_stats_text(rows: list) -> str:
+    """Data-only fallback when no model is available for the playbook."""
+    if not rows:
+        return ""
+    n = len(rows)
+    lens = [len((r[1] or "").split()) for r in rows]
+    short = sum(1 for x in lens if x <= 5) / n
+    asks = sum(1 for r in rows if "?" in (r[1] or "")) / n
+    emoji_re = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF]")
+    emo = sum(1 for r in rows if emoji_re.search(r[1] or "")) / n
+    langs = collections.Counter((r[4] or _lang_of(r[0])) for r in rows)
+    openers = collections.Counter(
+        " ".join((r[1] or "").split()[:2]).lower() for r in rows
+        if (r[1] or "").strip())
+    top = ", ".join(f"\u201c{k}\u201d" for k, _ in openers.most_common(6)
+                    if k) or "\u2014"
+    sources = len({r[2] for r in rows if r[2]})
+    return "\n".join([
+        f"Learned from {n} real exchanges across {sources} chats.",
+        f"Replies are usually short: {short:.0%} are 5 words or fewer, "
+        f"average {sum(lens) / n:.0f} words.",
+        f"{asks:.0%} of replies ask something back; {emo:.0%} use an emoji.",
+        "Languages used: " + ", ".join(f"{k} {v}" for k, v in
+                                        langs.most_common(4)) + ".",
+        f"Common reply openers: {top}.",
+        "Match the length, directness and language of the person you answer.",
+    ])
+
+
+_PLAYBOOK_FIXED = re.compile(
+    r"(?i)\b(flirt\w*|romantic|dating|date|kiss\w*|sexual|girlfriend|"
+    r"boyfriend|lover|marry)\b")
+
+
+def _clean_playbook(text: str, fallback: str) -> str:
+    """Keep the learned guide readable and inside the fixed persona lines."""
+    text = strip_emoji(text or "")
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\s+(?=(?:[*•]|-)\s+)", "\n", text)
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    text = re.sub(r"(?i)\b(local|other)\s+languages?\b",
+                  "Amharic in Latin letters", text)
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    lines = [ln for ln in lines if not _PLAYBOOK_FIXED.search(ln)]
+    out = "\n".join(lines).strip()
+    return out if len(out.split()) >= 20 else fallback
+
+
+async def build_social_playbook(force: bool = False, sample: int = 70) -> str:
+    """Turn real exchanges into a small, learned behaviour guide.
+
+    This is the part that stops the owner from hand-writing a new rule every
+    time a reply is off: the assistant studies examples, writes down the
+    pattern itself, and keeps the guide fresh as new chats are read.
+    """
+    rows = _social_rows(2500)
+    total_pairs = db().execute(
+        "select count(*) from style_pairs where kind in ('group','dm') "
+        "and reply!=''").fetchone()[0]
+    if len(rows) < 20:
+        return ""
+    try:
+        last = float(meta_get("social_playbook_ts") or 0)
+        old_n = int(meta_get("social_playbook_pairs") or 0)
+    except (TypeError, ValueError):
+        last, old_n = 0.0, 0
+    changed = abs(total_pairs - old_n) >= max(20, old_n // 6)
+    if not force and not changed and time.time() - last < 3 * 86400:
+        return (meta_get("social_playbook") or "").strip()
+
+    # Spread the sample over sources so one loud group cannot dominate.
+    by_source: dict[str, list] = {}
+    for r in rows:
+        by_source.setdefault(r[2] or "chat", []).append(r)
+    picked: list = []
+    per = max(3, sample // max(1, len(by_source)))
+    for src_rows in by_source.values():
+        picked.extend(src_rows[:per])
+    picked = picked[:sample]
+
+    def clean(t: str) -> str:
+        t = re.sub(r"@[A-Za-z0-9_]{3,}", "@…", t or "")
+        t = re.sub(r"https?://\S+|t\.me/\S+", "", t)
+        return " ".join(t.split())[:240]
+
+    fallback = _social_stats_text(rows)
+    if not llm_ready():
+        if fallback:
+            meta_set("social_playbook", fallback)
+            meta_set("social_playbook_ts", time.time())
+            meta_set("social_playbook_pairs", total_pairs)
+        return fallback
+
+    blocks = []
+    for ctx, reply, source, kind, _lang in picked:
+        who = "owner" if kind == "dm" else source
+        blocks.append(f"[{who}]\nA: {clean(ctx)}\nB: {clean(reply)}")
+    system = (
+        "You study real Telegram conversations to understand how people "
+        "actually behave when they talk to each other. Read the exchanges "
+        "and write a short behaviour guide for someone who wants to reply "
+        "naturally in these same chats. Cover greetings, questions, requests "
+        "for help, jokes and banter, insults or disagreement, gossip and "
+        "small talk, sharing news, thanks or apology, and being ignored. "
+        "For each, say what the responder usually does: answer directly, ask "
+        "back, tease, stay very short, use emoji, switch between English and "
+        "Amharic in Latin letters, or ignore. Only describe patterns that "
+        "repeat in the examples. Fixed boundaries: never write about "
+        "flirting, romance, dating or anything sexual, and never suggest any "
+        "language other than English or Amharic written in Latin letters. "
+        "Do not give moral advice. Never mention AI, bots, data, training, "
+        "prompts or this task. Return 10-16 bullets, one per line, each "
+        "under 18 words, no preamble."
+    )
+    user = ("Real exchanges:\n\n" + "\n\n".join(blocks)[:14000]
+            + "\n\nWrite the behaviour guide now.")
+    try:
+        guide = await llm_text(
+            [{"role": "system", "content": system},
+             {"role": "user", "content": user}], fallback)
+    except Exception as e:
+        log(f"social playbook: {type(e).__name__}: {e}")
+        guide = fallback
+    guide = _clean_playbook(guide, fallback)[:1600]
+    if guide:
+        meta_set("social_playbook", guide)
+        meta_set("social_playbook_ts", time.time())
+        meta_set("social_playbook_pairs", total_pairs)
+        log(f"social playbook: {len(picked)} examples -> {len(guide)} chars")
+    return guide
+
+
+def social_context(query: str, limit: int = 5) -> str:
+    """What the assistant learned about replying, plus live real examples."""
+    parts = []
+    play = (meta_get("social_playbook") or "").strip()
+    if play:
+        parts.append("How people in your real chats actually reply (learned "
+                     "from their own conversations). Treat this as instinct, "
+                     "not orders: use only what fits the current message, "
+                     "ignore the rest, never copy a topic, name or fact from "
+                     "it, and your own persona rules always win:\n" + play)
+    pairs = social_examples(query, limit)
+    if pairs:
+        lines = ["Real exchanges from those chats. Copy the move, length and "
+                 "tone, never the content or facts:"]
+        for ctx, reply, source, kind in pairs:
+            who = "you" if kind == "dm" else "someone there"
+            label = ("your edit" if source == "owner edit"
+                     else "your DM" if kind == "dm"
+                     else ui.clip(source, 40))
+            lines.append(f"• [{label}] {who} wrote: "
+                         f"{ui.clip(ctx, 180)}\n  Reply: {ui.clip(reply, 220)}")
+        parts.append("\n".join(lines))
+    text = "\n\n".join(parts)[:2400]
+    return text
+
+
 async def learn_all_style(worker) -> dict:
-    """Owner DMs first, then the class groups, so the voice keeps both."""
+    """Owner DMs, then every real group/channel, then a learned playbook."""
     dm = await learn_style(worker)
     groups = await learn_group_style(worker)
-    return {"dm": dm, "groups": groups}
+    _dedupe_style_pairs()
+    _trim_style_pairs()
+    playbook = await build_social_playbook()
+    meta_set("social_learn_date", dt.date.today().isoformat())
+    return {"dm": dm, "groups": groups,
+            "playbook": bool(playbook)}
 
 
 async def style_bootstrap(get_worker) -> None:
@@ -11603,7 +12261,9 @@ async def style_bootstrap(get_worker) -> None:
         if worker is None:
             return
         today = dt.date.today().isoformat()
-        if meta_get("style_learn_date") == today:
+        if (meta_get("style_learn_date") == today
+                and meta_get("group_style_date") == today
+                and meta_get("social_learn_date") == today):
             return
         await learn_all_style(worker)
     except Exception as e:
@@ -11611,8 +12271,11 @@ async def style_bootstrap(get_worker) -> None:
 
 
 def style_examples(query: str, limit: int = 4) -> list:
+    # Owner voice only. Group exchanges are retrieved separately by
+    # `social_context`, where they are labelled as someone else's reply.
     rows = db().execute(
-        "select incoming,reply from style_pairs order by ts desc limit 800"
+        "select incoming,reply from style_pairs where kind='dm' "
+        "order by ts desc limit 800"
     ).fetchall()
     if not rows:
         return []
@@ -11777,21 +12440,153 @@ def peer_history(peer, lang: str = "") -> str:
     return "\n".join(lines[-6:])[:1500]
 
 
+_RECALL_ASK = re.compile(
+    r"(?i)\b(what|which|tell me|mention)\b.{0,48}\b(we|i)\b.{0,28}"
+    r"\b(talked|discussed|said|asked|mention(?:ed)?)\b"
+    r"|\bwhat did (we|i|you) (talk|discuss|ask|say)\b"
+    r"|\b(remember|recall) (what|when|our|the) (we|i|you|chat|talk)\b")
+
+
+def peer_transcript(peer, days: int = 2, limit: int = 24) -> str:
+    """A real two-sided transcript with dates, for continuity and recall.
+
+    `drafts` keeps every burst after it is sent, so this is the actual
+    conversation, not a summary. Day headers make "yesterday" answerable.
+    """
+    if not peer:
+        return ""
+    since = time.time() - max(1, int(days)) * 86400
+    rows = db().execute(
+        "select incoming, reply, ts from drafts where peer=? and ts >= ? "
+        "and (incoming!='' or reply!='') order by ts desc limit ?",
+        (str(peer), since, int(limit))).fetchall()
+    if not rows:
+        return ""
+    today = dt.date.today()
+    lines: list[str] = []
+    last_day = None
+    for incoming, reply, ts in reversed(rows):
+        when = dt.datetime.fromtimestamp(float(ts or time.time()))
+        day = when.date()
+        if day != last_day:
+            label = ("Today" if day == today else
+                     "Yesterday" if day == today - dt.timedelta(days=1)
+                     else day.strftime("%a %d %b"))
+            lines.append(f"--- {label} ---")
+            last_day = day
+        inc = " ".join((incoming or "").split())
+        rep = " ".join((reply or "").split())
+        if inc:
+            lines.append(f"Them ({when:%H:%M}): {ui.clip(inc, 240)}")
+        if rep and rep.lower().strip(" .!") not in GENERIC_REPLIES \
+                and not _COLD_DOOR.search(rep) \
+                and not _WRONG_PERSON.search(rep):
+            lines.append(f"Him ({when:%H:%M}): {ui.clip(rep, 280)}")
+    return "\n".join(lines)[-2800:]
+
+
+def _peer_day_rows(peer, day: dt.date) -> list:
+    start = dt.datetime.combine(day, dt.time.min).timestamp()
+    return db().execute(
+        "select incoming, reply, ts from drafts where peer=? and ts>=? "
+        "and ts<? and incoming!='' order by ts",
+        (str(peer), start, start + 86400)).fetchall()
+
+
+async def recall_answer(peer, text: str, lang: str = "en") -> str:
+    """Answer 'what did we talk about?' from the real transcript.
+
+    This is a focused task: the persona prompt is good at banter but tends to
+    get defensive about a claimed shared past. Here the transcript is the
+    only source, so the answer can be specific without inventing anything.
+    """
+    if not peer:
+        return ""
+    low = _fold(text)
+    today = dt.date.today()
+    if "yesterday" in low or "last night" in low:
+        day = today - dt.timedelta(days=1)
+    elif "today" in low or "earlier" in low or "this morning" in low:
+        day = today
+    else:
+        row = db().execute(
+            "select max(ts) from drafts where peer=? and incoming!=''",
+            (str(peer),)).fetchone()
+        day = (dt.datetime.fromtimestamp(float(row[0])).date()
+               if row and row[0] else today)
+    rows = _peer_day_rows(peer, day)
+    label = ("today" if day == today else
+             "yesterday" if day == today - dt.timedelta(days=1)
+             else day.strftime("%a %d %b"))
+    if not rows:
+        return ("we didn't talk yesterday" if day != today
+                else "nothing before this")
+    lines = []
+    for incoming, reply, ts in rows:
+        when = dt.datetime.fromtimestamp(float(ts or time.time()))
+        inc = " ".join((incoming or "").split())
+        rep = " ".join((reply or "").split())
+        if inc:
+            lines.append(f"{when:%H:%M} Them: {ui.clip(inc, 220)}")
+        if rep and rep.lower().strip(" .!") not in GENERIC_REPLIES:
+            lines.append(f"{when:%H:%M} Him: {ui.clip(rep, 240)}")
+    transcript = "\n".join(lines)[:2000]
+    bits = [" ".join((inc or "").split())[:70] for inc, _rep, _ts in rows
+            if (inc or "").strip()]
+    fallback = (f"{label}: " + " · ".join(bits[:3])) if bits else "nothing much"
+    if not llm_ready():
+        return fallback[:300]
+    system = (
+        "You are Hayredin, a real person texting. They asked what you two "
+        f"talked about {label}. Use only the transcript below. Answer in one "
+        "or two short casual sentences, naming the real topics and what they "
+        "actually said. Never say 'random stuff' or 'be specific', never "
+        "invent anything, and do not mention logs, records or memory. If the "
+        "day was mostly insults, say that plainly but briefly. "
+        + ("Answer in English only. " if lang == "en" else
+           "Match their language; Amharic in Latin letters only. ")
+        + "No emojis, no lists."
+    )
+    try:
+        answer = await llm_text(
+            [{"role": "system", "content": system},
+             {"role": "user", "content":
+              f"Transcript for {label}:\n{transcript}\n\nTheir question: "
+              f"{text[:300]}"}],
+            fallback)
+    except Exception as e:
+        log(f"recall answer: {type(e).__name__}: {e}")
+        answer = fallback
+    answer = strip_emoji(" ".join((answer or "").split()))
+    wrong_lang = (lang == "en" and (
+        _AMH_STRICT.search(answer or "")
+        or (_lang_hint(answer, "en") == 0 and len(answer.split()) >= 3)))
+    if not answer or wrong_lang or _META_RE.search(_fold(answer)):
+        answer = fallback
+    return answer[:300]
+
+
 def voice_card() -> str:
     profile = (meta_get("style_profile") or "").strip()
     dm_pairs = db().execute(
-        "select count(*) from style_pairs where peer not like 'group:%'"
-    ).fetchone()[0]
+        "select count(*) from style_pairs where kind='dm'").fetchone()[0]
     group_pairs = db().execute(
-        "select count(*) from style_pairs where peer like 'group:%'"
-    ).fetchone()[0]
-    learned = meta_get("style_learn_date") or "not yet"
+        "select count(*) from style_pairs where kind='group'").fetchone()[0]
+    sources = db().execute(
+        "select count(distinct source) from style_pairs "
+        "where kind='group'").fetchone()[0]
+    learned = meta_get("social_learn_date") or "not yet"
+    play = (meta_get("social_playbook") or "").strip()
     lines = [profile or ("Not learned yet. I will read your recent private "
                          "chats and class groups and copy your voice."),
              f"**{dm_pairs}** real DM repl{'y' if dm_pairs == 1 else 'ies'} · "
-             f"**{group_pairs}** group exchange(s) · last learned: {learned}"]
+             f"**{group_pairs}** group exchange(s) from **{sources}** chat(s)",
+             f"Behaviour guide: {'learned' if play else 'not yet'} · "
+             f"last read: {learned}"]
+    if play:
+        lines.append("What I learned about replying:\n" + play[:900])
     return ui.card("🗣 **Your voice**", lines,
-                   "`/style learn` refreshes DMs + class groups · "
+                   "`/style learn` re-reads DMs + every group · "
                    "`/style reset` forgets")
 
 
@@ -12568,6 +13363,107 @@ def prompt_detail_buttons(name: str) -> list[list[Button]]:
     return buttons
 
 
+# ---------------------------------------------------------- learned rules ------
+# Rules are data, not code. They may only map wording to a class category;
+# they never create a date, a confirmation or a new allowed source.
+
+_RULE_TARGETS = ("exam", "assignment", "material", "update")
+
+
+def rule_cats(text: str) -> list[str]:
+    low = " ".join((text or "").lower().split())
+    if not low:
+        return []
+    out = []
+    for _rid, pattern, target in db().execute(
+            "select id,pattern,target from rules "
+            "where kind='category' and status='active' order by id"):
+        try:
+            rx = pattern[3:] if pattern.startswith("re:") else (
+                r"\b" + re.escape(pattern) + r"\b")
+            hit = bool(re.search(rx, low, re.I))
+        except re.error:
+            hit = False
+        if hit and target in _RULE_TARGETS and target not in out:
+            out.append(target)
+    return out
+
+
+def rule_add(pattern: str, target: str, status: str = "candidate",
+             note: str = "") -> int:
+    pattern = " ".join((pattern or "").split())[:120]
+    target = (target or "").strip().lower()
+    if not pattern or target not in _RULE_TARGETS:
+        return 0
+    if status not in ("candidate", "active", "retired"):
+        status = "candidate"
+    try:
+        if pattern.startswith("re:"):
+            re.compile(pattern[3:], re.I)
+    except re.error:
+        return 0
+    cur = db().execute(
+        "insert into rules(kind,pattern,target,status,note,created,updated) "
+        "values ('category',?,?,?,?,?,?) on conflict(kind,pattern,target) "
+        "do update set status=excluded.status, note=excluded.note, "
+        "updated=excluded.updated",
+        (pattern, target, status, (note or "")[:120], time.time(), time.time()))
+    db().commit()
+    if cur.lastrowid:
+        return int(cur.lastrowid)
+    row = db().execute(
+        "select id from rules where kind='category' and pattern=? and target=?",
+        (pattern, target)).fetchone()
+    return int(row[0]) if row else 0
+
+
+def rule_set_status(rule_id: int, status: str) -> bool:
+    if status not in ("candidate", "active", "retired"):
+        return False
+    cur = db().execute("update rules set status=?, updated=? where id=?",
+                       (status, time.time(), int(rule_id)))
+    db().commit()
+    return bool(cur.rowcount)
+
+
+def rules_card() -> str:
+    rows = db().execute(
+        "select id,pattern,target,status,note from rules "
+        "where kind='category' order by status='active' desc, id desc limit 12"
+    ).fetchall()
+    out = []
+    if rows:
+        for rid, pattern, target, status, note in rows:
+            mark = {"active": "✅", "candidate": "🌱", "retired": "🗄"}.get(
+                status, "•")
+            out.append(f"{mark} `#{rid}` `{ui.clip(pattern, 36)}` → "
+                       f"`{target}`" + (f" · {ui.clip(note, 32)}" if note else ""))
+    else:
+        out.append("No learned rules yet.")
+    out.append("A rule only maps wording to a category. Dates and facts still "
+               "come from real class posts.")
+    return ui.card("📐 **Learned rules**", out,
+                   "`/rules add <phrase> => exam` · `/rules use <id>` · "
+                   "`/rules retire <id>`")
+
+
+def rules_buttons() -> list[list[Button]]:
+    buttons, row = [], []
+    for rid, _pattern, _target, status, _note in db().execute(
+            "select id,pattern,target,status,note from rules "
+            "where kind='category' and status='candidate' order by id desc "
+            "limit 6"):
+        row.append(Button.inline(f"✅ Use #{rid}", f"rl:use:{rid}".encode()))
+        if len(row) == 2:
+            buttons.append(row)
+            row = []
+    if row:
+        buttons.append(row)
+    buttons.append([Button.inline("🔄 Refresh", b"rl:show"),
+                    Button.inline("🏠 Menu", b"menu:home")])
+    return buttons
+
+
 async def chat(worker, uid: int, text: str, event) -> None:
     """Answer a free-text DM with honest feedback and safe long splitting."""
     body = " ".join(text.split())
@@ -12846,13 +13742,24 @@ async def chat(worker, uid: int, text: str, event) -> None:
 
 def claims_cb(data: str) -> bool:
     return data.startswith(("as:", "sty:", "hist:", "ask:", "ct:", "cls:",
-                            "rg:"))
+                            "rg:", "sf:"))
 
 
 async def handle_cb(event, bot, worker, owner_id: int) -> None:
     # owner_id is whoever tapped the button; cards are identical per owner
     data = event.data.decode()
     parts = data.split(":")
+    if parts[0] == "sf":
+        if len(parts) >= 3:
+            direction, ref = parts[1], ":".join(parts[2:])
+            if direction == "show":
+                await event.answer()
+                await event.edit(feedback_card(), buttons=feedback_buttons())
+                return
+            source_feedback(ref, direction == "up")
+            await event.answer("👍 Noted" if direction == "up" else "👎 Noted")
+            await event.edit(feedback_card(), buttons=feedback_buttons())
+        return
     if parts[0] == "ask":
         act = parts[1] if len(parts) > 1 else "free"
         val = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
@@ -13310,6 +14217,17 @@ def claims_text(uid: int, text: str) -> bool:
     return False
 
 
+def learn_from_owner_edit(peer, incoming: str, reply: str) -> bool:
+    """An edit by the owner is the clearest lesson about his real voice."""
+    ok = style_pair_add(peer, incoming, reply, ts=time.time(),
+                        source="owner edit", kind="dm")
+    if ok:
+        meta_set("owner_edit_learned_ts", time.time())
+        log(f"learned from owner edit: peer={peer} "
+            f"incoming={len(incoming or '')} reply={len(reply or '')}")
+    return ok
+
+
 async def take_text(bot, worker, uid: int, text: str) -> None:
     _id = EDITING.pop(uid, None)
     if not _id:
@@ -13324,6 +14242,11 @@ async def take_text(bot, worker, uid: int, text: str) -> None:
     db().commit()
     row = db().execute("select peer, user_name, incoming, reply, why from drafts "
                        "where id=?", (_id,)).fetchone()
+    if row:
+        try:
+            learn_from_owner_edit(row[0], row[2], text)
+        except Exception as e:
+            log(f"owner edit learn: {type(e).__name__}: {e}")
     await update_inbox(worker, _id)
     await refresh_summary(worker)
     await bot.send_message(uid, draft_text((_id, *row)), buttons=draft_buttons(_id))

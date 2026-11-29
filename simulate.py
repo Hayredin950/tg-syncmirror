@@ -150,7 +150,7 @@ def test_dates() -> None:
         (dt.date(2026, 11, 28), "today"),
         (dt.date(2026, 10, 20), "about a month ago"),
     ]:
-        got = A._relative_day(day)
+        got = A._relative_day(day, today=dt.date(2026, 11, 28))
         check(f"_relative_day({day})", want in got, got)
 
 
@@ -276,6 +276,117 @@ async def test_buttons() -> None:
           (ev.text or "").splitlines()[0] if ev.text else "no text")
 
 
+async def test_dm_memory() -> None:
+    print("\n\033[1mdm memory and grounded answers\033[0m")
+    # A real class post says "Chapter [1-4]": that number must survive.
+    ground = "Wireless portion is Chapter [1-4]. Nothing in the lab is on it."
+    check("real chapter count is grounded",
+          A._count_grounded("chapter 1 to 4, lab stuff is not on it", ground))
+    check("word number is grounded", A._count_grounded("four chapters", ground))
+    check("invented count is still refused",
+          not A._count_grounded("seven chapters", ground))
+    check("number extraction normalises words",
+          A._numbers_in("four chapters, 1-4") >= {"4", "1"})
+    # Live phrasings that must reach the transcript answer.
+    for q in ("What we talked yesterday just tell me",
+              "What did i ask you earlier?",
+              "tell me what we talked about"):
+        check(f"recall question matched: {q[:28]}",
+              bool(A._RECALL_ASK.search(A._fold(q))))
+    check("rhetorical 'what are you talking about' is not recall",
+          not A._RECALL_ASK.search(A._fold("what are you talking about")))
+    # Probes that must never get a technical answer.
+    for q in ("How do you log things", "do you save our chats",
+              "where do you store messages"):
+        check(f"log probe matched: {q[:24]}", bool(A._LOG_PROBE.search(q)))
+    check("database/log talk is meta",
+          bool(A._META_RE.search("databases and code, not random conversations")))
+    # A real transcript with a yesterday/today split.
+    peer = "999000111"
+    now = time.time()
+    A.db().execute("delete from drafts where peer=?", (peer,))
+    for text, reply, ts in (
+            ("what files for wireless", "chapters 1 to 4", now - 26 * 3600),
+            ("how many chapters", "four", now - 25 * 3600),
+            ("and today", "we talked about exams", now - 3600)):
+        A.db().execute(
+            "insert into drafts(peer,user_name,incoming,reply,status,ts) "
+            "values (?,?,?,?,'sent',?)",
+            (peer, "Test", text, reply, ts))
+    A.db().commit()
+    transcript = A.peer_transcript(peer, 2, 24)
+    check("transcript has day headers",
+          "Yesterday" in transcript and "Today" in transcript, transcript[:40])
+    check("transcript keeps both sides",
+          "chapters 1 to 4" in transcript and "how many chapters" in transcript)
+    saved_ready = A.llm_ready
+    A.llm_ready = lambda: False
+    answer = await A.recall_answer(peer, "what did we talk about yesterday", "en")
+    A.llm_ready = saved_ready
+    check("recall fallback uses real messages",
+          "chapters" in answer.lower() or "wireless" in answer.lower(), answer)
+    check("recall fallback never says random stuff",
+          "random stuff" not in answer.lower(), answer)
+    A.llm_ready = lambda: False
+    A.db().execute("delete from drafts where peer=?", (peer,))
+    A.db().commit()
+
+
+async def test_learning() -> None:
+    print("\n\033[1mlearning from real conversations\033[0m")
+    tag = f"sim{int(time.time())}"
+    peer = f"test-{tag}"
+    check("social learning rejects links and ads",
+          not A._social_ok("join now https://spam.example/x"))
+    check("social learning keeps a real question",
+          A._social_ok("where is the wireless lab manual?"))
+    check("a question allows a longer reply gap",
+          A._pair_gap_ok("where is the lab manual?", None, None))
+    ctx = f"zorblax {tag} where is the wireless lab manual"
+    rep = f"it is on the group zorblax {tag}, chapter 2"
+    check("group exchange is stored",
+          A.style_pair_add(peer, ctx, rep, source="Test Group",
+                           kind="group", lang="en"))
+    owner_hits = A.style_examples("zorblax wireless lab manual", 8)
+    check("owner voice excludes group exchanges",
+          all(rep != r for _i, r in owner_hits), str(owner_hits[:1]))
+    hits = A.social_examples("zorblax where is the wireless lab manual", 10)
+    check("social retrieval finds the matching exchange",
+          any(rep == r for _c, r, _s, _k in hits), str(hits[:1]))
+    old_ready = A.llm_ready
+    A.llm_ready = lambda: False
+    try:
+        guide = await A.build_social_playbook(force=True, sample=20)
+    finally:
+        A.llm_ready = old_ready
+    check("behaviour guide is learned from exchanges",
+          bool(guide) and ("repl" in guide.lower() or "exchange" in guide.lower()),
+          (guide or "")[:90])
+    check("behaviour guide is stored", bool(A.meta_get("social_playbook")))
+    raw = ("* Greetings: answer with a short greeting and ask how they are.\n"
+           "* Questions: answer directly or ask one short question back.\n"
+           "* Flirting: use compliments and playful emojis to keep it fun.\n"
+           "* Help: send the file or say plainly what you could do.")
+    cleaned = A._clean_playbook(raw, "fallback guide with enough words to pass")
+    check("learned guide drops romance but keeps behaviour",
+          "flirt" not in cleaned.lower() and "greet" in cleaned.lower(),
+          cleaned[:90])
+    sc = A.social_context("zorblax where is the wireless lab manual", 8)
+    check("social context carries the learned guide",
+          "learned" in sc.lower() or "reply" in sc.lower(), sc[:90])
+    check("social context shows a real exchange", "zorblax" in sc.lower(),
+          sc[:120])
+    edit_rep = f"owner edit zorblax {tag} reply"
+    check("owner edit is stored", A.learn_from_owner_edit(peer, ctx, edit_rep))
+    owner_hits = A.style_examples("zorblax owner edit", 10)
+    check("owner edit becomes a voice example",
+          any(edit_rep == r for _i, r in owner_hits), str(owner_hits[:1]))
+    A.db().execute(
+        "delete from style_pairs where (source in ('Test Group','owner edit') "
+        "and (incoming like ? or reply like ?))", (f"%{tag}%", f"%{tag}%"))
+    A.db().commit()
+
+
 async def test_rag() -> None:
     print("\n\033[1mrag (live)\033[0m")
     engine = A.rag_engine()
@@ -311,6 +422,8 @@ async def main() -> int:
     test_routing()
     test_review()
     test_prompts()
+    await test_dm_memory()
+    await test_learning()
     await test_commands()
     await test_chat()
     await test_buttons()
