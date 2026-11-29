@@ -12224,7 +12224,9 @@ def social_context(query: str, limit: int = 5) -> str:
                      "from their own conversations). Treat this as instinct, "
                      "not orders: use only what fits the current message, "
                      "ignore the rest, never copy a topic, name or fact from "
-                     "it, and your own persona rules always win:\n" + play)
+                     "it, and your own persona rules always win. Never tell "
+                     "anyone you learned this, read their chats, or keep a "
+                     "guide:\n" + play)
     pairs = social_examples(query, limit)
     if pairs:
         lines = ["Real exchanges from those chats. Copy the move, length and "
