@@ -7489,6 +7489,13 @@ async def command(event, cmd: str, args: list[str]) -> bool:
                                          [Button.inline("🏠 Menu",
                                                         b"menu:home")]])
             return True
+        if sub in ("learned", "guide", "behaviour", "behavior", "sources"):
+            await event.respond(learned_card(),
+                                buttons=[[Button.inline("🎛 Settings",
+                                                        b"cmd:run:style")],
+                                         [Button.inline("🏠 Menu",
+                                                        b"menu:home")]])
+            return True
         if sub in ("settings", "ui", "tone"):
             await event.respond(style_card(), buttons=style_buttons())
             return True
@@ -12588,8 +12595,32 @@ def voice_card() -> str:
     if play:
         lines.append("What I learned about replying:\n" + play[:900])
     return ui.card("🗣 **Your voice**", lines,
+                   "`/style learned` shows the full guide · "
                    "`/style learn` re-reads DMs + every group · "
                    "`/style reset` forgets")
+
+
+def learned_card() -> str:
+    """The full behaviour guide plus where each piece came from."""
+    play = (meta_get("social_playbook") or "").strip()
+    rows = db().execute(
+        "select source,count(*) from style_pairs where kind='group' "
+        "group by source order by 2 desc").fetchall()
+    lines = [play or ("Nothing learned yet. Run `/style learn` and I will "
+                      "read the real chats.")]
+    if rows:
+        lines.append("**Where I learned it**")
+        lines.extend(f"• {ui.clip(src, 48)} — {n} exchange(s)"
+                     for src, n in rows[:12])
+    dm = db().execute(
+        "select count(*) from style_pairs where kind='dm'").fetchone()[0]
+    edits = db().execute(
+        "select count(*) from style_pairs where source='owner edit'"
+    ).fetchone()[0]
+    lines.append(f"**{dm}** private-chat example(s) · **{edits}** learned "
+                 "from your own draft edits")
+    return ui.card("📚 **What I learned**", lines,
+                   "`/style learn` refreshes · `/style reset` forgets")
 
 
 def memory_add(text: str) -> bool:

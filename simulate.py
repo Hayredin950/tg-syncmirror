@@ -363,6 +363,9 @@ async def test_learning() -> None:
           bool(guide) and ("repl" in guide.lower() or "exchange" in guide.lower()),
           (guide or "")[:90])
     check("behaviour guide is stored", bool(A.meta_get("social_playbook")))
+    A.meta_set("social_playbook", "* Test guide: answer short and direct.")
+    card = A.learned_card()
+    check("learned card shows the full guide", "Test guide" in card, card[:90])
     raw = ("* Greetings: answer with a short greeting and ask how they are.\n"
            "* Questions: answer directly or ask one short question back.\n"
            "* Flirting: use compliments and playful emojis to keep it fun.\n"
