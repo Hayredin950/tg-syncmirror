@@ -7470,7 +7470,8 @@ async def command(event, cmd: str, args: list[str]) -> bool:
                 await event.respond("No linked account yet — I need your "
                                     "session to read your chats.")
                 return True
-            asyncio.create_task(learn_all_style(WORKER[0]))
+            asyncio.create_task(
+                learn_and_report(event.client, event.sender_id))
             await event.respond("🗣 Reading your private chats and all the "
                                 "groups you gave me, learning how people "
                                 "there actually reply. I will report here.")
@@ -12262,6 +12263,33 @@ async def learn_all_style(worker) -> dict:
             "playbook": bool(playbook)}
 
 
+async def learn_and_report(bot, uid: int) -> None:
+    """Run a full learning pass, then show the owner what it picked up."""
+    worker = WORKER[0]
+    if worker is None:
+        return
+    try:
+        await learn_all_style(worker)
+    except Exception as e:
+        log(f"learn report: {type(e).__name__}: {e}")
+        if bot is not None:
+            try:
+                await bot.send_message(uid, "Learning hit a snag — the "
+                                            "chats are still there, try again.")
+            except Exception:
+                pass
+        return
+    if bot is None:
+        return
+    try:
+        await bot.send_message(
+            uid, learned_card(),
+            buttons=[[Button.inline("🔄 Learn again", b"sty:learn")],
+                     [Button.inline("🏠 Menu", b"menu:home")]])
+    except Exception as e:
+        log(f"learn report send: {type(e).__name__}: {e}")
+
+
 async def style_bootstrap(get_worker) -> None:
     """Learn the owner's voice once a day, in the background, without blocking."""
     await asyncio.sleep(20)
@@ -12775,6 +12803,8 @@ def style_buttons():
                        b"sty:e:some"),
          Button.inline(("• " if em == "none" else "") + "🚫 No emoji",
                        b"sty:e:none")],
+        [Button.inline("📚 What I learned", b"sty:learned"),
+         Button.inline("🔄 Learn now", b"sty:learn")],
         [Button.inline("🧠 Memory", b"sty:mem"),
          Button.inline("📥 Drafts", b"sty:drafts")],
         [Button.inline("📅 Today", b"hist:0"),
@@ -13840,6 +13870,16 @@ async def handle_cb(event, bot, worker, owner_id: int) -> None:
     if parts[0] == "sty":
         act = parts[1] if len(parts) > 1 else "show"
         val = parts[2] if len(parts) > 2 else ""
+        if act == "learned":
+            await event.answer()
+            await event.edit(learned_card(),
+                             buttons=[[Button.inline("⬅️ Back", b"sty:show")]])
+            return
+        if act == "learn":
+            await event.answer("Reading chats…")
+            asyncio.create_task(
+                learn_and_report(event.client, event.sender_id))
+            return
         if act == "drafts":
             await event.answer()
             await event.edit(drafts_card(), buttons=drafts_buttons())

@@ -274,6 +274,13 @@ async def test_buttons() -> None:
     check("Prompts button renders a card",
           bool(ev.text) and "Prompt versions" in (ev.text or ""),
           (ev.text or "").splitlines()[0] if ev.text else "no text")
+    style_data = {
+        getattr(btn, "data", None)
+        or getattr(getattr(btn, "type", None), "data", None)
+        for row in A.style_buttons() for btn in row}
+    check("style buttons expose learning",
+          b"sty:learn" in style_data and b"sty:learned" in style_data,
+          str(sorted(x for x in style_data if x))[:120])
 
 
 async def test_dm_memory() -> None:
