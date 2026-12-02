@@ -648,6 +648,7 @@ async def test_starter() -> None:
 async def test_resolve_cache() -> None:
     print("\n\033[1musername cache and flood gate\033[0m")
     A._FLOOD_UNTIL[0] = 0.0
+    A._LAST_RESOLVE[0] = 0.0
     A.meta_set("flood_until", "0")
     A.db().execute("delete from entity_cache "
                    "where ref='learnpython3' or username='learnpython3'")

@@ -1894,6 +1894,7 @@ async def warm_entities(client) -> None:
 
 _FLOOD_UNTIL = [0.0]
 _FLOOD_LOGGED = [0.0]
+_LAST_RESOLVE = [0.0]
 
 
 def flood_until() -> float:
@@ -2016,6 +2017,11 @@ async def resolve_source(client, ref: str):
     if not flood_ready():
         return None
 
+    # Space out the rare new lookups; a first run after a cache wipe must not
+    # fire sixty ResolveUsername calls in one burst.
+    gap = time.time() - _LAST_RESOLVE[0]
+    if gap < 1.5:
+        await asyncio.sleep(1.5 - gap)
     try:
         ent = await client.get_entity("@" + ref.lstrip("@"))
     except errors.FloodWaitError as e:
@@ -2025,6 +2031,8 @@ async def resolve_source(client, ref: str):
             errors.ChannelPrivateError, ValueError):
         cache_miss(ref)
         raise
+    finally:
+        _LAST_RESOLVE[0] = time.time()
     cache_entity(ref, ent)
     return ent
 
