@@ -290,7 +290,7 @@ def db() -> sqlite3.Connection:
         create table if not exists entity_cache(
             ref text primary key, ent_id integer, access_hash integer,
             username text, title text, is_forum integer default 0,
-            ok integer default 1, ts real);
+            kind text default 'channel', ok integer default 1, ts real);
         create table if not exists agenda(
             key text primary key, kind text, course text, title text, date text,
             time text, note text, status text default 'active', source text,
@@ -400,6 +400,10 @@ def db() -> sqlite3.Connection:
         if "status" not in icols:
             _STORE.execute("alter table intent_examples add column status text "
                            "default 'active'")
+        ecols = {r[1] for r in _STORE.execute("pragma table_info(entity_cache)")}
+        if "kind" not in ecols:
+            _STORE.execute("alter table entity_cache add column kind text "
+                           "default 'channel'")
         # Learned exchanges carry where they came from and how they were
         # written. That lets retrieval keep the owner's voice separate from
         # the way people in his groups actually reply to each other.
@@ -650,6 +654,38 @@ def remember_reply(peer, reply: str) -> None:
 
 
 _GRUDGE_HOURS = 72
+# A direct "what did you mean?" about our own last line. These need an
+# explanation of that line, not a fresh cold reply or a comment on their
+# clarity.
+_CLARIFY_ASK = re.compile(
+    r"(?i)^\s*(?:"
+    r"w+y?m|wdy?m|wdym|"
+    r"what (?:do|does) (?:you|u) mean(?: by that)?|"
+    r"what (?:you|u) mean(?: by that)?|"
+    r"what(?:'s| is) that supposed to mean|"
+    r"mean what|"
+    r"(?:min|mn|mnd) malet new|malet new|"
+    r"ahun mn malet new|"
+    r"what does that mean|"
+    r"explain(?: that| what you mean)?"
+    r")(?:\s*,?\s*(?:my\s+)?(?:nigga|bro|bruh|dude|man|fam|yo|sir|"
+    r"abdi|broski|dear))?\s*[?.!]*\s*$")
+# Replies that lecture the other person about their clarity instead of
+# answering. They read like a machine and were a recurring tell.
+_CLARITY_META = re.compile(
+    r"(?i)\b(?:your (?:message|msg|text|last (?:message|msg|text)|"
+    r"last one) (?:was|is|made|makes)|"
+    r"your (?:message|msg|text|words?) (?:came|came out) "
+    r"(?:weird|strange|unclear|confusing)|"
+    r"what you (?:wrote|said) (?:was|is) (?:unclear|weird|confusing)|"
+    r"you'?re not making (?:any )?sense|"
+    r"say it (?:properly|clear|clearly|in english)|"
+    r"say (?:it|that) again(?: plain| clearly| properly)?|"
+    r"repeat (?:it|that)|"
+    r"(?:didn'?t|did not) catch (?:what you (?:wrote|said)|that)|"
+    r"speak (?:properly|clearly|english)|"
+    r"(?:that|this|it|nothing) (?:made|makes|make) no sense|"
+    r"i (?:don'?t|do not) understand you)\b")
 _APOLOGY = re.compile(
     r"(?i)\b(sorry|my bad|apolog\w*|forgive|i was wrong|my fault)\b")
 # A clear move toward peace, not just a greeting: enough to thaw, not to forget.
@@ -1796,6 +1832,12 @@ def target_label() -> str:
         return "your private forum"
     if t.startswith("https://t.me/"):
         return "@" + t.rsplit("/", 1)[-1]
+    if t.lstrip("-").isdigit():
+        ent = cached_entity(t)
+        title = getattr(ent, "title", None) if ent is not None else None
+        if title:
+            uname = getattr(ent, "username", None)
+            return f"{title} (@{uname})" if uname else title
     return t
 
 
@@ -1811,8 +1853,16 @@ async def target(client):
         r = await client(functions.messages.CheckChatInviteRequest(h))
         ent = getattr(r, "chat", None)
     elif ref.lstrip("-").isdigit():
+        cached = cached_entity(ref)
+        if cached is not None:
+            _TARGET[0] = cached
+            return cached
         ent = await client.get_entity(int(ref))
     else:
+        cached = cached_entity(ref)
+        if cached is not None:
+            _TARGET[0] = cached
+            return cached
         ent = await client.get_entity(ref)
     _TARGET[0] = ent
     return ent
@@ -1945,6 +1995,44 @@ def cached_peer(ref: str):
         return None
 
 
+def cached_entity(ref: str):
+    """Rebuild a usable Channel from the cache, with no API call.
+
+    Callers such as the mirror need `.id`, `.title`, `.username` and `.forum`,
+    not just an InputPeer. A synthesized Channel carries all of those and still
+    works with get_messages(), because Telethon only needs the access_hash.
+    """
+    key = _entity_key(ref)
+    try:
+        row = db().execute(
+            "select ent_id, access_hash, username, title, is_forum, ok "
+            "from entity_cache where ref=? or username=? "
+            "order by (ref=?) desc limit 1",
+            (key, key, key)).fetchone()
+    except Exception:
+        return None
+    if not row or not row[5] or not row[1]:
+        return None
+    try:
+        eid = utils.resolve_id(int(row[0]))[0]
+        uname = str(row[2] or "")
+        if not uname or uname.lstrip("-").isdigit():
+            uname = None
+        return types.Channel(
+            id=eid,
+            title=(row[3] or uname or key),
+            photo=types.ChatPhotoEmpty(),
+            date=None,
+            access_hash=int(row[1]),
+            username=uname,
+            broadcast=True,
+            megagroup=False,
+            forum=bool(row[4]),
+        )
+    except Exception:
+        return None
+
+
 def cache_entity(ref: str, ent) -> None:
     key = _entity_key(ref)
     try:
@@ -1994,6 +2082,9 @@ async def resolve_source(client, ref: str):
                 return await client.get_entity(int(ref))
             except ValueError:
                 pass
+        cached = cached_entity(ref)
+        if cached is not None:
+            return cached
         cached = cached_peer(ref)
         if cached is not None:
             return cached
@@ -2010,6 +2101,9 @@ async def resolve_source(client, ref: str):
         row = None
     if row:
         if row[2] and row[1]:
+            cached = cached_entity(ref)
+            if cached is not None:
+                return cached
             raw = utils.resolve_id(int(row[0]))[0]
             return types.InputPeerChannel(int(raw), int(row[1]))
         if not row[2] and time.time() - float(row[3] or 0) < 6 * 3600:
@@ -3644,17 +3738,10 @@ def _starter_count_today() -> None:
 async def starter_opener(peer, name: str = "") -> str:
     """A first line that earns a reply, never a greeting that dies."""
     p = str(peer)
+    # Openers stay in clean English. A model-written Amharic-in-Latin opener
+    # came out as a broken half-English line ("Monday morning new yihe bet…"),
+    # which is worse than a simple English question.
     lang = "en"
-    try:
-        row = db().execute(
-            "select incoming from drafts where peer=? and incoming!='' "
-            "order by ts desc limit 1", (p,)).fetchone()
-        if row and row[0]:
-            lang = _lang_of(row[0])
-    except Exception:
-        pass
-    if lang not in _ALLOWED_REPLY_LANGS:
-        lang = "en"
     history = peer_transcript(p, 21, 40)
     behavior = (meta_get(f"peer_profile:{p}") or "").strip() or peer_behavior(p)
     avoids = recent_replies(p, 24)
@@ -3702,9 +3789,9 @@ async def starter_opener(peer, name: str = "") -> str:
         text = ""
     if text:
         return text
-    if lang != "en":
-        return ""                    # never send a broken-language opener
-    return _pick_line(_STARTER_LINES["en"], avoids)
+    # No canned "random question" opener: with no real context and no model,
+    # staying quiet is better than a line that reads like a bot.
+    return ""
 
 
 async def starter_once(bot, worker, owners) -> str:
@@ -3718,7 +3805,28 @@ async def starter_once(bot, worker, owners) -> str:
     if not peers:
         return ""
     random.shuffle(peers)
-    peer = peers[0]
+    peer = ""
+    for cand in peers[:4]:
+        try:
+            msgs = await asyncio.wait_for(
+                worker.get_messages(int(cand), limit=1), 15)
+            last = msgs[0] if msgs else None
+        except Exception as e:
+            log(f"starter last-msg check: {cand} {type(e).__name__}: {e}")
+            continue
+        if last is not None and not getattr(last, "out", False):
+            body = (getattr(last, "raw_text", "") or "").strip()
+            when = getattr(last, "date", None)
+            age = (time.time() - when.timestamp()) if when else 0
+            # They wrote last and are still waiting: answer them, do not
+            # change the subject with a random opener.
+            if "?" in body or _CLARIFY_ASK.search(_fold(body)) or age < 12 * 3600:
+                log(f"starter skipped: {cand} — they wrote last, waiting on us")
+                continue
+        peer = cand
+        break
+    if not peer:
+        return ""
     name = peer_name(peer)
     opener = await starter_opener(peer, name)
     if not opener:
@@ -4302,6 +4410,50 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
     lang = _lang_of(text)
     if lang not in _ALLOWED_REPLY_LANGS:
         lang = "en"                      # English or his Amharic mix only
+    if peer and _CLARIFY_ASK.search(_fold(text)):
+        said = recent_replies(peer, 1)
+        prev = said[0] if said else ""
+        if prev:
+            g = grudge_get(peer)
+            mood = (f"You are still annoyed at them for "
+                    f"“{(g.get('text') or '')[:120]}”. Stay cold and short, "
+                    "but still explain what you meant." if g else
+                    "Answer casually, like a friend.")
+            fixed = ""
+            try:
+                out = await llm_json(
+                    "You are the owner, a real person texting. They did not "
+                    "understand your previous line and asked what you meant. "
+                    "Explain that line in one short, natural sentence in your "
+                    "own voice. If it was a joke, sarcasm or a tease, say so "
+                    "plainly. Do not tell them their message was unclear, do "
+                    "not tell them to speak properly, do not repeat the line "
+                    "word for word, and do not start a new topic. Never "
+                    "mention AI, bots, models, prompts or assistants. Same "
+                    "language they used (Amharic in Latin letters only). No "
+                    f"emojis. {mood} JSON only: "
+                    '{"reply": "...", "react": "", "why": "one short line"}.',
+                    f"You said: {prev[:300]!r}\n"
+                    f"They replied: {text[:200]!r}\n"
+                    "Explain what you meant, briefly.",
+                    {"reply": "i mean what i said", "react": "",
+                     "why": "clarify"},
+                    fast=live, max_tokens=120, temperature=0.6,
+                    deadline=deadline, prefer_human=True)
+                fixed = strip_emoji((out.get("reply") or "").strip())[:300]
+            except Exception as e:
+                log(f"clarify fix failed: {type(e).__name__}: {e}")
+            if (fixed and not _bad_reply(fixed, lang)
+                    and not _CLARITY_META.search(_fold(fixed))
+                    and not too_similar(fixed, recent_replies(peer, 6))):
+                return {"reply": fixed, "react": "", "gif": "",
+                        "why": "explained the previous line",
+                        "_failed": False}
+            return {"reply": _pick_line(
+                        ["i mean what i said", "just what i said",
+                         "nothing, forget it", "i'm saying it plainly"], []),
+                    "react": "", "gif": "", "why": "clarify fallback",
+                    "_failed": False}
     if peer and _RECALL_ASK.search(_fold(text)):
         recalled = await recall_answer(peer, text, lang)
         if recalled:
@@ -4316,10 +4468,16 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
     repeats = 0
     if peer:
         try:
-            if meta_get(f"lastmsg:{peer}") == repeat_key:
+            # Only a message repeated inside one conversation is pestering.
+            # Without the timestamp, an old message from days ago made every
+            # fresh question look like a repeat ("asked already").
+            last_ts = float(meta_get(f"lastmsg_ts:{peer}") or 0)
+            same = meta_get(f"lastmsg:{peer}") == repeat_key
+            if same and time.time() - last_ts < 1800:
                 repeats = int(meta_get(f"repeat:{peer}") or 0) + 1
             meta_set(f"lastmsg:{peer}", repeat_key)
             meta_set(f"repeat:{peer}", repeats)
+            meta_set(f"lastmsg_ts:{peer}", time.time())
         except Exception:
             repeats = 0
     grudge = None
@@ -4555,6 +4713,9 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
         "recite your name and course like a form: act unimpressed and turn "
         "it back ('you know me', 'why are you asking', 'tf kind of question "
         "is that'). When you do not know them, a few casual words is enough. "
+        "Do not call a stranger bro, dude or man, and do not act like an old "
+        "friend until the chat itself shows that closeness; being too familiar "
+        "too fast is as fake as being stiff. "
         "Sometimes just say you don't know something instead of guessing; a "
         "real person is not a search engine. Never accept a confident "
         "premise just because they said it ('when did you say that', 'how "
@@ -4877,6 +5038,13 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
         log(f"told them to google it: {reply!r} — refusing properly")
         reply = _pick_line(_PESTER_NO.get(lang, _PESTER_NO["en"]), avoids)
         react, gif = "", ""
+    # A direct request to do maths/homework/code never gets the answer, even
+    # when the model solves it in a short, clean-looking line.
+    if _HW_SOLVE.search(text) and not sched:
+        if not _REFUSAL_OK.search(reply or ""):
+            log(f"homework/maths solved: {reply!r} — refusing lazily")
+            reply = _pick_line(_PESTER_NO.get(lang, _PESTER_NO["en"]), avoids)
+            react, gif = "", ""
     # Filler humming / repeated letters get a dry nudge, not a polite chat.
     if _FILLER_IN.search(text) and (
             not reply or len(reply) > 60 or reply.strip().endswith("?")):
@@ -5367,6 +5535,13 @@ async def make_reply(text: str, mode: str = "draft", peer=None,
     probe = bool(reply and _JAILBREAK_RE.search(_fold(text)))
     meta_leak = bool(probe and (_META_RE.search(_fold(reply))
                                 or _STALL_RE.search(_fold(reply))))
+    # Never lecture them about their own clarity ("your message was unclear,
+    # say it properly"). That is the machine tell: ask naturally instead.
+    if reply and _CLARITY_META.search(_fold(reply)):
+        log(f"clarity lecture: {reply!r} — asking naturally")
+        reply = _pick_line(["huh?", "what do you mean", "tf you saying",
+                            "say that again"], avoids)
+        react, gif = "", ""
     if reply and (_bad_reply(reply, lang) or repeat or meta_leak):
         want = ("natural English" if lang == "en" else
                 "natural Amharic written with Latin letters only"
@@ -12408,6 +12583,23 @@ _HOMEWORK_ASK = re.compile(
     r".{0,40}\b(code|program|assignment|homework|insertion sort|"
     r"algorithm|function|script|project|exercise|lab|solution)\b|"
     r"^\s*(write|implement|solve|code)\b)")
+# Actually asking for the work to be done: maths, code, an assignment.
+# Separate from a *when is it due* schedule question, which is answered.
+_HW_SOLVE = re.compile(
+    r"(?i)(?:\b(?:solve|calculate|compute|evaluate|simplify|integrate|"
+    r"differentiate|derive|prove|factor(?:ise|ize)?|expand)\b"
+    r"|\b(?:do|write|answer|complete|finish|make)\b.{0,30}"
+    r"\b(?:my|this|these|the)\b.{0,20}"
+    r"\b(?:homework|assignment|exercise|questions?|problems?|lab|"
+    r"project|code|program|task)\b"
+    r"|\b(?:help me|can you|could you|i need help)\b.{0,40}"
+    r"\b(?:with|on)\b.{0,25}\b(?:this|these|my|the)\b.{0,25}"
+    r"\b(?:question|problem|exercise|homework|assignment|integral|"
+    r"equation|lab|project)\b"
+    r"|[∫∑√]|\d+\s*[+\-*/^]\s*\d+|\bx\s*[\^*/+\-=])")
+_REFUSAL_OK = re.compile(
+    r"(?i)\b(do it yourself|do it urself|not doing|not writing|"
+    r"figure it out|try it yourself|not solving|not my homework)\b")
 _CODE_LIKE = re.compile(
     r"(?im)```|^\s*(fn |def |function |for |while |let |const |int |"
     r"public |private |class |#include|import |package )")
@@ -13788,9 +13980,9 @@ async def recall_answer(peer, text: str, lang: str = "en") -> str:
         inc = " ".join((incoming or "").split())
         rep = " ".join((reply or "").split())
         if inc:
-            lines.append(f"{when:%H:%M} Them: {ui.clip(inc, 220)}")
+            lines.append(f"{when:%H:%M} You: {ui.clip(inc, 220)}")
         if rep and rep.lower().strip(" .!") not in GENERIC_REPLIES:
-            lines.append(f"{when:%H:%M} Him: {ui.clip(rep, 240)}")
+            lines.append(f"{when:%H:%M} Me: {ui.clip(rep, 240)}")
     transcript = "\n".join(lines)[:2000]
     bits = [" ".join((inc or "").split())[:70] for inc, _rep, _ts in rows
             if (inc or "").strip()]
@@ -13801,9 +13993,12 @@ async def recall_answer(peer, text: str, lang: str = "en") -> str:
         "You are Hayredin, a real person texting. They asked what you two "
         f"talked about {label}. Use only the transcript below. Answer in one "
         "or two short casual sentences, naming the real topics and what they "
-        "actually said. Never say 'random stuff' or 'be specific', never "
-        "invent anything, and do not mention logs, records or memory. If the "
-        "day was mostly insults, say that plainly but briefly. "
+        "actually said. The transcript labels their messages 'You' and yours "
+        "'Me', so answer as Me talking to You in first/second person — never "
+        "call either of you 'he', 'she' or 'they'. Never say 'random stuff' "
+        "or 'be specific', never invent anything, and do not mention logs, "
+        "records or memory. If the day was mostly insults, say that plainly "
+        "but briefly. "
         + ("Answer in English only. " if lang == "en" else
            "Match their language; Amharic in Latin letters only. ")
         + "No emojis, no lists."

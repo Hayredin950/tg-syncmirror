@@ -128,7 +128,7 @@ STALL_SECS = int(os.environ.get("STALL_SECS", "600"))
 # a range this big never starts on its own: a mistyped link must not kick off
 # a 100 GiB download by accident
 BIG_UNITS = int(os.environ.get("AUTO_START_MAX_UNITS", "40"))
-BIG_BYTES = int(os.environ.get("AUTO_START_MAX_BYTES", str(2 * 1024 ** 3)))
+BIG_BYTES = int(os.environ.get("AUTO_START_MAX_BYTES", str(4 * 1024 ** 3)))
 WORKER: TelegramClient | None = None   # optional user session (member of private chats)
 # Read .env now: the posting-engine choice below and every other env default
 # must be known before cfg() runs.
@@ -214,8 +214,23 @@ async def resolve_default(client, event):
     eng = WORKER or client
     if val.lower() in SELF_VALUES:
         if WORKER and BOT_USERNAME:
+            bid = int(getattr(assistant, "BOT_RELAY_ID", 0) or 0)
+            if bid:
+                try:
+                    return await WORKER.get_entity(bid), None
+                except Exception:
+                    pass
             return await WORKER.get_entity("@" + BOT_USERNAME), None
         return await event.get_chat(), None
+    # The configured destination is already in the entity cache; rebuilding it
+    # avoids a fresh lookup (and the flood wait that follows one).
+    try:
+        import assistant as _assistant
+        cached = _assistant.cached_entity(val)
+        if cached is not None:
+            return cached, CFG.get("topic")
+    except Exception:
+        pass
     return await eng.get_entity(val), CFG.get("topic")
 
 
@@ -1459,6 +1474,26 @@ async def handle_target_text(event, text):
         return
 
     parsed = parse_any_link(text)
+    # Pasting the range again while we are asking "where should I post?"
+    # must not silently use the source chat as the destination: that is the
+    # channel the account usually cannot post to (ChatAdminRequired).
+    src = st.get("start") or {}
+    src_keys = {str(src.get("chat", "")).lower(),
+                str(st.get("start_chat", "")).lower()}
+    src_keys.discard("")
+    if parsed:
+        if chat_key(parsed) in src_keys:
+            await event.respond(
+                "That is the source chat — I need the destination.\n\n"
+                "Send the destination `@name` / t.me link / `-100…` id, "
+                "or `skip` for the default.")
+            return
+    elif re.fullmatch(r"-?\d+", text.strip()) and text.strip().lower() in src_keys:
+        await event.respond(
+            "That is the source chat — I need the destination.\n\n"
+            "Send the destination `@name` / t.me link / `-100…` id, "
+            "or `skip` for the default.")
+        return
     try:
         client = engine(event)
         if parsed:
@@ -1557,8 +1592,13 @@ async def show_confirm(event, prefix: str = ""):
             return
 
     tgt, person, saved = target_label(st)
-    big = (span > BIG_UNITS or st.get("units", 0) > BIG_UNITS
-           or st.get("total", 0) > BIG_BYTES)
+    protected = bool(st.get("protected"))
+    # A protected source is relayed server-side, so a large payload costs no
+    # download. Only an unprotected range that would be downloaded needs the
+    # explicit "Start now" tap.
+    big = (span > BIG_UNITS
+           or (not protected and (st.get("units", 0) > BIG_UNITS
+                                  or st.get("total", 0) > BIG_BYTES)))
     resume_from = resume_point(st)
     if big:
         note = ("⏱ Large range — tap **Start now**: it will not start on its own."
@@ -1661,22 +1701,50 @@ async def run_job(client, st, status):
         # to the server-side relay (and its batched fast path)
         st["protected"] = True
     target = st["target"]
+    try:
+        if (getattr(source, "id", None) is not None
+                and getattr(target, "id", None) is not None
+                and utils.get_peer_id(source) == utils.get_peer_id(target)):
+            raise RuntimeError("destination is the source chat")
+    except RuntimeError:
+        raise
+    except Exception:
+        pass
 
     # Protected chats refuse copies made by a *user* account, but Telegram
     # lets the bot re-use the media reference (server-side copy, instant).
     # So the bot is the preferred copy engine whenever it can see both ends.
     bot_args = make_args(st["topic"], is_bot=True)
     bot_source = bot_target = None
-    # the bot's view of the source: a bot cannot look a channel up by its
-    # numeric id (that needs getDialogs), a public @username it can
-    bot_ref = dict(st["start"])
-    if bot_ref.get("username"):
-        bot_ref["chat"] = bot_ref["username"]
+    # The bot needs its *own* access hash. Rebuilding the source from the
+    # shared cache would hand it the user account's hash and every
+    # GetMessages/SendMedia call would fail with ChannelInvalidError.
     try:
-        bot_source = await asyncio.wait_for(resolve(botc, bot_ref, False), 20)
-    except Exception as e:
-        print(f"[bot-copy] source unavailable: {type(e).__name__}: {e}",
-              flush=True)
+        src_peer_id = utils.get_peer_id(source)
+    except Exception:
+        src_peer_id = None
+    last_err = None
+    for ref in (src_peer_id, getattr(source, "id", None)):
+        if ref is None:
+            continue
+        try:
+            bot_source = await asyncio.wait_for(botc.get_entity(ref), 20)
+            break
+        except Exception as e:
+            last_err = e
+    if bot_source is None and BOT_USERNAME and assistant.flood_ready():
+        uname = (getattr(source, "username", None)
+                 or (st.get("start") or {}).get("username"))
+        if uname:
+            try:
+                bot_source = await asyncio.wait_for(
+                    botc.get_entity("@" + str(uname).lstrip("@")), 20)
+            except Exception as e:
+                last_err = e
+    if bot_source is None:
+        print(f"[bot-copy] source unavailable: "
+              f"{type(last_err).__name__ if last_err else 'not found'}: "
+              f"{last_err}", flush=True)
     # the bot's view of the destination (may legitimately fail: a person who
     # never started it, or a private chat it is not in) - the relay below does
     # not need it
@@ -1787,71 +1855,93 @@ async def run_job(client, st, status):
         got = [cached.get(m.id) for m in unit]
         return got if all(got) else None
 
-    relay_state = {"cursor": None, "bot": None, "user": None}
+    relay_state = {"bot": None, "user": None, "args": None}
+
+    async def relay_peers() -> bool:
+        """Resolve the private relay channel on both accounts.
+
+        A bot DM cannot be used: private-chat ids are numbered per sender and
+        the user session cannot look the bot up by username during a flood
+        wait. The relay channel keeps ids consistent and is cached for both
+        sessions.
+        """
+        if (relay_state["bot"] is not None
+                and relay_state["user"] is not None):
+            return True
+        ref = str(assistant.meta_get("relay_chat_id") or "").strip()
+        if not ref:
+            ref = "-1005687239773"
+        try:
+            relay_id = int(ref)
+        except Exception:
+            print("[relay] no relay channel configured", flush=True)
+            return False
+        if relay_id > 0:
+            # meta stores Channel.id (5687239773); the entity key is -100…
+            relay_id = int(f"-100{relay_id}")
+        ruser = assistant.cached_entity(str(relay_id))
+        if ruser is None:
+            try:
+                ruser = await asyncio.wait_for(client.get_entity(relay_id), 20)
+            except Exception as e:
+                print(f"[relay] user relay peer -> {type(e).__name__}: {e}",
+                      flush=True)
+                return False
+        rbot = None
+        try:
+            rbot = await asyncio.wait_for(botc.get_entity(relay_id), 20)
+        except Exception as e:
+            print(f"[relay] bot relay peer -> {type(e).__name__}: {e}",
+                  flush=True)
+        if rbot is None:
+            rbot = assistant.cached_entity(str(relay_id))
+        if rbot is None:
+            print("[relay] bot cannot open the relay channel", flush=True)
+            return False
+        relay_state["bot"], relay_state["user"] = rbot, ruser
+        relay_state["args"] = make_args(None, is_bot=True)
+        return True
 
     async def relay_unit(unit, first, last):
-        """Two server-side hops: bot copies source -> this DM, user DM -> target.
+        """Two server-side hops through the private relay channel.
 
-        Needed when the source is protected (the user account may not re-use
-        its media) and/or the bot cannot post to the destination itself (a
-        person who never started it). Nothing is downloaded.
+        bot: source -> relay (re-uses protected media), then
+        user: relay -> destination (the account that may post there).
         """
         if bot_source is None or not st.get("uid"):
             return None
-        if relay_state["bot"] is None:
-            # the DM is two different peers depending on who looks at it: the
-            # bot sees the user, the user sees the bot. Resolve once per job.
-            relay_state["bot"] = await asyncio.wait_for(
-                botc.get_entity(int(st["uid"])), 20)
-            relay_state["user"] = await asyncio.wait_for(
-                client.get_entity("@" + BOT_USERNAME), 20)
-            try:
-                prev = await client.get_messages(relay_state["user"], limit=1)
-                relay_state["cursor"] = prev[0].id if prev else 0
-            except Exception:
-                relay_state["cursor"] = 0
+        if not await relay_peers():
+            return None
         rpeer_bot, rpeer_user = relay_state["bot"], relay_state["user"]
-        if utils.get_peer_id(rpeer_user) == utils.get_peer_id(target):
-            return None                      # destination is the bot chat itself
-        # private-chat message ids are numbered per sender, so the id the bot
-        # got back is meaningless to the user session. Remember where the DM
-        # ended instead, then pick up whatever the bot appends.
-        before = relay_state["cursor"] or 0
+        try:
+            same_dest = (utils.get_peer_id(rpeer_user)
+                         == utils.get_peer_id(target))
+        except Exception:
+            same_dest = False
+        if same_dest:
+            return None
         runit = await unit_for_bot(unit)
         if not runit:
             return None
-        rmsg = await copy_unit(botc, rpeer_bot, runit, bot_args)
+        rmsg = await copy_unit(botc, rpeer_bot, runit, relay_state["args"])
         rmsg = rmsg if isinstance(rmsg, list) else [rmsg]
-        if not any(rmsg):
+        rids = [m.id for m in rmsg if m is not None]
+        if not rids:
             return None
-        print(f"[relay] {first.id}..{last.id} -> bot chat", flush=True)
-        want = len([m for m in rmsg if m is not None])
-        hop = []
-        for _ in range(60):
-            await asyncio.sleep(0.3)
-            try:
-                recent = await asyncio.wait_for(
-                    client.get_messages(rpeer_user, limit=20), 20)
-            except Exception:
-                continue
-            incoming = [m for m in recent if not m.out]
-            if incoming:
-                relay_state["cursor"] = max(relay_state["cursor"] or 0,
-                                            max(m.id for m in incoming))
-            hop = sorted([m for m in incoming if m.id > before],
-                         key=lambda m: m.id)
-            if len(hop) >= want:
-                break
-        if not hop:
-            print(f"[relay] {first.id}..{last.id} -> hop empty", flush=True)
-            return None
-        hop = hop[:want]
-        ids_user = [m.id for m in hop]
+        print(f"[relay] {first.id}..{last.id} -> relay ({len(rids)})",
+              flush=True)
         try:
+            hop = await asyncio.wait_for(
+                client.get_messages(rpeer_user, ids=rids), 30)
+            hop = [m for m in hop if m is not None]
+            if not hop:
+                print(f"[relay] {first.id}..{last.id} -> relay read empty",
+                      flush=True)
+                return None
             out = await copy_unit(client, target, hop, args)
         finally:
             try:
-                await client.delete_messages(rpeer_user, ids_user, revoke=True)
+                await client.delete_messages(rpeer_user, rids, revoke=True)
             except Exception:
                 pass
         print(f"[relay] {first.id}..{last.id} -> target ok", flush=True)
@@ -1966,103 +2056,11 @@ async def run_job(client, st, status):
                 pass
 
     async def batched_relay(batch):
-        """Two server-side calls per chunk of units (bot -> DM -> target).
-
-        Forwarding a whole list with drop_author is still a server-side copy,
-        so a 20-message batch costs the same as one message.
-        """
-        if bot_source is None or not st.get("uid"):
-            raise RuntimeError("no bot source")
-        if relay_state["bot"] is None:
-            relay_state["bot"] = await asyncio.wait_for(
-                botc.get_entity(int(st["uid"])), 20)
-            relay_state["user"] = await asyncio.wait_for(
-                client.get_entity("@" + BOT_USERNAME), 20)
-            try:
-                prev = await client.get_messages(relay_state["user"], limit=1)
-                relay_state["cursor"] = prev[0].id if prev else 0
-            except Exception:
-                relay_state["cursor"] = 0
-        rpeer_bot, rpeer_user = relay_state["bot"], relay_state["user"]
-        if utils.get_peer_id(rpeer_user) == utils.get_peer_id(target):
-            raise RuntimeError("destination is the bot chat")
+        """Relay each unit through the private relay channel, in order."""
         outs: list[list] = []
-        i = 0
-        while i < len(batch):
-            chunk, total = [], 0
-            while i < len(batch) and total + len(batch[i]) <= 100:
-                chunk.append(batch[i])
-                total += len(batch[i])
-                i += 1
-            if not chunk:
-                chunk = [batch[i]]
-                i += 1
-            per_unit_ids = [[m.id for m in u
-                             if not getattr(m, "action", None)
-                             and (m.media is not None or (m.raw_text or ""))]
-                            for u in chunk]
-            all_ids = [i for ids_u in per_unit_ids for i in ids_u]
-            before = relay_state["cursor"] or 0
-            sent = await net(
-                botc.forward_messages(rpeer_bot, all_ids,
-                                      from_peer=bot_source, drop_author=True),
-                "relay hop 1", secs=budget)
-            sent = sent if isinstance(sent, list) else [sent]
-            sent_ok = [m for m in sent if m is not None]
-            print(f"[relay] {all_ids[0]}..{all_ids[-1]} -> bot chat "
-                  f"({len(sent_ok)})", flush=True)
-            want = len(sent_ok)
-            hop = []
-            for _ in range(150):
-                await asyncio.sleep(0.4)
-                try:
-                    recent = await asyncio.wait_for(
-                        client.get_messages(rpeer_user,
-                                            limit=min(100, want + 20)), 20)
-                except Exception:
-                    continue
-                incoming = [m for m in recent if not m.out]
-                if incoming:
-                    relay_state["cursor"] = max(relay_state["cursor"] or 0,
-                                                max(m.id for m in incoming))
-                hop = sorted([m for m in incoming if m.id > before],
-                             key=lambda m: m.id)
-                if len(hop) >= want:
-                    break
-            if len(hop) > want:
-                hop = hop[:want]
-            ids_user = [m.id for m in hop]
-            try:
-                out = await net(
-                    client.forward_messages(target, ids_user,
-                                            from_peer=rpeer_user,
-                                            drop_author=True),
-                    "relay hop 2", secs=budget)
-            finally:
-                try:
-                    await client.delete_messages(rpeer_user, ids_user,
-                                                 revoke=True)
-                except Exception:
-                    pass
-            out = out if isinstance(out, list) else [out]
-            out = [m for m in out if m is not None]
-            print(f"[relay] {all_ids[0]}..{all_ids[-1]} -> target ok "
-                  f"({len(out)})", flush=True)
-            j = 0
-            for ids_u, u in zip(per_unit_ids, chunk):
-                if not ids_u or j >= len(out):
-                    outs.append([])
-                    continue
-                src0 = next((m for m in u
-                             if not getattr(m, "action", None)
-                             and (m.media is not None or (m.raw_text or ""))),
-                            None)
-                if src0 is not None and not same_msg(src0, out[j]):
-                    outs.append([])          # Telegram dropped this unit
-                    continue
-                take = out[j:j + len(ids_u)]
-                outs.append(take)
-                j += len(take)
+        for unit in batch:
+            out = await relay_unit(unit, unit[0], unit[-1])
+            outs.append(out if isinstance(out, list) else ([out] if out else []))
         return outs
 
     all_units: list[list] = []
@@ -2414,6 +2412,7 @@ def main() -> None:
             self.chat_id = chat_id
             self.raw_text = text
             self.client = client
+            self.is_private = True
             self.message = SimpleNamespace(id=msg_id, media=None)
 
         async def respond(self, text, buttons=None):

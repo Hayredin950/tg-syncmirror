@@ -620,9 +620,15 @@ async def test_starter() -> None:
     old_ready = A.llm_ready
     A.llm_ready = lambda: False
     am = "999000333"
+    fresh = "999000444"
     try:
         opener = await A.starter_opener(peer, "Test")
-        check("offline opener is a real line", bool(opener), opener)
+        check("no generic opener into a real chat", opener == "", opener)
+        A.db().execute("delete from drafts where peer=?", (fresh,))
+        A.db().commit()
+        opener = await A.starter_opener(fresh, "New")
+        check("offline opener stays quiet instead of sending a random line",
+              opener == "", opener)
         check("opener is not a bare greeting",
               not A._pure_greet(opener), opener)
         check("opener has no AI words", not A._bad_reply(opener, "en"), opener)
@@ -639,9 +645,49 @@ async def test_starter() -> None:
         A.llm_ready = old_ready
         A.SET["dm_enabled"] = saved_enabled
         A.SET["starter_hours"] = saved_hours
-        A.db().execute("delete from drafts where peer in (?,?)", (peer, am))
+        A.db().execute("delete from drafts where peer in (?,?,?)",
+                       (peer, am, fresh))
         A.db().execute("delete from peer_modes where peer in (?,?)",
                        (peer, am))
+        A.db().commit()
+
+
+async def test_clarify() -> None:
+    print("\n\033[1mclarifying without a lecture\033[0m")
+    for t in ("wym", "wdym", "what do you mean", "mn malet new",
+              "what does that mean"):
+        check(f"clarify ask detected: {t}",
+              bool(A._CLARIFY_ASK.search(A._fold(t))))
+    for t in ("your message was unclear, say it properly",
+              "your last msg made no sense, say it clear",
+              "say it properly"):
+        check(f"clarity lecture detected: {t[:28]}",
+              bool(A._CLARITY_META.search(A._fold(t))))
+    old_ready, old_json = A.llm_ready, A.llm_json
+    A.llm_ready = lambda: True
+
+    async def fake_json(system, user, fallback, **kw):
+        return {"reply": "i meant the lab moved to 2", "react": "",
+                "why": "clarify"}
+
+    A.llm_json = fake_json
+    peer = "999000555"
+    try:
+        A.db().execute("delete from drafts where peer=?", (peer,))
+        A.db().execute(
+            "insert into drafts(peer,user_name,incoming,reply,status,ts) "
+            "values (?,?,?,?,'sent',?)",
+            (peer, "T", "are we meeting?", "lab at 2", time.time()))
+        A.db().commit()
+        info = await A.make_reply("wym", "auto_agent", peer)
+        check("wym explains the previous line",
+              "lab" in (info.get("reply") or "").lower(), str(info))
+        check("clarify never repeats the clarity lecture",
+              not A._CLARITY_META.search(A._fold(info.get("reply") or "")),
+              str(info))
+    finally:
+        A.llm_ready, A.llm_json = old_ready, old_json
+        A.db().execute("delete from drafts where peer=?", (peer,))
         A.db().commit()
 
 
@@ -677,8 +723,13 @@ async def test_resolve_cache() -> None:
     calls.clear()
     ent2 = await A.resolve_source(Client(), "@LearnPython3")
     check("second lookup uses the cache",
-          not calls and getattr(ent2, "channel_id", None) == 1345965225,
+          not calls and getattr(ent2, "id", None) == 1345965225,
           str(calls))
+    rebuilt = A.cached_entity("@LearnPython3")
+    check("cache rebuilds a usable channel",
+          rebuilt is not None and rebuilt.id == 1345965225
+          and rebuilt.username == "learnpython3" and bool(rebuilt.title),
+          str(rebuilt))
     A.meta_set("flood_until", str(time.time() + 3600))
     calls.clear()
     ent3 = await A.resolve_source(Client(), "@UnknownNewChannel")
@@ -727,6 +778,7 @@ async def main() -> int:
     await test_dm_memory()
     await test_learning()
     await test_starter()
+    await test_clarify()
     await test_resolve_cache()
     await test_commands()
     await test_chat()

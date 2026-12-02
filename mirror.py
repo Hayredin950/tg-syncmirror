@@ -688,6 +688,9 @@ async def resolve(client, parsed: dict, join: bool):
     # Reusing the cached access_hash also keeps the account out of flood waits.
     try:
         import assistant as _assistant
+        cached = _assistant.cached_entity(chat)
+        if cached is not None:
+            return cached
         cached = _assistant.cached_peer(chat)
         if cached is not None:
             return cached
