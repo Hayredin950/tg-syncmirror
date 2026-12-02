@@ -106,8 +106,7 @@ def friendly_target(val: str) -> str:
 
 
 def welcome_text() -> str:
-    default = (assistant.target_label()
-               or friendly_target(CFG.get("target") if CFG else ""))
+    default = friendly_target(CFG.get("target") if CFG else "")
     engine_line = ("your account · private chats OK" if WORKER is not None
                    else "bot only · public chats")
     return ui.welcome(engine_line, default, BUSY)
@@ -208,19 +207,53 @@ def cfg() -> dict:
 SELF_VALUES = {"", "self", "here", "chat", "this", "@self", "@here", "@chat"}
 
 
+_BOT_CHAT: list = [None]
+
+
+async def resolve_bot_chat(client):
+    """The bot's own DM as a user entity, without a username lookup.
+
+    A StringSession keeps no entity cache, so after a restart the numeric id
+    alone is not enough. GetDialogs is allowed for a user account and is not
+    part of the ResolveUsername flood wait; do it once per process.
+    """
+    if _BOT_CHAT[0] is not None:
+        return _BOT_CHAT[0]
+    bid = int(getattr(assistant, "BOT_RELAY_ID", 0) or 0)
+    refs = []
+    if bid:
+        refs.append(bid)
+    if BOT_USERNAME and assistant.flood_ready():
+        refs.append("@" + BOT_USERNAME)
+    for ref in refs:
+        try:
+            ent = await client.get_entity(ref)
+            if ent is not None:
+                _BOT_CHAT[0] = ent
+                return ent
+        except Exception:
+            pass
+    if bid:
+        try:
+            async for d in client.iter_dialogs(limit=300):
+                if getattr(d.entity, "id", None) == bid:
+                    _BOT_CHAT[0] = d.entity
+                    return d.entity
+        except Exception as e:
+            print(f"[target] bot chat lookup failed: "
+                  f"{type(e).__name__}: {e}", flush=True)
+    return None
+
+
 async def resolve_default(client, event):
     """Default destination: a configured chat, or this chat / the bot chat."""
     val = (CFG.get("target") or "").strip()
     eng = WORKER or client
     if val.lower() in SELF_VALUES:
-        if WORKER and BOT_USERNAME:
-            bid = int(getattr(assistant, "BOT_RELAY_ID", 0) or 0)
-            if bid:
-                try:
-                    return await WORKER.get_entity(bid), None
-                except Exception:
-                    pass
-            return await WORKER.get_entity("@" + BOT_USERNAME), None
+        if WORKER is not None:
+            ent = await resolve_bot_chat(WORKER)
+            if ent is not None:
+                return ent, None
         return await event.get_chat(), None
     # The configured destination is already in the entity cache; rebuilding it
     # avoids a fresh lookup (and the flood wait that follows one).
