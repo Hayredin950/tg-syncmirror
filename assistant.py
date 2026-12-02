@@ -46,7 +46,7 @@ import uuid
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from telethon import Button, events, utils
+from telethon import Button, errors, events, utils
 from telethon.tl import functions, types
 
 import ui
@@ -171,6 +171,24 @@ def load() -> None:
         data = {}
     if not isinstance(data, dict):
         data = {}
+    # A crash during a non-atomic write used to leave a two-line file behind,
+    # silently turning DMs and the feed off. Recover the last good copy from
+    # the database or the .bak before trusting a stub.
+    if len(data) < 5:
+        for source in ("meta", "bak"):
+            try:
+                if source == "meta":
+                    blob = meta_get("settings_json")
+                    alt = json.loads(blob) if blob else {}
+                else:
+                    alt = json.loads(
+                        SETTINGS_FILE.with_suffix(".json.bak").read_text(
+                            encoding="utf-8"))
+            except Exception:
+                alt = {}
+            if isinstance(alt, dict) and len(alt) >= 5:
+                data = alt
+                break
     SET = json.loads(json.dumps(DEFAULT_SETTINGS))
     for k, v in data.items():
         if k == "prefs" and isinstance(v, dict):
@@ -179,15 +197,26 @@ def load() -> None:
             SET["prefs"] = base
         else:
             SET[k] = v          # sources, topics, alias map, profile, …
+    # Sources and topic ids also live in the database. If the settings file
+    # is old or damaged, rebuild them from there instead of losing the feed.
+    try:
+        store = _STORE or db()
+        if not SET.get("sources"):
+            SET["sources"] = [r[0] for r in store.execute(
+                "select ref from sources order by ref")]
+        if not SET.get("topics"):
+            SET["topics"] = {cat: int(tid) for cat, tid in store.execute(
+                "select cat, topic_id from topics")}
+        if not SET.get("class_sources"):
+            SET["class_sources"] = [r[0] for r in store.execute(
+                "select ref from sources where topic=? order by ref", (9,))]
+    except Exception:
+        pass
     # He writes as himself in every mode; an automated signature is never
     # allowed to come back, even if an old settings file still has one.
     if SET.get("dm_signature"):
         SET["dm_signature"] = ""
-        try:
-            SETTINGS_FILE.write_text(json.dumps(SET, indent=2),
-                                     encoding="utf-8")
-        except Exception:
-            pass
+        save()
     if _STORE is not None:
         db = _STORE
         for cat, tid in (SET.get("topics") or {}).items():
@@ -200,8 +229,23 @@ def load() -> None:
 
 
 def save() -> None:
+    """Write settings atomically and keep the last good copy."""
+    payload = json.dumps(SET, indent=2)
     try:
-        SETTINGS_FILE.write_text(json.dumps(SET, indent=2), encoding="utf-8")
+        meta_set("settings_json", payload)
+    except Exception:
+        pass
+    tmp = SETTINGS_FILE.with_suffix(".json.tmp")
+    try:
+        tmp.write_text(payload, encoding="utf-8")
+        try:
+            old = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+            if isinstance(old, dict) and len(old) >= 5:
+                shutil.copy2(SETTINGS_FILE,
+                             SETTINGS_FILE.with_suffix(".json.bak"))
+        except Exception:
+            pass
+        os.replace(tmp, SETTINGS_FILE)
     except Exception as e:
         print(f"[ai] settings save failed: {type(e).__name__}: {e}", flush=True)
 
@@ -240,6 +284,13 @@ def db() -> sqlite3.Connection:
             title text, added real,
             mode text default 'curated',      -- curated | all
             topic integer);
+        -- Resolving a @username is a Telegram API call that gets flood-waited
+        -- fast when a restart forgets the in-memory session cache. Keep the
+        -- id and access_hash here so a source is resolved once, ever.
+        create table if not exists entity_cache(
+            ref text primary key, ent_id integer, access_hash integer,
+            username text, title text, is_forum integer default 0,
+            ok integer default 1, ts real);
         create table if not exists agenda(
             key text primary key, kind text, course text, title text, date text,
             time text, note text, status text default 'active', source text,
@@ -1836,16 +1887,147 @@ async def warm_entities(client) -> None:
         log(f"warm dialogs: {type(e).__name__}: {e}")
 
 
+# Resolving @username costs an API call and Telegram flood-waits it quickly.
+# The worker uses an in-memory StringSession, so every restart used to forget
+# every channel and resolve all ~60 sources again. Cache the id/access_hash in
+# SQLite, and stop all lookups while a flood wait is active.
+
+_FLOOD_UNTIL = [0.0]
+_FLOOD_LOGGED = [0.0]
+
+
+def flood_until() -> float:
+    try:
+        return max(_FLOOD_UNTIL[0], float(meta_get("flood_until") or 0))
+    except Exception:
+        return _FLOOD_UNTIL[0]
+
+
+def flood_ready() -> bool:
+    return time.time() >= flood_until()
+
+
+def note_flood(seconds: int) -> None:
+    until = time.time() + max(60, int(seconds)) + 30
+    _FLOOD_UNTIL[0] = until
+    try:
+        meta_set("flood_until", str(until))
+    except Exception:
+        pass
+    if time.time() - _FLOOD_LOGGED[0] > 300:
+        _FLOOD_LOGGED[0] = time.time()
+        log(f"username lookups paused for {int(seconds)}s "
+            f"(Telegram flood wait)")
+
+
+def _entity_key(ref: str) -> str:
+    ref = str(ref or "").strip()
+    return ref if ref.lstrip("-").isdigit() else ref.lstrip("@").lower()
+
+
+def cached_peer(ref: str):
+    """Return a cached InputPeerChannel, or None, without any API call."""
+    key = _entity_key(ref)
+    try:
+        row = db().execute(
+            "select ent_id, access_hash, ok, ts from entity_cache "
+            "where ref=? or username=? order by (ref=?) desc limit 1",
+            (key, key, key)).fetchone()
+    except Exception:
+        return None
+    if not row or not row[2] or not row[1]:
+        return None
+    try:
+        raw = utils.resolve_id(int(row[0]))[0]
+        return types.InputPeerChannel(int(raw), int(row[1]))
+    except Exception:
+        return None
+
+
+def cache_entity(ref: str, ent) -> None:
+    key = _entity_key(ref)
+    try:
+        eid = int(getattr(ent, "id", None)
+                  or getattr(ent, "channel_id", 0) or 0)
+        if not eid:
+            return
+        eid = utils.resolve_id(eid)[0]
+        db().execute(
+            "insert or replace into entity_cache"
+            "(ref,ent_id,access_hash,username,title,is_forum,ok,ts) "
+            "values (?,?,?,?,?,?,1,?)",
+            (key, eid, int(getattr(ent, "access_hash", 0) or 0),
+             (getattr(ent, "username", None) or key).lower(),
+             (getattr(ent, "title", None) or "")[:120],
+             1 if getattr(ent, "forum", False) else 0, time.time()))
+        db().commit()
+    except Exception:
+        pass
+
+
+def cache_miss(ref: str) -> None:
+    key = _entity_key(ref)
+    try:
+        db().execute(
+            "insert or replace into entity_cache(ref,ok,ts) values (?,0,?)",
+            (key, time.time()))
+        db().commit()
+    except Exception:
+        pass
+
+
 async def resolve_source(client, ref: str):
     ref = ref.strip()
-    if ref.lstrip("-").isdigit():
+    key = _entity_key(ref)
+    numeric = ref.lstrip("-").isdigit()
+
+    if numeric:
         try:
             return await client.get_entity(int(ref))
+        except errors.FloodWaitError as e:
+            note_flood(e.seconds)
+            return None
         except ValueError:
             await warm_entities(client)
-            return await client.get_entity(int(ref))
-    return await client.get_entity("@" + ref.lstrip("@") if not ref.startswith("@")
-                                   else ref)
+            try:
+                return await client.get_entity(int(ref))
+            except ValueError:
+                pass
+        cached = cached_peer(ref)
+        if cached is not None:
+            return cached
+        raise ValueError(f"cannot resolve {ref}")
+
+    # Username: a known source never touches ResolveUsername again.
+    row = None
+    try:
+        row = db().execute(
+            "select ent_id, access_hash, ok, ts from entity_cache "
+            "where ref=? or username=? order by (ref=?) desc limit 1",
+            (key, key, key)).fetchone()
+    except Exception:
+        row = None
+    if row:
+        if row[2] and row[1]:
+            raw = utils.resolve_id(int(row[0]))[0]
+            return types.InputPeerChannel(int(raw), int(row[1]))
+        if not row[2] and time.time() - float(row[3] or 0) < 6 * 3600:
+            return None                     # recently dead/renamed; wait
+    if not flood_ready():
+        return None
+
+    try:
+        ent = await client.get_entity("@" + ref.lstrip("@"))
+    except errors.FloodWaitError as e:
+        note_flood(e.seconds)
+        return None
+    except (errors.UsernameNotOccupiedError, errors.UsernameInvalidError,
+            errors.ChannelPrivateError, ValueError):
+        cache_miss(ref)
+        raise
+    cache_entity(ref, ent)
+    return ent
+
 
 
 # ------------------------------------------------------------- bot sender ---
@@ -2377,6 +2559,11 @@ async def _collect_once(bot, worker, limit_per_source: int = 40,
         except Exception as e:
             stats["errors"].append(f"{ref}: {type(e).__name__}")
             log(f"resolve {ref} failed: {type(e).__name__}: {e}")
+            continue
+        if ent is None:
+            if not flood_ready():
+                break                    # Telegram is rate-limiting usernames
+            stats["skipped"] += 1
             continue
         title = (getattr(ent, "title", None)
                  or getattr(ent, "username", None)
@@ -3474,7 +3661,10 @@ async def starter_opener(peer, name: str = "") -> str:
         "challenge, a light assumption they will want to correct, or a real "
         "detail from your last chat. If there is no real shared history, do "
         "not invent one: ask a fresh, specific, low-pressure question or share "
-        "a short thought. Never pretend you asked them something you did not. "
+        "a short thought. Never pretend you asked them something you did not, "
+        "and never say 'again' or 'like last time' unless the chat above "
+        "really shows it. Keep it one clear thought that is easy to "
+        "understand at a glance; never mix two languages into a broken line. "
         "Never mention AI, bots, models, automation, prompts or being an "
         "assistant. No romance, no flirting, no comments on their body. No "
         "guilt, no fake emergencies, no manipulation. One sentence, at most "
@@ -3499,7 +3689,8 @@ async def starter_opener(peer, name: str = "") -> str:
     text = _cut_words(text, 180) if text else ""
     text = _dedupe_words(_clean_text(text)) if text else ""
     if (not text or _pure_greet(text) or _bad_reply(text, lang)
-            or _run_on(text) or _META_RE.search(_fold(text))):
+            or _run_on(text) or _META_RE.search(_fold(text))
+            or (lang == "en" and not _english_ok(text))):
         text = ""
     if text:
         return text
@@ -3711,7 +3902,7 @@ def _schedule_answer(text: str) -> str:
         r"\b(have|got|anything|whats on|what'?s on|what is on)\b", low)
     if not (asks_week or asks_when
             or (day_word and (class_word or sched_word or day_ask))
-            or (class_word and weekday_word)):
+            or (weekday_word and (class_word or sched_word))):
         return ""
     try:
         rows = (_upcoming_exams(60) if (asks_when and exam_word)
@@ -3719,7 +3910,7 @@ def _schedule_answer(text: str) -> str:
     except Exception:
         rows = []
 
-    if weekday_word and class_word:
+    if weekday_word and (class_word or sched_word):
         wd = TIMETABLE_DAYS.index(weekday_word.group(1).capitalize())
         ahead = (wd - dt.date.today().weekday()) % 7
         day = dt.date.today() + dt.timedelta(days=ahead)
@@ -5952,6 +6143,40 @@ async def dm_queue_watchdog(bot, get_worker, owners) -> None:
             log(f"dm watchdog: {type(e).__name__}: {e}")
 
 
+async def dm_sweep_once(bot, get_worker, owners) -> dict:
+    """One recovery pass over recent private chats."""
+    worker = get_worker()
+    if worker is None or not SET.get("dm_enabled"):
+        return {}
+    now = time.time()
+    last = float(meta_get("dm_sweep_ts") or 0)
+    since = (last - 20 * 60) if last else (now - 2 * 3600)
+    since = max(since, now - 6 * 3600)
+    stats = await dm_backfill(bot, worker, owners, since,
+                              max_peers=80, per_peer=20)
+    meta_set("dm_sweep_ts", now)
+    return stats
+
+
+async def dm_sweep_loop(bot, get_worker, owners) -> None:
+    """Recover DMs dropped during a brief disconnect, not just a restart.
+
+    Telethon does not replay every private message after a connection reset.
+    A quiet sweep of recent dialogs closes that hole; dm_seen keeps it from
+    answering anything twice.
+    """
+    await asyncio.sleep(90)
+    while True:
+        try:
+            stats = await dm_sweep_once(bot, get_worker, owners)
+            if stats.get("queued"):
+                log(f"dm sweep recovered: {stats['queued']} message(s) "
+                    f"from {stats['peers']} peer(s)")
+        except Exception as e:
+            log(f"dm sweep: {type(e).__name__}: {e}")
+        await asyncio.sleep(10 * 60)
+
+
 # ------------------------------------------------------------ offline gap ---
 # The account keeps per-source message pointers and a heartbeat. On startup
 # the assistant reads whatever arrived while the machine was off: channel
@@ -6027,6 +6252,12 @@ async def dm_backfill(bot, worker, owners: list[int], since: float,
                          and (msgs[0].date.timestamp() if msgs[0].date else since)
                          >= since):
             stats["truncated"] += 1
+        # If the owner already answered from his phone, do not answer again.
+        out_after = 0.0
+        for x in msgs:
+            when = getattr(x, "date", None)
+            if getattr(x, "out", False) and when is not None:
+                out_after = max(out_after, when.timestamp())
         for m in msgs:
             stats["messages"] += 1
             if getattr(m, "out", False) or getattr(m, "action", None) is not None:
@@ -6034,6 +6265,11 @@ async def dm_backfill(bot, worker, owners: list[int], since: float,
             when = getattr(m, "date", None)
             ts = when.timestamp() if when else since
             if ts < since:
+                continue
+            if ts <= out_after:
+                # The owner already replied from his own phone.
+                mark_dm_seen(uid, getattr(m, "id", None), ts)
+                stats["seen"] += 1
                 continue
             if dm_seen(uid, getattr(m, "id", None)):
                 stats["seen"] += 1
@@ -9483,6 +9719,9 @@ async def scan_class_sources(worker, initial: int = 150,
             ent = await asyncio.wait_for(resolve_source(worker, ref), 45)
         except Exception as e:
             stats["errors"].append(f"{ref}: {type(e).__name__}")
+            continue
+        if ent is None:
+            stats["errors"].append(f"{ref}: FloodWait")
             continue
         title = (getattr(ent, "title", None)
                  or getattr(ent, "username", None) or ref)
@@ -15831,6 +16070,7 @@ def register(bot, get_worker, owner: int | list[int]) -> None:
         loop.create_task(health_loop())
         loop.create_task(recover_dm_queue(bot, get_worker, owners))
         loop.create_task(dm_queue_watchdog(bot, get_worker, owners))
+        loop.create_task(dm_sweep_loop(bot, get_worker, owners))
         loop.create_task(starter_loop(get_worker))
     except RuntimeError:
         pass

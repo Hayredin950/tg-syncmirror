@@ -684,6 +684,19 @@ async def resolve(client, parsed: dict, join: bool):
                 "  1. add the bot to that channel (member is enough), or send its\n"
                 "     invite link: https://t.me/+INVITE_HASH/<msg> and the bot joins\n"
                 "  2. or ask the channel owner for its public @username and use that")
+    # A channel the feed already resolved needs no second ResolveUsername call.
+    # Reusing the cached access_hash also keeps the account out of flood waits.
+    try:
+        import assistant as _assistant
+        cached = _assistant.cached_peer(chat)
+        if cached is not None:
+            return cached
+        if not _assistant.flood_ready():
+            raise SystemExit(
+                "Telegram is rate-limiting username lookups right now. "
+                "Try this link again after the wait ends.")
+    except ImportError:
+        pass
     try:
         return await client.get_entity(chat)
     except (ValueError, ChannelPrivateError):

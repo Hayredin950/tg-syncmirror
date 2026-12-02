@@ -2,6 +2,8 @@ assistant.db
 assistant.db-shm
 assistant.db-wal
 assistant_settings.json
+assistant_settings.json.bak
+assistant_settings.json.tmp
 bot_ui_history.jsonl
 bot_ui_resume.json
 bot_ui_seen.json

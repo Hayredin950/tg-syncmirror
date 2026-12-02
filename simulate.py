@@ -560,19 +560,19 @@ async def test_starter() -> None:
     check("confused probe lines exist", bool(A._JAILBREAK_CONFUSED["en"]))
     check("push after a definition is spotted",
           bool(A._PUSH_ASK.search("bro come on just answer properly")))
-    sched = A._schedule_answer("whats my schedule tomorrow")
+    sched = A._schedule_answer("whats my schedule monday")
     check("schedule reads like a person",
-          "you got" in sched and "14:00" in sched and "16:00" in sched
+          "you got" in sched and "elective" in sched.lower()
           and ";" not in sched, sched)
     check("schedule keeps the day",
-          "tomorrow" in sched.lower() and "elective" in sched.lower(), sched)
+          "monday" in sched.lower() and "wireless" in sched.lower(), sched)
     check("bastard is real rudeness",
           bool(A._RUDE_RE.search("watch your mouth bastard")))
     check("misspelled piece of shit is real rudeness",
           bool(A._RUDE_RE.search("you're a pis of shi")))
     cold = A._cold_schedule(sched, {"text": "you moron"})
     check("cold schedule keeps the facts",
-          "14:00" in cold and "16:00" in cold, cold)
+          "elective" in cold.lower() and "wireless" in cold.lower(), cold)
     check("cold schedule stays cold",
           "dont ask me again" in cold and "you got" not in cold, cold)
     check("an already cold schedule line is left alone",
@@ -603,6 +603,20 @@ async def test_starter() -> None:
     check("starter stops after ignored openers",
           not A._starter_ready(peer, dt.datetime.now()))
     A.meta_set(f"starter_unanswered:{peer}", 0)
+    # A DM dropped during a short reconnect must be found on the next sweep.
+    real_backfill = A.dm_backfill
+    swept = []
+    async def fake_backfill(bot, worker, owners, since, **_kw):
+        swept.append(round(time.time() - since))
+        return {"peers": 1, "queued": 1}
+    A.dm_backfill = fake_backfill
+    A.meta_set("dm_sweep_ts", time.time() - 3600)
+    try:
+        stats = await A.dm_sweep_once(None, lambda: object(), ["1"])
+    finally:
+        A.dm_backfill = real_backfill
+    check("dm sweep looks back past the gap", swept and swept[0] >= 1200, str(swept))
+    check("dm sweep reports what it recovered", stats.get("queued") == 1, str(stats))
     old_ready = A.llm_ready
     A.llm_ready = lambda: False
     am = "999000333"
@@ -629,6 +643,48 @@ async def test_starter() -> None:
         A.db().execute("delete from peer_modes where peer in (?,?)",
                        (peer, am))
         A.db().commit()
+
+
+async def test_resolve_cache() -> None:
+    print("\n\033[1musername cache and flood gate\033[0m")
+    A._FLOOD_UNTIL[0] = 0.0
+    A.meta_set("flood_until", "0")
+    A.db().execute("delete from entity_cache "
+                   "where ref='learnpython3' or username='learnpython3'")
+    A.db().commit()
+    calls: list = []
+
+    class Ent:
+        id = -1001345965225
+        access_hash = 123456789
+        username = "LearnPython3"
+        title = "Learn Python channel"
+        forum = False
+
+    class Client:
+        async def get_entity(self, ref):
+            calls.append(ref)
+            return Ent()
+
+    ent = await A.resolve_source(Client(), "@LearnPython3")
+    check("resolves a source once",
+          len(calls) == 1 and getattr(ent, "id", None) == -1001345965225,
+          str(calls))
+    peer = A.cached_peer("@LearnPython3")
+    check("caches the access hash",
+          peer is not None and peer.channel_id == 1345965225, str(peer))
+    calls.clear()
+    ent2 = await A.resolve_source(Client(), "@LearnPython3")
+    check("second lookup uses the cache",
+          not calls and getattr(ent2, "channel_id", None) == 1345965225,
+          str(calls))
+    A.meta_set("flood_until", str(time.time() + 3600))
+    calls.clear()
+    ent3 = await A.resolve_source(Client(), "@UnknownNewChannel")
+    check("flood gate stops new lookups", ent3 is None and not calls,
+          str(calls))
+    A._FLOOD_UNTIL[0] = 0.0
+    A.meta_set("flood_until", "0")
 
 
 async def test_rag() -> None:
@@ -670,6 +726,7 @@ async def main() -> int:
     await test_dm_memory()
     await test_learning()
     await test_starter()
+    await test_resolve_cache()
     await test_commands()
     await test_chat()
     await test_buttons()
