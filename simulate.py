@@ -779,6 +779,59 @@ def test_model_cleanup() -> None:
           "Just a reply.")
 
 
+def test_event_answer() -> None:
+    print("\n\033[1mevent answer\033[0m")
+    ref = "-1002943630631"
+    old_sources = A.SET.get("class_sources")
+    A.SET["class_sources"] = [ref]
+    now = time.time()
+    day = dt.date.today()
+    at = lambda h, m, base=day: dt.datetime.combine(
+        base, dt.time(h, m)).timestamp()
+    rows = [
+        ("sim-ev-1", "Discussion", 9001, "Is he in", at(10, 9)),
+        ("sim-ev-2", "Discussion", 9002, "Yes", at(10, 17)),
+        ("sim-ev-3", "Discussion", 9003, "Quiz eyale new", at(10, 17)),
+        ("sim-ev-4", "Discussion", 9004,
+         "And sm other shi Come thru fast before he closes the door",
+         at(10, 20)),
+        ("sim-ev-5", "Announcements", 9005,
+         "Tomorrow’s schedule 4:00-6:00LT: AI 7:30-8:30LT: Wireless",
+         at(20, 58, day - dt.timedelta(days=1))),
+    ]
+    for key, topic, mid, text, ts in rows:
+        A.db().execute(
+            "insert or replace into class_knowledge(key,ref,topic_id,"
+            "topic_name,msg_id,kind,text,link,ts,first_seen,edited) "
+            "values (?,?,?,?,?,?,?,?,?,?,?)",
+            (key, ref, 9, topic, mid, "post", text, "", ts, now, now))
+    A.db().commit()
+    try:
+        low = A._fix_class_typos(
+            "what just happen today in the class do they take quize")
+        check("event question is recognised", A._event_ask(low))
+        check("upcoming quiz stays a schedule question",
+              not A._event_ask("when is the quiz"))
+        card = A.event_answer_card("did we take a quiz today")
+        check("quiz answer is direct", "Yes" in card and "quiz" in card.lower(),
+              card.splitlines()[1] if len(card.splitlines()) > 1 else card)
+        check("quiz answer cites the post and time",
+              "Quiz eyale new" in card and "10:17" in card)
+        check("older schedule is labelled as a plan",
+              "Earlier plan" in card and "Tomorrow" in card)
+        recap = A.event_answer_card("what happened in class today")
+        check("recap keeps the day timeline",
+              "Quiz eyale new" in recap and "Is he in" in recap)
+    finally:
+        A.db().execute(
+            "delete from class_knowledge where key like 'sim-ev-%'")
+        A.db().commit()
+        if old_sources is None:
+            A.SET.pop("class_sources", None)
+        else:
+            A.SET["class_sources"] = old_sources
+
+
 async def main() -> int:
     parser = argparse.ArgumentParser(description="Fake-event simulation")
     parser.add_argument("--rag", action="store_true",
@@ -792,6 +845,7 @@ async def main() -> int:
     test_review()
     test_prompts()
     test_model_cleanup()
+    test_event_answer()
     await test_dm_memory()
     await test_learning()
     await test_starter()

@@ -11210,6 +11210,156 @@ def _is_past_question(low: str) -> bool:
     return False
 
 
+_EVENT_ASK = re.compile(
+    r"\b(?:what (?:just )?(?:happened|happen|happening|went down)"
+    r"|what did (?:we|i|they) (?:do|miss)"
+    r"|did (?:we|i|you|they) (?:take|have|write|do) "
+    r"(?:a |an |any )?(?:quiz|test|exam)"
+    r"|(?:was|were) (?:there )?(?:a |an |any )?(?:quiz|test|exam)"
+    r"|(?:quiz|test|exam) (?:today|this (?:morning|afternoon|evening)|"
+    r"in class)|today.*(?:quiz|test|exam)"
+    r"|what(?:'s| is) (?:happening|going on) (?:today|in class)"
+    r"|did (?:the|my) (?:teacher|instructor|prof(?:essor)?|lecturer) "
+    r"(?:give|take|have|do))\b", re.IGNORECASE)
+
+_UPCOMING_CUE = re.compile(
+    r"\b(?:when|what time|what date|which day|tomorrow|next week|"
+    r"upcoming|coming up|how many days|how long)\b", re.IGNORECASE)
+
+
+def _event_ask(low: str) -> bool:
+    """True for 'what happened today / did we take a quiz' questions."""
+    if _UPCOMING_CUE.search(low) and not re.search(
+            r"\b(?:happened|did (?:we|i|they)|was there|today)\b", low):
+        return False
+    return bool(_EVENT_ASK.search(low))
+
+
+def _event_window(low: str) -> tuple[float, float | None, str]:
+    """Start, end and label for a 'today / yesterday / this week' question."""
+    today = dt.date.today()
+    if "yesterday" in low or "last night" in low:
+        day = today - dt.timedelta(days=1)
+        start = dt.datetime.combine(day, dt.time.min).timestamp()
+        return start, start + 86400, "yesterday"
+    if "this week" in low or "last week" in low:
+        day = today - dt.timedelta(days=6)
+        return dt.datetime.combine(day, dt.time.min).timestamp(), None, \
+            "this week"
+    start = dt.datetime.combine(today, dt.time.min).timestamp()
+    return start, None, "today"
+
+
+def _class_posts_since(start: float, end: float | None = None,
+                       limit: int = 160) -> list[dict]:
+    """Real class posts in a time window, oldest first, empties dropped."""
+    refs = {str(r) for r in class_sources()}
+    clause = " and ts < ?" if end else ""
+    args = [start] + ([end] if end else []) + [limit]
+    rows = db().execute(
+        "select ref,msg_id,topic_name,text,ts,link from class_knowledge "
+        "where ts >= ?" + clause + " and coalesce(kind,'')<>'deleted' "
+        "order by ts asc limit ?", args).fetchall()
+    out: list[dict] = []
+    for ref, mid, topic, text, ts, link in rows:
+        if str(ref) not in refs:
+            continue
+        body = " ".join((text or "").split())
+        if not body or body in _RAG_EMPTY or len(body) < 2:
+            continue
+        if out and body == out[-1]["text"]:
+            continue
+        out.append({"ref": str(ref), "msg_id": int(mid or 0),
+                    "topic": topic or "class", "text": body,
+                    "ts": float(ts or 0), "link": link or ""})
+    return out[-max(1, int(limit)):]
+
+
+def _previous_plan(start: float) -> dict | None:
+    """The latest schedule post *before* this window, so plans are not news."""
+    rows = _class_posts_since(start - 36 * 3600, start, limit=120)
+    plans = [r for r in rows
+             if re.search(r"\b(?:schedule|timetable)\b", r["text"],
+                          re.IGNORECASE)]
+    if not plans:
+        return None
+    return max(plans, key=lambda r: (
+        r["topic"].strip().lower() == "announcements", r["ts"]))
+
+
+def _clock(ts: float) -> str:
+    return dt.datetime.fromtimestamp(ts).strftime("%H:%M")
+
+
+def _clock_short(ts: float) -> str:
+    return dt.datetime.fromtimestamp(ts).strftime("%a %H:%M")
+
+
+def event_answer_card(question: str) -> str:
+    """Answer 'what happened today' from the actual posts, newest wins."""
+    low = _fix_class_typos((question or "").lower())
+    start, end, label = _event_window(low)
+    rows = _class_posts_since(start, end)
+    where = (f"{label} · {dt.datetime.fromtimestamp(start):%a %d %b}")
+    if not rows:
+        return ui.card(f"🕘 **Class · {where}**", [
+            "No class posts in this window yet.",
+            "I will not guess what happened."],
+            "Real class posts only · nothing invented")
+
+    wants_quiz = bool(re.search(
+        r"\b(?:quiz|quizzes|test|tests|exam|exams|midterm|assessment)\b", low))
+    event_re = re.compile(
+        r"\b(?:quiz|quizzes|test|tests|exam|exams|midterm|assessment)\b",
+        re.IGNORECASE)
+    if wants_quiz:
+        hits = [r for r in rows if event_re.search(r["text"])]
+        if hits:
+            lines = [f"✅ **Yes — a quiz/test came up {label}.**"]
+            for r in hits[-3:]:
+                lines.append(f"• {_clock(r['ts'])} · {r['topic']} — "
+                             f"“{ui.clip(r['text'], 190)}”")
+            latest = rows[-1]
+            if latest["ts"] > hits[-1]["ts"]:
+                lines.append(f"• {_clock(latest['ts'])} · {latest['topic']} "
+                             f"— “{ui.clip(latest['text'], 190)}”")
+            plan = _previous_plan(start)
+            if plan:
+                lines += [
+                    "",
+                    f"_Earlier plan · {_clock_short(plan['ts'])} · "
+                    f"{plan['topic']}: “{ui.clip(plan['text'], 150)}”_",
+                    "_A plan is not a report; the newer posts above are._"]
+            return ui.card("🕘 **Quiz check**", lines,
+                           "Read from real class posts · times are local · "
+                           "newest wins")
+        plan = _previous_plan(start)
+        note = ("The only schedule post is older than this window — it "
+                "lists plans, not what happened." if plan else
+                "I checked every post in this window; nothing is guessed.")
+        return ui.card("🕘 **Quiz check**", [
+            f"No class post {label} confirms a quiz or test.", note],
+            "Real class posts only")
+
+    sig = re.compile(
+        r"\b(?:quiz|quizzes|test|tests|exam|exams|midterm|assignment|"
+        r"deadline|cancel|no class|room|hall|lab|submit|is he in|come|door|"
+        r"teacher|instructor|prof)\b", re.IGNORECASE)
+    picked = [r for r in rows if sig.search(r["text"])]
+    rest = [r for r in rows if r not in picked]
+    chosen = (picked + rest)[-10:]
+    chosen.sort(key=lambda r: r["ts"])
+    lines = [f"• {_clock(r['ts'])} · {r['topic']} — "
+             f"“{ui.clip(r['text'], 170)}”" for r in chosen]
+    plan = _previous_plan(start)
+    if plan:
+        lines += ["",
+                  f"_Earlier plan · {_clock_short(plan['ts'])} · "
+                  f"{plan['topic']}: “{ui.clip(plan['text'], 150)}”_"]
+    return ui.card(f"🕘 **Class · {where}**", lines,
+                   "Read from real class posts · times are local")
+
+
 def _past_event_rows(term: str = "", limit: int = 8) -> list[dict]:
     """Past exams/deadlines that a real class post still proves."""
     today = dt.date.today().isoformat()
@@ -15010,6 +15160,15 @@ async def chat(worker, uid: int, text: str, event) -> None:
             and re.search(r"\b(class(?:es)?|course|lecture|instructor|"
                           r"group|section)\b", low)):
         await event.respond(class_brief_card(7), buttons=class_brief_buttons(7))
+        return
+    if _event_ask(low) and (_class_cue(low) or _course_labels(low)):
+        # "did we take a quiz / what just happened today" is about events,
+        # not the timetable and not the list of exam dates.
+        await event.respond(
+            event_answer_card(body),
+            buttons=[[Button.inline("📚 Class brief", b"cls:brief"),
+                      Button.inline("🗓 Schedule", b"menu:schedule")],
+                     [Button.inline("🏠 Menu", b"menu:home")]])
         return
     if re.search(r"\b(what happened|what did i miss|recap|catch me up|"
                  r"what was going on|any update)\b", low):
