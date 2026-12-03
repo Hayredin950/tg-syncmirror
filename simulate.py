@@ -763,6 +763,22 @@ async def test_rag() -> None:
           f"{time.time() - t0:.2f}s")
 
 
+def test_model_cleanup() -> None:
+    print("\n\033[1mllm cleanup\033[0m")
+    fenced = A._strip_reasoning(
+        "```think\nweigh the options\n```\nUse the lab door.")
+    check("think fence removed", fenced == "Use the lab door.", fenced)
+    tagged = A._strip_reasoning(
+        "<thinking>check dates</thinking>The exam is Friday.")
+    check("thinking tag removed", tagged == "The exam is Friday.", tagged)
+    jsonish = A._strip_reasoning(
+        "```reasoning\n{\"fake\": true}\n```\n{\"answer\":\"ok\"}")
+    check("reasoning before JSON removed", jsonish == "{\"answer\":\"ok\"}",
+          jsonish)
+    check("plain text untouched", A._strip_reasoning("Just a reply.") ==
+          "Just a reply.")
+
+
 async def main() -> int:
     parser = argparse.ArgumentParser(description="Fake-event simulation")
     parser.add_argument("--rag", action="store_true",
@@ -775,6 +791,7 @@ async def main() -> int:
     test_routing()
     test_review()
     test_prompts()
+    test_model_cleanup()
     await test_dm_memory()
     await test_learning()
     await test_starter()

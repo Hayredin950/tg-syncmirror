@@ -1442,6 +1442,28 @@ def _nvidia_models() -> list[str]:
 _NVIDIA_BASE = "https://integrate.api.nvidia.com/v1"
 _BAD_KEYS: dict[str, float] = {}
 
+# Some OpenAI-compatible providers (Qwen, DeepSeek, Nemotron variants) put a
+# scratchpad inside `content` instead of a separate reasoning field.
+_THINK_FENCE = re.compile(
+    r"```(?:think|thinking|reasoning|analysis)\b[^\n]*\n.*?```",
+    re.IGNORECASE | re.DOTALL)
+_THINK_TAG = re.compile(
+    r"<(think|thinking|thought|reasoning|analysis)\b[^>]*>.*?</\1\s*>",
+    re.IGNORECASE | re.DOTALL)
+_THINK_OPEN = re.compile(
+    r"<(?:think|thinking|thought|reasoning|analysis)\b[^>]*>.*\Z",
+    re.IGNORECASE | re.DOTALL)
+
+
+def _strip_reasoning(text: str) -> str:
+    """Drop a model scratchpad so it never reaches Telegram or JSON parsing."""
+    if not text:
+        return ""
+    out = _THINK_FENCE.sub("", text)
+    out = _THINK_TAG.sub("", out)
+    out = _THINK_OPEN.sub("", out)
+    return out.strip()
+
 
 def _providers(kind: str = "text", prefer_human: bool = False):
     """(base, keys, models) groups in the order they should be tried.
@@ -1539,7 +1561,7 @@ async def llm_json(system: str, user: str, fallback: dict, *,
             out = await asyncio.to_thread(_llm_call, payload, wait, key, base)
             choice = (out.get("choices") or [{}])[0]
             message = choice.get("message") or {}
-            text = (message.get("content") or "").strip()
+            text = _strip_reasoning(message.get("content") or "")
             if (not text and choice.get("finish_reason") == "length"
                     and message.get("reasoning_content")):
                 # hidden reasoning ate the budget; give it room once
@@ -1548,7 +1570,7 @@ async def llm_json(system: str, user: str, fallback: dict, *,
                                               base)
                 choice = (out.get("choices") or [{}])[0]
                 message = choice.get("message") or {}
-                text = (message.get("content") or "").strip()
+                text = _strip_reasoning(message.get("content") or "")
             if "{" not in text or "}" not in text:
                 raise ValueError("empty content")
             data = json.loads(text[text.index("{"): text.rindex("}") + 1])
@@ -8022,10 +8044,18 @@ async def command(event, cmd: str, args: list[str]) -> bool:
         btns = [[Button.inline("📚 Class brief", b"cls:brief"),
                  Button.inline("🗓 Schedule", b"menu:schedule")],
                 [Button.inline("🏠 Menu", b"menu:home")]]
+        # A deep answer plus 20 sources can pass Telegram's 4096-char limit.
+        # Split at natural boundaries; only the first part edits the placeholder.
+        parts = split_text(card, 3400)
+        head = parts[0] + (f"\n\n`1/{len(parts)}`" if len(parts) > 1 else "")
         try:
-            await note.edit(card, buttons=btns)
+            await note.edit(head, buttons=btns if len(parts) == 1 else None)
         except Exception:
-            await event.respond(card, buttons=btns)
+            await event.respond(head,
+                                buttons=btns if len(parts) == 1 else None)
+        for i, part in enumerate(parts[1:], 2):
+            await event.respond(part + f"\n\n`{i}/{len(parts)}`",
+                                buttons=btns if i == len(parts) else None)
         return True
 
     if cmd in ("/eval", "/evals"):
@@ -10673,7 +10703,7 @@ async def llm_text(messages: list, fallback: str,
             out = await asyncio.to_thread(_llm_call, payload, 45, key, base)
             choice = (out.get("choices") or [{}])[0]
             message = choice.get("message") or {}
-            text = (message.get("content") or "").strip()
+            text = _strip_reasoning(message.get("content") or "")
             if (not text and choice.get("finish_reason") == "length"
                     and message.get("reasoning_content")):
                 payload["max_tokens"] = max(max_tokens * 2, 2400)
@@ -10681,7 +10711,7 @@ async def llm_text(messages: list, fallback: str,
                                               base)
                 choice = (out.get("choices") or [{}])[0]
                 message = choice.get("message") or {}
-                text = (message.get("content") or "").strip()
+                text = _strip_reasoning(message.get("content") or "")
             if text:
                 _remember_good(model, [key], key)
                 return text
