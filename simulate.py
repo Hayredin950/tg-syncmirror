@@ -832,6 +832,96 @@ def test_event_answer() -> None:
             A.SET["class_sources"] = old_sources
 
 
+async def test_conversation() -> None:
+    print("\n\033[1mconversation memory\033[0m")
+    ref = "-1002943630631"
+    old_sources = A.SET.get("class_sources")
+    A.SET["class_sources"] = [ref]
+    now = time.time()
+    today = dt.date.today()
+    at = lambda h, m: dt.datetime.combine(today, dt.time(h, m)).timestamp()
+    rows = [
+        ("sim-conv-1", "Discussion", 9101, "Is he in", at(10, 9)),
+        ("sim-conv-2", "Discussion", 9102, "Yes", at(10, 17)),
+        ("sim-conv-3", "Discussion", 9103, "Quiz eyale new", at(10, 17)),
+    ]
+    for key, topic, mid, text, ts in rows:
+        A.db().execute(
+            "insert or replace into class_knowledge(key,ref,topic_id,"
+            "topic_name,msg_id,kind,text,link,ts,first_seen,edited) "
+            "values (?,?,?,?,?,?,?,?,?,?,?)",
+            (key, ref, 9, topic, mid, "post", text, "", ts, now, now))
+    A.db().commit()
+    A.db().execute("delete from chat")
+    A.db().commit()
+    old_ready, old_json, old_rag = A.llm_ready, A.llm_json, A.rag_context
+    try:
+        ev = FakeEvent()
+        await A.chat(None, 999003, "did we take a quiz today", ev)
+        turn = A.last_chat_turn()
+        check("a shortcut card is remembered as the last turn",
+              bool(turn) and "quiz" in (turn[0] or "").lower()
+              and "Quiz eyale new" in (turn[1] or ""),
+              (turn[1] or "").splitlines()[0] if turn else "no turn")
+
+        async def says_followup(system, user, fallback, **_kw):
+            return {"follow_up": True,
+                    "answer": "The posts do not name the course — Eyob only "
+                              "said 'Quiz eyale new'."}
+
+        async def no_rag(*_a, **_kw):
+            return ""
+
+        A.llm_ready = lambda: True
+        A.llm_json = says_followup
+        A.rag_context = no_rag
+        ev = FakeEvent()
+        await A.chat(None, 999003, "what course was it", ev)
+        check("a follow-up is answered from the previous turn",
+              "do not name the course" in (ev.text or ""),
+              (ev.text or "").splitlines()[0] if ev.text else "no text")
+        turn = A.last_chat_turn()
+        check("the follow-up is remembered too",
+              bool(turn) and turn[0] == "what course was it")
+
+        async def says_new_topic(system, user, fallback, **_kw):
+            return {"follow_up": False}
+
+        A.llm_json = says_new_topic
+        ev = FakeEvent()
+        await A.chat(None, 999003, "when is the wireless exam", ev)
+        check("a standalone question is not treated as a follow-up",
+              "Exams" in (ev.text or "")
+              or "wireless" in (ev.text or "").lower(),
+              (ev.text or "").splitlines()[0] if ev.text else "no text")
+
+        async def no_model(system, user, fallback, **_kw):
+            return {"follow_up": None}
+
+        A.db().execute("delete from chat")
+        A.db().commit()
+        A.chat_turn_add("did we take a quiz today",
+                        "🕘 Quiz check\n✅ Yes — a quiz/test came up today.\n"
+                        "• 10:17 · Discussion — “Quiz eyale new”")
+        A.llm_json = no_model
+        ev = FakeEvent()
+        await A.chat(None, 999003, "what course was it", ev)
+        check("when the model is down the previous turn is kept",
+              "last answer" in (ev.text or "")
+              and "Quiz eyale new" in (ev.text or ""),
+              (ev.text or "").splitlines()[0] if ev.text else "no text")
+    finally:
+        A.llm_ready, A.llm_json, A.rag_context = old_ready, old_json, old_rag
+        A.db().execute(
+            "delete from class_knowledge where key like 'sim-conv-%'")
+        A.db().execute("delete from chat")
+        A.db().commit()
+        if old_sources is None:
+            A.SET.pop("class_sources", None)
+        else:
+            A.SET["class_sources"] = old_sources
+
+
 async def main() -> int:
     parser = argparse.ArgumentParser(description="Fake-event simulation")
     parser.add_argument("--rag", action="store_true",
@@ -853,6 +943,7 @@ async def main() -> int:
     await test_resolve_cache()
     await test_commands()
     await test_chat()
+    await test_conversation()
     await test_buttons()
     if args.rag:
         await test_rag()

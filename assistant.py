@@ -15133,8 +15133,226 @@ def rules_buttons() -> list[list[Button]]:
     return buttons
 
 
+def chat_turn_add(question: str, answer: str) -> None:
+    """Remember one exchange so the next message can refer back to it."""
+    q = " ".join((question or "").split())[:1500]
+    a = (answer or "").strip()[:4000]
+    if not q or not a:
+        return
+    try:
+        rows = db().execute(
+            "select role, text from chat order by id desc limit 2").fetchall()
+        if (len(rows) == 2 and rows[0][0] == "assistant"
+                and rows[0][1] == a and rows[1][0] == "user"
+                and rows[1][1] == q):
+            return
+        db().execute("insert into chat(role, text, ts) values ('user',?,?)",
+                     (q, time.time()))
+        db().execute("insert into chat(role, text, ts) values ('assistant',?,?)",
+                     (a, time.time()))
+        db().commit()
+        db().execute("delete from chat where id not in "
+                     "(select id from chat order by id desc limit 120)")
+        db().commit()
+    except Exception as e:
+        log(f"chat turn: {type(e).__name__}: {e}")
+
+
+def last_chat_turn() -> tuple[str, str, float] | None:
+    """The latest question/answer pair and when it was answered."""
+    rows = db().execute(
+        "select role, text, ts from chat order by id desc limit 8").fetchall()
+    answer = None
+    for role, text, ts in rows:
+        if role == "assistant" and answer is None:
+            answer = (text, ts)
+        elif role == "user" and answer is not None:
+            return text, answer[0], float(answer[1] or 0)
+    return None
+
+
+_FOLLOW_REF = re.compile(
+    r"\b(?:it|its|that|this|these|those|they|them|their|which|one|other|"
+    r"same|again|also|why|how many|how much|who|where)\b", re.I)
+_SELF_TIME = re.compile(
+    r"\b(?:today|tonight|yesterday|tomorrow|morning|afternoon|evening|"
+    r"this week|next week|last week|monday|tuesday|wednesday|thursday|"
+    r"friday|saturday|sunday|january|february|march|april|june|july|"
+    r"august|september|october|november|december|"
+    r"\d{1,2}[:/.]\d{1,2})\b", re.I)
+
+
+def _followup_candidate(low: str) -> bool:
+    """True when a message is short/elliptical enough to need the last turn.
+
+    This is a language shape, not a phrase list: a message that names its own
+    time or a specific course stands alone, and a long message usually carries
+    its own subject.
+    """
+    if _SELF_TIME.search(low):
+        return False
+    if _course_labels(low) and re.search(
+            r"\b(?:when|what time|what date|which day|where|how long|"
+            r"how many|how soon)\b", low):
+        return False
+    if len(low.split()) <= 8:
+        return True
+    return bool(_FOLLOW_REF.search(low))
+
+
+def _followup_context(prev_q: str, prev_a: str, body: str,
+                      prev_ts: float, rag_block: str) -> str:
+    """A narrow window around the event the previous turn described.
+
+    Unrelated upcoming exams are the main source of wrong guesses, so a
+    follow-up sees the posts and activity around the exchange it refers to.
+    A card about "yesterday" points one day before the exchange, not at today.
+    """
+    parts = []
+    if prev_ts:
+        base = dt.date.fromtimestamp(prev_ts)
+        blob = f"{prev_q} {prev_a}".lower()
+        if "day before" in blob:
+            event_day = base - dt.timedelta(days=2)
+        elif "yesterday" in blob or "last night" in blob:
+            event_day = base - dt.timedelta(days=1)
+        else:
+            event_day = base
+        start = dt.datetime.combine(
+            event_day - dt.timedelta(days=2), dt.time.min).timestamp()
+        end = dt.datetime.combine(
+            event_day + dt.timedelta(days=1), dt.time.min).timestamp()
+        rows = _class_posts_since(start, end, limit=160)
+        if rows:
+            parts.append(
+                "Class posts around the previous exchange:\n" + "\n".join(
+                    f"- {dt.datetime.fromtimestamp(r['ts']):%d %b %H:%M} "
+                    f"{r['topic']}: {ui.clip(r['text'], 180)}"
+                    for r in rows[-50:]))
+        for day in (event_day, event_day - dt.timedelta(days=1)):
+            off = (dt.date.today() - day).days
+            if 0 <= off <= 5:
+                act = activity_digest(off, 22)
+                if act:
+                    parts.append(f"Owner activity on {day:%a %d %b}:\n{act}")
+    if rag_block:
+        parts.append("Retrieved class posts for this question:\n" + rag_block)
+    parts.append(f"Now: {dt.datetime.now():%Y-%m-%d %H:%M %A}")
+    return "\n\n".join(parts)
+
+
+async def followup_answer(body: str, event) -> bool:
+    """Answer a message that only makes sense against the previous turn.
+
+    The model decides whether this is a follow-up; it is not tied to any
+    particular phrasing. When it is, the previous exchange plus the normal
+    grounded context are the only facts it may use.
+    """
+    turn = last_chat_turn()
+    if not turn or not llm_ready():
+        return False
+    low = _fix_class_typos(body.lower())
+    if not _followup_candidate(low):
+        return False
+    prev_q, prev_a, prev_ts = turn
+    if prev_ts and time.time() - prev_ts > 12 * 3600:
+        # A turn from a different session is not the context for this message.
+        return False
+    if " ".join(body.split()).lower() == prev_q.strip().lower():
+        return False
+    now = dt.datetime.now()
+    when = (dt.datetime.fromtimestamp(prev_ts).strftime("%a %d %b %Y %H:%M")
+            if prev_ts else "earlier")
+    rag_block = ""
+    if _class_cue(body) or _class_cue(prev_q) or _course_labels(body):
+        rag_block = await rag_context(f"{prev_q} {prev_a} {body}", 8,
+                                      fast=True)
+    context = _followup_context(prev_q, prev_a, body, prev_ts, rag_block)[:7000]
+    system = (
+        "You are Synapse, continuing a Telegram conversation with Hayredin. "
+        f"Today is {now:%A %d %B %Y} and the local time is {now:%H:%M}. "
+        "First decide whether his new message depends on the previous exchange "
+        "to be understood. A follow-up is short or elliptical and relies on the "
+        "previous question or answer: pronouns such as it/that/they/which one, "
+        "'and the other', 'why', 'what course was it', 'how many'. A message "
+        "that can be fully understood on its own is NOT a follow-up, even when "
+        "it is about the same subject. If the message names its own time or "
+        "course, it is not a follow-up. "
+        "If it is not a follow-up, set follow_up to false and leave answer "
+        "empty. If it is a follow-up, answer it directly from the previous "
+        "turn and the context. The previous exchange happened at the time "
+        "shown with it. Resolve words like 'today', 'yesterday' or 'tomorrow' "
+        "against that exchange, not against the current date. If the previous "
+        "answer does not name the "
+        "course, look for a nearby message that identifies the class being "
+        "attended or discussed. A DM asking what someone missed in a named "
+        "class shortly after the event is a strong clue that the event belonged "
+        "to that class. In that case answer like 'The posts don't name it, but "
+        "it looks like <course> — <person> asked what they missed in the "
+        "<course> class right after the posts.' Do not cite a timetable or "
+        "exam notice as evidence. If no nearby message identifies a class, say "
+        "the posts do not name it. Never invent facts. Answer in 1-3 sentences, "
+        "no preamble. Reply as strict JSON: "
+        '{"follow_up": true or false, "answer": "..."}.'
+    )
+    user = (
+        f"Previous exchange ({when}):\n"
+        f"  Question: {prev_q}\n"
+        f"  Answer: {prev_a}\n\n"
+        f"New message: {body}\n\n"
+        f"Context:\n{context}"
+    )
+    res = await llm_json(system, user, {"follow_up": None}, fast=True,
+                         max_tokens=500, deadline=time.time() + 15)
+    decision = res.get("follow_up")
+    if decision is None:
+        # The model is unreachable. Keep the conversation on the previous
+        # turn instead of falling through to an unrelated card.
+        log("followup: model unavailable, kept the previous turn")
+        last = " ".join((prev_a or "").split())
+        await event.respond(
+            "I couldn't reach my language model just now. The last answer "
+            f"was: “{ui.clip(last, 300)}”. Ask the follow-up again in a moment.")
+        return True
+    if not decision:
+        return False
+    answer = (res.get("answer") or "").strip()
+    if not answer:
+        return False
+    await event.respond(answer)
+    return True
+
+
+class _ReplyTap:
+    """Delegates to the Telethon event and keeps every text it sends."""
+
+    def __init__(self, event):
+        self._event = event
+        self.sent: list[str] = []
+
+    def __getattr__(self, name):
+        return getattr(self._event, name)
+
+    async def respond(self, text, **kwargs):
+        msg = await self._event.respond(text, **kwargs)
+        if isinstance(text, str) and text.strip():
+            self.sent.append(text)
+        return msg
+
+
 async def chat(worker, uid: int, text: str, event) -> None:
-    """Answer a free-text DM with honest feedback and safe long splitting."""
+    """Answer a free-text DM, remembering the exchange for the next message."""
+    body = " ".join(text.split())
+    tap = _ReplyTap(event)
+    try:
+        await _chat_body(worker, uid, text, tap)
+    finally:
+        if tap.sent and not getattr(tap, "recorded", False):
+            chat_turn_add(body, tap.sent[-1])
+
+
+async def _chat_body(worker, uid: int, text: str, event) -> None:
+    """The routing body of `chat`; `event` may be a _ReplyTap."""
     body = " ".join(text.split())
 
     # small, deliberate shortcuts that keep the assistant predictable
@@ -15245,6 +15463,10 @@ async def chat(worker, uid: int, text: str, event) -> None:
         return
 
     # schedule questions are answered from the agenda table, never guessed
+    if await followup_answer(body, event):
+        # "what course was it" and other elliptical follow-ups belong to the
+        # previous answer, not to the schedule or exam shortcuts below.
+        return
     week_scope = bool(re.search(
         r"\b(this week|next week|near future|soon|upcoming|coming up)\b",
         low))
@@ -15417,14 +15639,8 @@ async def chat(worker, uid: int, text: str, event) -> None:
             for i, part in enumerate(chunks, 1):
                 await event.respond(part + (f"\n\n`{i}/{len(chunks)}`"
                                             if len(chunks) > 1 else ""))
-        db().execute("insert into chat(role, text, ts) values ('user',?,?)",
-                     (text[:1500], time.time()))
-        db().execute("insert into chat(role, text, ts) values ('assistant',?,?)",
-                     (answer[:4000], time.time()))
-        db().commit()
-        db().execute("delete from chat where id not in "
-                     "(select id from chat order by id desc limit 120)")
-        db().commit()
+        chat_turn_add(text, answer)
+        event.recorded = True
         log(f"chat: answered {len(answer)} chars in {len(chunks)} part(s)")
     except Exception as e:
         log(f"chat failed: {type(e).__name__}: {e}")
