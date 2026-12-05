@@ -1084,6 +1084,20 @@ async def test_orchestrator() -> None:
     T.conn().commit()
 
 
+async def test_mirror_echo() -> None:
+    """Mirror posts landing in the bot's own DM must never be answered."""
+    B.MIRROR_POSTED.clear()
+    B.MIRROR_POSTED[4242] = time.time()
+    check("mirror echo by id", B.is_mirror_echo(4242, "Full description", False))
+    check("mirror echo id consumed", 4242 not in B.MIRROR_POSTED)
+    check("mirror echo while busy", B.is_mirror_echo(1, "Assignments", True))
+    check("command while busy is not echo",
+          not B.is_mirror_echo(1, "/status", True))
+    check("owner text when idle is not echo",
+          not B.is_mirror_echo(1, "hello", False))
+    B.MIRROR_POSTED.clear()
+
+
 async def main() -> int:
     parser = argparse.ArgumentParser(description="Fake-event simulation")
     parser.add_argument("--rag", action="store_true",
@@ -1110,6 +1124,7 @@ async def main() -> int:
     await test_buttons()
     await test_task_bus()
     await test_orchestrator()
+    await test_mirror_echo()
     if args.rag:
         await test_rag()
 

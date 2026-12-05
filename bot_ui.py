@@ -121,6 +121,14 @@ LAST_JOB: dict[int, dict] = {}     # uid -> state of the last job
 JOBS: dict[int, list] = {}         # uid -> recent history rows
 VERIFY_CACHE: dict[int, dict] = {} # uid -> last on-demand check
 AUTO_START = int(os.environ.get("AUTO_START_SECS", "6"))
+# Ids of messages the mirror posted into the bot's own DM. They are the
+# owner's own content coming back in, not commands, so the bot must ignore
+# them instead of answering (which caused a reply loop on self-mirror).
+MIRROR_POSTED: dict[int, float] = {}
+MIRROR_POSTED_TTL = 900.0
+# A short window after a self-mirror job when plain text in the DM is still
+# considered mirrored content (covers a post that arrives just after the job).
+SELF_MIRROR_UNTIL = 0.0
 COUNTDOWNS: dict[int, asyncio.Task] = {}
 LIVE: set[asyncio.Task] = set()
 CALL_TIMEOUT = int(os.environ.get("CALL_TIMEOUT_SECS", "45"))
@@ -398,6 +406,22 @@ def bot_api(method: str, params: dict) -> dict:
 
 def is_allowed(uid: int, allowed: set[int]) -> bool:
     return not allowed or uid in allowed
+
+
+def is_mirror_echo(mid: int, text: str, busy: bool) -> bool:
+    """True when an incoming message is content the mirror itself posted.
+
+    Mirrored posts land in the bot's DM as ordinary messages, so without this
+    the bot would answer them as if the owner had typed them. A recorded id is
+    exact; `busy` is the safety net for the moment between sending a post and
+    recording its id, when any plain text is still mirror traffic.
+    """
+    if mid and int(mid) in MIRROR_POSTED:
+        MIRROR_POSTED.pop(int(mid), None)
+        return True
+    if busy or time.time() < SELF_MIRROR_UNTIL:
+        return not (text or "").startswith("/")
+    return False
 
 
 def link_for(entity, msg_id: int, topic: int | None) -> str:
@@ -1772,6 +1796,8 @@ def make_args(topic, is_bot=None):
 
 async def run_job(client, st, status):
     """Mirror one unit at a time, in order; skip failures, never roll back."""
+    global SELF_MIRROR_UNTIL
+    job_start = time.time()
     def _t(msg):
         print(f"[job] {time.time():.1f} {msg}", flush=True)
     botc = client                      # the daemon client is the bot account
@@ -1789,6 +1815,29 @@ async def run_job(client, st, status):
         # to the server-side relay (and its batched fast path)
         st["protected"] = True
     target = st["target"]
+    # Is the destination this bot's own DM? Then everything the mirror posts
+    # arrives back as an incoming message to the bot. Remember the ids so the
+    # handler ignores them instead of answering its own mirrored text.
+    self_target = bool(
+        BOT_USERNAME and str(st.get("target_ref") or "").lstrip("@").lower()
+        == BOT_USERNAME.lower())
+    if not self_target:
+        try:
+            self_target = (
+                int(getattr(target, "id", 0) or 0)
+                == int(getattr(assistant, "BOT_RELAY_ID", 0) or 0) != 0)
+        except Exception:
+            self_target = False
+
+    def remember_posted(ids):
+        if not self_target:
+            return
+        now = time.time()
+        for i in ids:
+            MIRROR_POSTED[int(i)] = now
+        for k, ts in list(MIRROR_POSTED.items()):
+            if now - ts > MIRROR_POSTED_TTL:
+                MIRROR_POSTED.pop(k, None)
     try:
         if (getattr(source, "id", None) is not None
                 and getattr(target, "id", None) is not None
@@ -2126,6 +2175,7 @@ async def run_job(client, st, status):
             groups.append(got)
             senders.append((sender, starget))
             posted.extend(got)
+            remember_posted(got)
             posted_set.update(m.id for m in unit)
             stats["last"] = ui.clip(first.raw_text or kind_of(first), 36)
             await resume_mark(rkey, last.id)
@@ -2181,6 +2231,7 @@ async def run_job(client, st, status):
                     groups.append(got)
                     senders.append((client, target))
                     posted.extend(got)
+                    remember_posted(got)
                     posted_set.update(m.id for m in unit)
                     await resume_mark(rkey, unit[-1].id)
                 stats["done"] = n
@@ -2298,6 +2349,26 @@ async def run_job(client, st, status):
                 "posted": posted, "seconds": round(time.time() - t0, 1), "ok": ok,
             }, ensure_ascii=False) + "\n")
 
+    # Self-mirror guard: the bot and the user see different message ids in
+    # their DM, so read the chat as the bot and remember the ids it will get.
+    # Anything posted by this job is then ignored instead of being answered.
+    if self_target and bot_target is not None:
+        try:
+            recent = await asyncio.wait_for(
+                botc.get_messages(bot_target, limit=50), 20)
+            now = time.time()
+            for m in recent:
+                d = getattr(m, "date", None)
+                if m is None or d is None:
+                    continue
+                if d.timestamp() >= job_start - 10:
+                    MIRROR_POSTED[int(m.id)] = now
+        except Exception as e:
+            print(f"[self-mirror] id capture failed: "
+                  f"{type(e).__name__}: {e}", flush=True)
+    if self_target:
+        SELF_MIRROR_UNTIL = time.time() + 15
+
     return ok, links, posted, round(time.time() - t0, 1), failures
 
 
@@ -2405,6 +2476,11 @@ def main() -> None:
         if not is_allowed(uid, CFG["allowed"]):
             await event.respond(f"⛔ Not authorized.\nYour id: `{uid}`\n"
                                 "Ask the owner to add it to ALLOWED_USERS.")
+            return
+
+        # A post the mirror put into this chat is not a command. Never answer
+        # it, or self-mirroring starts a reply loop.
+        if is_mirror_echo(mid, text, BUSY):
             return
 
         if assistant.claims_text(uid, text):
