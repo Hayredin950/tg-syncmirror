@@ -1054,6 +1054,40 @@ def test_exam_dedupe() -> None:
     A.db().commit()
 
 
+def test_time_helpers() -> None:
+    """Durations and timestamps must use different helpers.
+
+    `_ago` once meant 'seconds elapsed' and later meant 'timestamp', so a
+    duration handed to the timestamp version read as tens of thousands of
+    days. Pin both contracts.
+    """
+    now = time.time()
+    check("ago_span reads a duration",
+          A._ago_span(30) == "just now" and A._ago_span(120) == "2 min ago",
+          A._ago_span(120))
+    check("ago reads a timestamp",
+          A._ago(now - 120).endswith("m ago"), A._ago(now - 120))
+    check("ago on a fresh timestamp is not days old",
+          A._ago(now).endswith("s ago"), A._ago(now))
+
+
+def test_discovery_helpers() -> None:
+    """The discovery fetchers rely on the two-argument _plain; keep it.
+
+    A second, single-argument _plain once shadowed this one and broke every
+    feed source with a TypeError, so pin the contract here.
+    """
+    check("plain truncates", A._plain("x" * 50, 10) == "x" * 10)
+    check("plain strips html", A._plain("<b>hi</b>  there") == "hi there")
+    check("plain_block strips headings",
+          A._plain_block("## Title\n\nbody") == "Title\nbody")
+    item = A._job_item("Python Engineer", "Acme", "Remote",
+                       "https://example.com/1", "<p>Build things</p>",
+                       "Test", job_type="full-time", tags="python")
+    check("job item builds", item.get("title") == "Python Engineer"
+          and item.get("summary") == "Build things", str(item))
+
+
 def test_course_materials() -> None:
     """Course aliases and file names decide which materials belong where."""
     lab = "HCIA-WLAN V3.0 Lab Guide (eNSP Pro).pdf"
@@ -1276,6 +1310,8 @@ async def main() -> int:
     test_event_answer()
     test_stale_topic()
     test_exam_dedupe()
+    test_time_helpers()
+    test_discovery_helpers()
     test_course_materials()
     await test_dm_memory()
     await test_learning()

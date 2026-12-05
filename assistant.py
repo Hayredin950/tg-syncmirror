@@ -3610,7 +3610,7 @@ async def post_checkin(worker, bot=None) -> None:
             now_ts = time.time()
             for _peer, who, oldest, _n in waiting_peers(3):
                 rows.append(f"• {ui.clip(who or _peer, 24)} · "
-                            f"{_ago(now_ts - float(oldest or now_ts))}")
+                            f"{_ago_span(now_ts - float(oldest or now_ts))}")
         rows.append("Tap below — nothing else needs doing today.")
         card = ui.card("☀️ **Today at a glance**", rows,
                        "Your feed keeps running on its own")
@@ -7035,7 +7035,7 @@ def topic_health(cat: str):
         return None
 
 
-def _ago(seconds: float) -> str:
+def _ago_span(seconds: float) -> str:
     seconds = max(0, int(seconds))
     if seconds < 90:
         return "just now"
@@ -7078,7 +7078,7 @@ def topics_card() -> str:
             ready += 1
         else:
             state = "🔴 unwired"
-        when = (_ago(now - last_ts) if last_ts else
+        when = (_ago_span(now - last_ts) if last_ts else
                 ("no post tracked yet" if nsrc else
                  ("next autofill" if wired else "not wired")))
         line = (f"{state} **{CAT_LABEL.get(cat, cat)}** · `{tid or '—'}`\n"
@@ -14103,7 +14103,7 @@ def _read_persona_file(name: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", raw).strip()
 
 
-def _plain(block: str) -> str:
+def _plain_block(block: str) -> str:
     block = re.sub(r"(?m)^#{1,6}\s*", "", block)
     return re.sub(r"\n{2,}", "\n", block).strip()
 
@@ -14130,12 +14130,12 @@ def owner_persona() -> str:
     inst = _read_persona_file("Instructions_for_Claude.md")
     parts: list[str] = []
 
-    head = _plain("\n".join(kb.splitlines()[:10]))
+    head = _plain_block("\n".join(kb.splitlines()[:10]))
     if head:
         parts.append(head)
     for section, limit in (("Summary", 520), ("Education", 420),
                            ("Technical Skills", 620), ("Projects", 900)):
-        block = _plain(_persona_section(kb, section))
+        block = _plain_block(_persona_section(kb, section))
         if block:
             parts.append(f"{section}:\n{block[:limit]}")
 
@@ -14144,7 +14144,7 @@ def owner_persona() -> str:
     method = _persona_section(inst, "MY REAL METHOD (new — say this "
                                     "honestly, never hide it)")
     style = _persona_section(inst, "HOW TO WORK WITH ME")
-    rules = "\n".join(_plain(x)[:420] for x in (truth, method, style) if x)
+    rules = "\n".join(_plain_block(x)[:420] for x in (truth, method, style) if x)
     if rules:
         parts.append("His own rules (obey them when speaking for him):\n"
                      + rules[:900])
@@ -14797,7 +14797,7 @@ def waiting_card() -> str:
     lines = []
     for peer, name, oldest, count in rows:
         lines.append(f"**{ui.clip(name or peer, 26)}** · "
-                     f"waiting {_ago(now - float(oldest or now))} · "
+                     f"waiting {_ago_span(now - float(oldest or now))} · "
                      f"{count} message(s)")
     return ui.card("⏳ **Waiting on you**", lines,
                    f"{len(rows)} conversation(s) · open `/drafts` to reply")
