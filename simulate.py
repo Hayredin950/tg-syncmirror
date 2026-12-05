@@ -73,6 +73,8 @@ import orchestrator as O        # noqa: E402
 DB_COPY = use_temp_db()
 A.DB_FILE = DB_COPY
 A._STORE = None
+# Tests may toggle settings; never let that touch the real settings file.
+A.SETTINGS_FILE = TMP / f"simulate-settings-{os.getpid()}.json"
 T.set_db(DB_COPY)
 
 PASS: list[str] = []
