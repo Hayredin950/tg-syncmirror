@@ -11170,7 +11170,8 @@ def _agenda_line(row) -> str:
 # ------------------------------------------------------- class summary ------
 
 _COURSES = (
-    ("wireless", "Wireless"), ("networking", "Networking"),
+    ("wireless", "Wireless"), ("wireless lan", "Wireless"),
+    ("wlan", "Wireless"), ("networking", "Networking"),
     ("network", "Networking"), ("formal", "Formal"), ("mobile", "Mobile"),
     ("artificial intelligence", "AI"), ("ai", "AI"),
     ("database", "Database"), ("computer architecture", "COA"),
@@ -11212,7 +11213,11 @@ def _course_labels(text: str) -> list[str]:
 
 
 def _labels_match(labels: list[str], text: str) -> bool:
-    """Whole-word course match; 'AI' must not match 'email' or 'said'."""
+    """Whole-word course match; 'AI' must not match 'email' or 'said'.
+
+    Aliases count too: a file named ``HCIA-WLAN...`` belongs to Wireless even
+    though the word "wireless" never appears, so fall back to the course key.
+    """
     if not labels:
         return True
     blob = " " + norm(text) + " "
@@ -11221,7 +11226,7 @@ def _labels_match(labels: list[str], text: str) -> bool:
         if word and re.search(rf"(?<![a-z0-9]){re.escape(word)}(?![a-z0-9])",
                               blob):
             return True
-    return False
+    return _course_key(text or "") in labels
 
 
 def _relative_day(d: dt.date, today: dt.date | None = None) -> str:
@@ -11858,10 +11863,8 @@ def exam_brief_card(term: str = "") -> str:
 
 
 def class_materials_card(days: int = 30, term: str = "") -> str:
-    groups = material_groups(days)
+    groups = _filtered_material_groups(term, days)
     labels = _course_labels(term)
-    if labels:
-        groups = {k: v for k, v in groups.items() if k in labels}
     lines = _materials_lines(groups, 8)
     if not lines:
         label = f" for {' / '.join(labels)}" if labels else ""
@@ -12043,11 +12046,26 @@ def _filtered_assignment_posts(term: str = "", limit: int = 6,
     return posts
 
 
+def _material_group_match(labels: list[str], name: str, group: dict) -> bool:
+    """A material group belongs to a course if its name or a file says so.
+
+    The Wireless lab guide was posted under a generic "AAU CS..." group, so
+    matching only the group name hid it. The file name is just as good a clue.
+    """
+    if not labels:
+        return True
+    if _labels_match(labels, name or ""):
+        return True
+    files = group.get("files") or []
+    return _labels_match(labels, " ".join(str(f) for f in files))
+
+
 def _filtered_material_groups(term: str = "", days: int = 30) -> dict:
     groups = material_groups(days)
     labels = _course_labels(term)
     if labels:
-        groups = {k: v for k, v in groups.items() if _labels_match(labels, k)}
+        groups = {k: v for k, v in groups.items()
+                  if _material_group_match(labels, k, v)}
     return groups
 
 

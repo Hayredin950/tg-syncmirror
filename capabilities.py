@@ -18,6 +18,7 @@ uses, so there is no second implementation to drift.
 
 from __future__ import annotations
 
+import datetime as dt
 import time
 
 import assistant as A
@@ -52,6 +53,18 @@ def register_all() -> None:
          "Search the indexed class posts and answer from them",
          _class_search,
          ["explain the wireless exam chapters", "what did the instructor say"])
+    _add("class.schedule",
+         "The day's schedule and the exams on it",
+         _class_schedule,
+         ["what's my schedule tomorrow", "what classes do I have tomorrow"])
+    _add("class.exams",
+         "Exam dates, countdowns and what they cover",
+         _class_exams,
+         ["when is the wireless exam", "next exams"])
+    _add("class.materials",
+         "Files posted for each course",
+         _class_materials,
+         ["any materials for wireless", "show the course files"])
     _add("dm.draft",
          "Write a reply in the owner's voice for a private message",
          _dm_draft,
@@ -103,6 +116,24 @@ async def _class_search(p: dict) -> dict:
         block = A.class_knowledge_context(query, limit, days)
     return {"text": (block or "").strip()
             or "Nothing in the class posts matches that yet.", "query": query}
+
+
+def _class_schedule(p: dict) -> dict:
+    offset = int(p.get("offset") or 0)
+    day = dt.date.today() + dt.timedelta(days=offset)
+    return {"text": A.schedule_card(day), "offset": offset}
+
+
+def _class_exams(p: dict) -> dict:
+    request = str(p.get("term") or "")
+    term = A._exam_course(request) or ""
+    return {"text": A.exam_brief_card(term), "term": term}
+
+
+def _class_materials(p: dict) -> dict:
+    days = int(p.get("days") or 30)
+    term = str(p.get("term") or "")
+    return {"text": A.class_materials_card(days, term), "days": days}
 
 
 async def _dm_draft(p: dict) -> dict:

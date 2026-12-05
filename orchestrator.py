@@ -35,11 +35,21 @@ _FEED = re.compile(
     r"opportunit(?:y|ies)|what'?s new)\b", re.I)
 _STATUS = re.compile(r"\b(status|health|healthy|alive|running|uptime)\b", re.I)
 _DRAFT = re.compile(r"\b(draft|reply|respond|answer)\b", re.I)
+_SCHEDULE = re.compile(r"\b(schedule|timetable|time\s*table)\b", re.I)
+_MATERIAL = re.compile(
+    r"\b(materials?|files?|pdfs?|slides?|handouts?|notes?)\b", re.I)
+_EXAMS = re.compile(r"\b(exams?|midterms?|finals?|quizzes?|quiz)\b", re.I)
+_WHEN = re.compile(
+    r"\b(when|date|dates|next|upcoming|schedule|timetable|time)\b", re.I)
+_TOMORROW = re.compile(r"\btomorrow\b", re.I)
 
 _HEAD = {
     "feed.digest": "🗞️ **Feed**",
     "class.today": "🎓 **Class**",
     "class.search": "🔎 **Class search**",
+    "class.schedule": "🗓️ **Schedule**",
+    "class.exams": "📝 **Exams**",
+    "class.materials": "📄 **Materials**",
     "dm.draft": "✍️ **Draft**",
     "assistant.status": "📊 **Status**",
     "mirror.plan": "🪞 **Mirror**",
@@ -58,10 +68,21 @@ def _rule_tasks(request: str) -> list[dict]:
     if _STATUS.search(request):
         add("assistant.status")
 
+    if _SCHEDULE.search(request):
+        add("class.schedule",
+            {"offset": 1 if _TOMORROW.search(request) else 0})
+
+    if _MATERIAL.search(request):
+        add("class.materials", {"days": 30, "term": request})
+
+    if _EXAMS.search(request) and _WHEN.search(request):
+        add("class.exams", {"term": request})
+
     if _CLASS.search(request):
         if _RECENCY.search(request):
             add("class.today", {"days": 7})
-        else:
+        elif not any(t["kind"] in ("class.exams", "class.materials",
+                                   "class.schedule") for t in found):
             add("class.search", {"query": request, "limit": 6, "days": 30})
 
     if _FEED.search(request):

@@ -1054,6 +1054,28 @@ def test_exam_dedupe() -> None:
     A.db().commit()
 
 
+def test_course_materials() -> None:
+    """Course aliases and file names decide which materials belong where."""
+    lab = "HCIA-WLAN V3.0 Lab Guide (eNSP Pro).pdf"
+    check("wlan is a Wireless alias",
+          A._course_key(lab) == "Wireless", A._course_key(lab))
+    check("file name matches the Wireless label",
+          A._labels_match(["Wireless"], lab))
+    check("file name does not match another course",
+          not A._labels_match(["Formal"], lab))
+    check("material group matches by file name",
+          A._material_group_match(
+              ["Wireless"], "AAU CS-4th-S1-2026", {"files": [lab]}))
+    check("material group matches by group name",
+          A._material_group_match(
+              ["Formal"], "Formal", {"files": ["chapter1.pdf"]}))
+    check("material group rejects a different course",
+          not A._material_group_match(
+              ["Formal"], "Other", {"files": [lab]}))
+    check("no labels keeps every group",
+          A._material_group_match([], "Anything", {"files": []}))
+
+
 async def test_task_bus() -> None:
     """The durable bus: enqueue, idempotency, claim, complete, retry, stale."""
     T.register("sim.echo", lambda p: {"echo": p.get("x")})
@@ -1124,6 +1146,16 @@ async def test_orchestrator() -> None:
     p = O.plan("explain the wireless exam chapters")
     check("plan class search",
           any(t["kind"] == "class.search" for t in p["tasks"]), str(p))
+    p = O.plan("what's my schedule tomorrow")
+    check("plan schedule",
+          [t["kind"] for t in p["tasks"]] == ["class.schedule"]
+          and p["tasks"][0]["payload"].get("offset") == 1, str(p))
+    p = O.plan("any materials for wireless")
+    check("plan materials",
+          [t["kind"] for t in p["tasks"]] == ["class.materials"], str(p))
+    p = O.plan("when is the wireless exam")
+    check("plan exams",
+          [t["kind"] for t in p["tasks"]] == ["class.exams"], str(p))
     p = O.plan("")
     check("plan empty", p["tasks"] == [], str(p))
     p = O.plan("mirror https://t.me/x/10 https://t.me/x/20")
@@ -1136,6 +1168,11 @@ async def test_orchestrator() -> None:
     check("run status returns text",
           out.get("action") == "run" and bool(text), text[:80])
 
+    out = await O.run("when is the wireless exam", timeout=30)
+    text = (out.get("text") or "").strip()
+    check("run exams returns a card",
+          bool(text) and "Exams" in text, text[:80])
+
     out = await O.run("mirror https://t.me/x/10")
     check("run mirror returns links",
           out.get("action") == "mirror" and out.get("links") ==
@@ -1144,7 +1181,8 @@ async def test_orchestrator() -> None:
     kinds = {row["kind"] for row in C.describe()}
     check("capability registry",
           {"assistant.status", "class.today", "feed.digest",
-           "class.search", "mirror.plan"} <= kinds, str(sorted(kinds)))
+           "class.search", "class.schedule", "class.exams",
+           "class.materials", "mirror.plan"} <= kinds, str(sorted(kinds)))
 
     T.conn().execute("delete from tasks where kind like 'sim.%'")
     T.conn().commit()
@@ -1213,6 +1251,7 @@ async def main() -> int:
     test_event_answer()
     test_stale_topic()
     test_exam_dedupe()
+    test_course_materials()
     await test_dm_memory()
     await test_learning()
     await test_starter()
