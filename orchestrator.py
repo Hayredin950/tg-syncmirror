@@ -42,6 +42,13 @@ _EXAMS = re.compile(r"\b(exams?|midterms?|finals?|quizzes?|quiz)\b", re.I)
 _WHEN = re.compile(
     r"\b(when|date|dates|next|upcoming|schedule|timetable|time)\b", re.I)
 _TOMORROW = re.compile(r"\btomorrow\b", re.I)
+_ASSIGN = re.compile(
+    r"\b(assignments?|homeworks?|submissions?|deadlines?)\b", re.I)
+_DUE = re.compile(r"\bdue\b", re.I)
+_HAPPENED = re.compile(r"\b(what happened|happened|activity|recap)\b", re.I)
+_WEEK = re.compile(
+    r"\b(this week|last week|few days|past few days|history|recap)\b", re.I)
+_YESTERDAY = re.compile(r"\byesterday\b", re.I)
 
 _HEAD = {
     "feed.digest": "🗞️ **Feed**",
@@ -50,6 +57,8 @@ _HEAD = {
     "class.schedule": "🗓️ **Schedule**",
     "class.exams": "📝 **Exams**",
     "class.materials": "📄 **Materials**",
+    "class.assignments": "📌 **Assignments**",
+    "day.history": "🗂 **History**",
     "dm.draft": "✍️ **Draft**",
     "assistant.status": "📊 **Status**",
     "mirror.plan": "🪞 **Mirror**",
@@ -78,15 +87,27 @@ def _rule_tasks(request: str) -> list[dict]:
     if _EXAMS.search(request) and _WHEN.search(request):
         add("class.exams", {"term": request})
 
+    if _ASSIGN.search(request):
+        add("class.assignments", {"days": 14, "term": request})
+    elif _DUE.search(request) and not found:
+        # "anything due soon?" is wider than assignments: the class brief
+        # already lists both exams and assignments.
+        add("class.today", {"days": 7})
+
+    if _WEEK.search(request) and not any(
+            t["kind"] == "class.assignments" for t in found):
+        add("day.history", {"days": 5})
+    elif _HAPPENED.search(request) or _FEED.search(request):
+        add("feed.digest",
+            {"offset": 1 if _YESTERDAY.search(request) else 0, "limit": 18})
+
     if _CLASS.search(request):
         if _RECENCY.search(request):
             add("class.today", {"days": 7})
         elif not any(t["kind"] in ("class.exams", "class.materials",
-                                   "class.schedule") for t in found):
+                                   "class.schedule", "class.assignments",
+                                   "day.history") for t in found):
             add("class.search", {"query": request, "limit": 6, "days": 30})
-
-    if _FEED.search(request):
-        add("feed.digest", {"offset": 0, "limit": 18})
 
     if _DRAFT.search(request) and not found:
         add("dm.draft", {"text": request, "mode": "draft"})

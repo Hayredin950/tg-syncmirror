@@ -65,6 +65,14 @@ def register_all() -> None:
          "Files posted for each course",
          _class_materials,
          ["any materials for wireless", "show the course files"])
+    _add("class.assignments",
+         "Assignments and homework that were actually announced",
+         _class_assignments,
+         ["any assignments due", "homework this week"])
+    _add("day.history",
+         "A day-by-day recap of class and feed activity",
+         _day_history,
+         ["what happened this week", "show the last few days"])
     _add("dm.draft",
          "Write a reply in the owner's voice for a private message",
          _dm_draft,
@@ -134,6 +142,17 @@ def _class_materials(p: dict) -> dict:
     days = int(p.get("days") or 30)
     term = str(p.get("term") or "")
     return {"text": A.class_materials_card(days, term), "days": days}
+
+
+def _class_assignments(p: dict) -> dict:
+    days = int(p.get("days") or 14)
+    term = str(p.get("term") or "")
+    return {"text": A.class_assignments_card(term, days), "days": days}
+
+
+def _day_history(p: dict) -> dict:
+    days = int(p.get("days") or 5)
+    return {"text": A.history_card(days), "days": days}
 
 
 async def _dm_draft(p: dict) -> dict:

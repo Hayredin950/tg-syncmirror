@@ -1156,6 +1156,19 @@ async def test_orchestrator() -> None:
     p = O.plan("when is the wireless exam")
     check("plan exams",
           [t["kind"] for t in p["tasks"]] == ["class.exams"], str(p))
+    p = O.plan("any assignments due")
+    check("plan assignments",
+          [t["kind"] for t in p["tasks"]] == ["class.assignments"], str(p))
+    p = O.plan("do I have anything due soon?")
+    check("plan due soon is the brief",
+          [t["kind"] for t in p["tasks"]] == ["class.today"], str(p))
+    p = O.plan("what happened yesterday")
+    check("plan yesterday digest",
+          [t["kind"] for t in p["tasks"]] == ["feed.digest"]
+          and p["tasks"][0]["payload"].get("offset") == 1, str(p))
+    p = O.plan("what happened this week")
+    check("plan history",
+          [t["kind"] for t in p["tasks"]] == ["day.history"], str(p))
     p = O.plan("")
     check("plan empty", p["tasks"] == [], str(p))
     p = O.plan("mirror https://t.me/x/10 https://t.me/x/20")
@@ -1173,6 +1186,11 @@ async def test_orchestrator() -> None:
     check("run exams returns a card",
           bool(text) and "Exams" in text, text[:80])
 
+    out = await O.run("any assignments due", timeout=30)
+    text = (out.get("text") or "").strip()
+    check("run assignments returns a card",
+          bool(text) and "Assignments" in text, text[:80])
+
     out = await O.run("mirror https://t.me/x/10")
     check("run mirror returns links",
           out.get("action") == "mirror" and out.get("links") ==
@@ -1182,7 +1200,8 @@ async def test_orchestrator() -> None:
     check("capability registry",
           {"assistant.status", "class.today", "feed.digest",
            "class.search", "class.schedule", "class.exams",
-           "class.materials", "mirror.plan"} <= kinds, str(sorted(kinds)))
+           "class.materials", "class.assignments", "day.history",
+           "mirror.plan"} <= kinds, str(sorted(kinds)))
 
     T.conn().execute("delete from tasks where kind like 'sim.%'")
     T.conn().commit()
