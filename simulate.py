@@ -1261,6 +1261,10 @@ async def test_orchestrator() -> None:
           bool(fu) and fu[0]["payload"].get("offset") == 0, str(fu))
     check("a fresh request is not a follow-up",
           O.followup_tasks("tell me a joke", sched) == [], "should be empty")
+    check("a course question keeps its own intent",
+          not O._looks_like_followup("who teaches formal?"), "")
+    check("a bare course is a follow-up",
+          O._looks_like_followup("formal?"), "")
 
     out = await O.run("status", timeout=30)
     text = (out.get("text") or "").strip()

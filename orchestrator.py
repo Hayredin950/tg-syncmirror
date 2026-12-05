@@ -124,6 +124,9 @@ def _default_tasks(request: str) -> list[dict]:
 _FOLLOWUP_HEAD = re.compile(
     r"^(and|also|then|what about|how about|what of|same|only|for|just)\b",
     re.I)
+_NEW_TOPIC = re.compile(
+    r"^(who|why|how|what|when|where|which|explain|tell|show|find|search|"
+    r"list|give|describe)\b", re.I)
 _DAYWORD = re.compile(
     r"\b(today|tomorrow|tonight|yesterday|this week|next week|last week)\b",
     re.I)
@@ -134,11 +137,16 @@ def _looks_like_followup(request: str) -> bool:
 
     Rules run first. This only decides what to do when no rule matched and
     the caller has a previous plan: "what about formal?" or "and tomorrow?".
+    A fresh question ("who teaches formal?") keeps its own intent.
     """
     text = (request or "").strip()
     if not text or len(text) > 80:
         return False
-    if _FOLLOWUP_HEAD.search(text) or _DAYWORD.search(text):
+    if _FOLLOWUP_HEAD.search(text):
+        return True
+    if _NEW_TOPIC.search(text):
+        return False
+    if _DAYWORD.search(text):
         return True
     try:
         import assistant as A
