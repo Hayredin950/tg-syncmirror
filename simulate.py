@@ -372,6 +372,16 @@ async def test_buttons() -> None:
           bool(ev.text) and "Tasks" in (ev.text or ""),
           (ev.text or "").splitlines()[0] if ev.text else "no text")
     ev = FakeEvent()
+    await B.run_command_button(ev, "agent_exams")
+    check("Agent exams button renders a card",
+          bool(ev.text) and "Exams" in (ev.text or ""),
+          (ev.text or "").splitlines()[0] if ev.text else "no text")
+    ev = FakeEvent()
+    await B.run_command_button(ev, "agent_materials")
+    check("Agent materials button renders a card",
+          bool(ev.text) and "materials" in (ev.text or "").lower(),
+          (ev.text or "").splitlines()[0] if ev.text else "no text")
+    ev = FakeEvent()
     await B.run_command_button(ev, "prompts")
     check("Prompts button renders a card",
           bool(ev.text) and "Prompt versions" in (ev.text or ""),

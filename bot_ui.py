@@ -780,14 +780,24 @@ async def run_command_button(event, name: str) -> None:
     if name == "ask":
         await safe_edit(event, assistant.ask_card(), buttons=assistant.ask_buttons())
         return
-    if name in ("agent", "agent_today", "agent_feed", "agent_status"):
+    if name in ("agent", "agent_today", "agent_feed", "agent_status",
+                "agent_exams", "agent_schedule", "agent_materials",
+                "agent_assignments"):
         prompts = {
             "agent_today": "what did my class post today",
+            "agent_exams": "when is the next exam",
+            "agent_schedule": "what's my schedule tomorrow",
+            "agent_materials": "show the course materials",
+            "agent_assignments": "any assignments due",
             "agent_feed": "what's new in my feed",
             "agent_status": "status",
         }
         agent_kb = [
             [Button.inline("🎓 Class today", b"cmd:run:agent_today"),
+             Button.inline("📝 Exams", b"cmd:run:agent_exams")],
+            [Button.inline("🗓 Schedule", b"cmd:run:agent_schedule"),
+             Button.inline("📄 Materials", b"cmd:run:agent_materials")],
+            [Button.inline("📌 Assignments", b"cmd:run:agent_assignments"),
              Button.inline("📡 Feed", b"cmd:run:agent_feed")],
             [Button.inline("📊 Status", b"cmd:run:agent_status"),
              Button.inline("⬅️ Commands", b"cmd:home")],
