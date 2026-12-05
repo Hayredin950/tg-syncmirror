@@ -738,6 +738,68 @@ async def test_resolve_cache() -> None:
     A._FLOOD_UNTIL[0] = 0.0
     A.meta_set("flood_until", "0")
 
+    # One access_hash per account: the bot must never receive the user
+    # session's hash (that is the ChannelInvalidError from the mirror).
+    class UserClient:
+        pass
+
+    class BotClient:
+        pass
+
+    uc, bc = UserClient(), BotClient()
+    saved = dict(A._ACCOUNT_CLIENTS)
+    try:
+        A.register_account(uc, "user")
+        A.register_account(bc, "bot")
+        A.db().execute("delete from entity_cache where ref='isolationtest' "
+                       "or username='isolationtest'")
+        A.db().commit()
+        A.cache_entity("@IsolationTest", Ent(), uc)
+        check("the same account reads its own cached entity",
+              A.cached_entity("@IsolationTest", uc) is not None)
+        check("another account is not handed that access hash",
+              A.cached_entity("@IsolationTest", bc) is None,
+              str(A.cached_entity("@IsolationTest", bc)))
+        check("the legacy namespace stays separate",
+              A.cached_entity("@IsolationTest") is None)
+    finally:
+        A._ACCOUNT_CLIENTS.clear()
+        A._ACCOUNT_CLIENTS.update(saved)
+        A.db().execute("delete from entity_cache where ref='isolationtest' "
+                       "or username='isolationtest'")
+        A.db().commit()
+
+
+async def test_engine_guard() -> None:
+    print("\n\033[1mengine guard\033[0m")
+    old_engine, old_worker = B.TARGET_ENGINE, B.WORKER
+    try:
+        B.TARGET_ENGINE = "user"
+        B.WORKER = None
+        ev = FakeEvent()
+        try:
+            B.engine(ev)
+            raised = None
+        except SystemExit as e:
+            raised = str(e)
+        check("offline user session is reported clearly",
+              raised is not None and "offline" in raised.lower(),
+              raised or "no error")
+
+        ev = FakeEvent("https://t.me/LearnPython3/398", uid=999004)
+        await B.handle_start_link(ev, ev.raw_text)
+        check("a link read reports the offline session, not a bad channel",
+              "offline" in (ev.text or "").lower()
+              and "ChannelInvalid" not in (ev.text or ""),
+              ev.text or "no text")
+
+        B.TARGET_ENGINE = "bot"
+        got = B.engine(ev)
+        check("bot engine still falls back to the event client",
+              got is ev.client, type(got).__name__)
+    finally:
+        B.TARGET_ENGINE, B.WORKER = old_engine, old_worker
+
 
 async def test_rag() -> None:
     print("\n\033[1mrag (live)\033[0m")
@@ -941,6 +1003,7 @@ async def main() -> int:
     await test_starter()
     await test_clarify()
     await test_resolve_cache()
+    await test_engine_guard()
     await test_commands()
     await test_chat()
     await test_conversation()

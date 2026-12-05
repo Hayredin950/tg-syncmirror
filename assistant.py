@@ -404,6 +404,27 @@ def db() -> sqlite3.Connection:
         if "kind" not in ecols:
             _STORE.execute("alter table entity_cache add column kind text "
                            "default 'channel'")
+        # An access_hash belongs to the account that fetched it. The bot and
+        # the user session share this database, so one row per ref meant the
+        # last writer's hash was handed to the other account and every read
+        # failed with ChannelInvalidError. Keep one row per (ref, account).
+        # Existing rows were written by the user session (the feed), so they
+        # move to the `user` account instead of being thrown away.
+        if "account" not in ecols:
+            _STORE.executescript("""
+            alter table entity_cache rename to entity_cache_old;
+            create table entity_cache(
+                ref text, account text default 'legacy', ent_id integer,
+                access_hash integer, username text, title text,
+                is_forum integer default 0, kind text default 'channel',
+                ok integer default 1, ts real,
+                primary key(ref, account));
+            insert or replace into entity_cache(
+                ref,account,ent_id,access_hash,username,title,is_forum,kind,ok,ts)
+                select ref,'user',ent_id,access_hash,username,title,
+                       is_forum,kind,ok,ts from entity_cache_old;
+            drop table entity_cache_old;
+            """)
         # Learned exchanges carry where they came from and how they were
         # written. That lets retrieval keep the owner's voice separate from
         # the way people in his groups actually reply to each other.
@@ -1855,7 +1876,7 @@ def target_label() -> str:
     if t.startswith("https://t.me/"):
         return "@" + t.rsplit("/", 1)[-1]
     if t.lstrip("-").isdigit():
-        ent = cached_entity(t)
+        ent = cached_entity(t, _account_client())
         title = getattr(ent, "title", None) if ent is not None else None
         if title:
             uname = getattr(ent, "username", None)
@@ -1875,13 +1896,13 @@ async def target(client):
         r = await client(functions.messages.CheckChatInviteRequest(h))
         ent = getattr(r, "chat", None)
     elif ref.lstrip("-").isdigit():
-        cached = cached_entity(ref)
+        cached = cached_entity(ref, client)
         if cached is not None:
             _TARGET[0] = cached
             return cached
         ent = await client.get_entity(int(ref))
     else:
-        cached = cached_entity(ref)
+        cached = cached_entity(ref, client)
         if cached is not None:
             _TARGET[0] = cached
             return cached
@@ -1998,14 +2019,48 @@ def _entity_key(ref: str) -> str:
     return ref if ref.lstrip("-").isdigit() else ref.lstrip("@").lower()
 
 
-def cached_peer(ref: str):
+_ACCOUNT_CLIENTS: dict[str, object] = {}
+
+
+def register_account(client, label: str) -> None:
+    """Remember which connected client is the bot and which is the user."""
+    if client is not None:
+        _ACCOUNT_CLIENTS[str(label)] = client
+
+
+def _account_client():
+    """A connected client for sync display helpers (label, not access)."""
+    return _ACCOUNT_CLIENTS.get("user") or _ACCOUNT_CLIENTS.get("bot")
+
+
+def account_of(client) -> str:
+    """A stable label for the account behind `client`.
+
+    An access_hash belongs to one account. The bot and the user session share
+    this cache, so handing one the other's hash raises ChannelInvalidError.
+    Unknown clients (tests, one-off scripts) share the `legacy` namespace.
+    """
+    if client is None:
+        return "legacy"
+    for label, c in _ACCOUNT_CLIENTS.items():
+        if c is client:
+            return label
+    sid = getattr(getattr(client, "session", None), "user_id", None)
+    if sid:
+        return f"u{sid}"
+    return "legacy"
+
+
+def cached_peer(ref: str, client=None):
     """Return a cached InputPeerChannel, or None, without any API call."""
     key = _entity_key(ref)
+    account = account_of(client)
     try:
         row = db().execute(
             "select ent_id, access_hash, ok, ts from entity_cache "
-            "where ref=? or username=? order by (ref=?) desc limit 1",
-            (key, key, key)).fetchone()
+            "where (ref=? or username=?) and account=? "
+            "order by (ref=?) desc limit 1",
+            (key, key, account, key)).fetchone()
     except Exception:
         return None
     if not row or not row[2] or not row[1]:
@@ -2017,7 +2072,7 @@ def cached_peer(ref: str):
         return None
 
 
-def cached_entity(ref: str):
+def cached_entity(ref: str, client=None):
     """Rebuild a usable Channel from the cache, with no API call.
 
     Callers such as the mirror need `.id`, `.title`, `.username` and `.forum`,
@@ -2025,12 +2080,13 @@ def cached_entity(ref: str):
     works with get_messages(), because Telethon only needs the access_hash.
     """
     key = _entity_key(ref)
+    account = account_of(client)
     try:
         row = db().execute(
             "select ent_id, access_hash, username, title, is_forum, ok "
-            "from entity_cache where ref=? or username=? "
+            "from entity_cache where (ref=? or username=?) and account=? "
             "order by (ref=?) desc limit 1",
-            (key, key, key)).fetchone()
+            (key, key, account, key)).fetchone()
     except Exception:
         return None
     if not row or not row[5] or not row[1]:
@@ -2055,8 +2111,9 @@ def cached_entity(ref: str):
         return None
 
 
-def cache_entity(ref: str, ent) -> None:
+def cache_entity(ref: str, ent, client=None) -> None:
     key = _entity_key(ref)
+    account = account_of(client)
     try:
         eid = int(getattr(ent, "id", None)
                   or getattr(ent, "channel_id", 0) or 0)
@@ -2065,9 +2122,9 @@ def cache_entity(ref: str, ent) -> None:
         eid = utils.resolve_id(eid)[0]
         db().execute(
             "insert or replace into entity_cache"
-            "(ref,ent_id,access_hash,username,title,is_forum,ok,ts) "
-            "values (?,?,?,?,?,?,1,?)",
-            (key, eid, int(getattr(ent, "access_hash", 0) or 0),
+            "(ref,account,ent_id,access_hash,username,title,is_forum,ok,ts) "
+            "values (?,?,?,?,?,?,?,1,?)",
+            (key, account, eid, int(getattr(ent, "access_hash", 0) or 0),
              (getattr(ent, "username", None) or key).lower(),
              (getattr(ent, "title", None) or "")[:120],
              1 if getattr(ent, "forum", False) else 0, time.time()))
@@ -2076,12 +2133,14 @@ def cache_entity(ref: str, ent) -> None:
         pass
 
 
-def cache_miss(ref: str) -> None:
+def cache_miss(ref: str, client=None) -> None:
     key = _entity_key(ref)
+    account = account_of(client)
     try:
         db().execute(
-            "insert or replace into entity_cache(ref,ok,ts) values (?,0,?)",
-            (key, time.time()))
+            "insert or replace into entity_cache(ref,account,ok,ts) "
+            "values (?,?,0,?)",
+            (key, account, time.time()))
         db().commit()
     except Exception:
         pass
@@ -2104,26 +2163,28 @@ async def resolve_source(client, ref: str):
                 return await client.get_entity(int(ref))
             except ValueError:
                 pass
-        cached = cached_entity(ref)
+        cached = cached_entity(ref, client)
         if cached is not None:
             return cached
-        cached = cached_peer(ref)
+        cached = cached_peer(ref, client)
         if cached is not None:
             return cached
         raise ValueError(f"cannot resolve {ref}")
 
     # Username: a known source never touches ResolveUsername again.
+    account = account_of(client)
     row = None
     try:
         row = db().execute(
             "select ent_id, access_hash, ok, ts from entity_cache "
-            "where ref=? or username=? order by (ref=?) desc limit 1",
-            (key, key, key)).fetchone()
+            "where (ref=? or username=?) and account=? "
+            "order by (ref=?) desc limit 1",
+            (key, key, account, key)).fetchone()
     except Exception:
         row = None
     if row:
         if row[2] and row[1]:
-            cached = cached_entity(ref)
+            cached = cached_entity(ref, client)
             if cached is not None:
                 return cached
             raw = utils.resolve_id(int(row[0]))[0]
@@ -2145,11 +2206,11 @@ async def resolve_source(client, ref: str):
         return None
     except (errors.UsernameNotOccupiedError, errors.UsernameInvalidError,
             errors.ChannelPrivateError, ValueError):
-        cache_miss(ref)
+        cache_miss(ref, client)
         raise
     finally:
         _LAST_RESOLVE[0] = time.time()
-    cache_entity(ref, ent)
+    cache_entity(ref, ent, client)
     return ent
 
 
@@ -16662,6 +16723,8 @@ def register(bot, get_worker, owner: int | list[int]) -> None:
     owners = sorted({owner} if isinstance(owner, int) else set(owner))
     WORKER[0] = get_worker()
     BOT_REF[0] = bot
+    register_account(bot, "bot")
+    register_account(WORKER[0], "user")
     OWNERS[:] = owners
     try:
         prev_online = float(meta_get("last_online_ts") or 0)

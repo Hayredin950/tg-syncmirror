@@ -259,7 +259,7 @@ async def resolve_default(client, event):
     # avoids a fresh lookup (and the flood wait that follows one).
     try:
         import assistant as _assistant
-        cached = _assistant.cached_entity(val)
+        cached = _assistant.cached_entity(val, eng)
         if cached is not None:
             return cached, CFG.get("topic")
     except Exception:
@@ -267,8 +267,22 @@ async def resolve_default(client, event):
     return await eng.get_entity(val), CFG.get("topic")
 
 
+class UserSessionOffline(SystemExit):
+    """Raised when the user engine is required but not connected."""
+
+
 def engine(event):
-    """Client that reads/copies/sends: the user session when configured."""
+    """Client that reads/copies/sends: the user session when configured.
+
+    With TARGET_ENGINE=user the bot session must never stand in for a user
+    session that is down: its access hashes are different, so reads fail with
+    ChannelInvalidError and private chats are invisible anyway. Fail clearly
+    instead of silently switching accounts.
+    """
+    if TARGET_ENGINE == "user" and WORKER is None:
+        raise UserSessionOffline(
+            "Your user session is offline right now, so I cannot read or "
+            "mirror that link. Reconnect the account and try again.")
     return WORKER or event.client
 
 
@@ -297,6 +311,10 @@ async def start_worker(sess: str) -> bool:
             raise RuntimeError("SESSION is not authorized (run login_user.py)")
         wme = await w.get_me()
         WORKER = w
+        try:
+            assistant.register_account(w, "user")
+        except Exception:
+            pass
         PREMIUM = bool(getattr(wme, "premium", False))
 
         @w.on(events.MessageDeleted)
@@ -1424,7 +1442,7 @@ async def handle_end_link(event, text):
             try:
                 client = engine(event)
                 dest = await resolve(client, ref, join=False)
-            except Exception as e:
+            except (SystemExit, Exception) as e:
                 await event.respond(f"⚠️ Cannot use that destination: "
                                     f"{type(e).__name__}: {e}")
                 return
@@ -1481,7 +1499,7 @@ async def handle_target_text(event, text):
     if text.strip().lower() in {"saved", "me", "myself"}:
         try:
             target = await engine(event).get_entity("me")
-        except Exception as e:
+        except (SystemExit, Exception) as e:
             await event.respond(f"⚠️ Cannot open your Saved Messages: "
                                 f"{type(e).__name__}: {e}")
             return
@@ -1585,7 +1603,7 @@ async def show_confirm(event, prefix: str = ""):
     try:
         src_ent = await resolve(engine(event), st["start"], False)
         st["protected"] = bool(getattr(src_ent, "noforwards", False))
-    except Exception:
+    except (SystemExit, Exception):
         pass
     if span > BIG_UNITS:
         # counting a 1000-message range just to show a preview is slow and can
@@ -1724,6 +1742,10 @@ async def run_job(client, st, status):
     def _t(msg):
         print(f"[job] {time.time():.1f} {msg}", flush=True)
     botc = client                      # the daemon client is the bot account
+    if TARGET_ENGINE == "user" and WORKER is None:
+        raise RuntimeError(
+            "Your user session went offline, so the copy cannot start. "
+            "Reconnect the account and send the link again.")
     client = WORKER or client
     args = make_args(st["topic"])
     _t("opening source")
@@ -1912,7 +1934,7 @@ async def run_job(client, st, status):
         if relay_id > 0:
             # meta stores Channel.id (5687239773); the entity key is -100…
             relay_id = int(f"-100{relay_id}")
-        ruser = assistant.cached_entity(str(relay_id))
+        ruser = assistant.cached_entity(str(relay_id), client)
         if ruser is None:
             try:
                 ruser = await asyncio.wait_for(client.get_entity(relay_id), 20)
@@ -1927,7 +1949,7 @@ async def run_job(client, st, status):
             print(f"[relay] bot relay peer -> {type(e).__name__}: {e}",
                   flush=True)
         if rbot is None:
-            rbot = assistant.cached_entity(str(relay_id))
+            rbot = assistant.cached_entity(str(relay_id), botc)
         if rbot is None:
             print("[relay] bot cannot open the relay channel", flush=True)
             return False
