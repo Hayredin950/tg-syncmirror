@@ -94,8 +94,7 @@ def _rule_tasks(request: str) -> list[dict]:
         # already lists both exams and assignments.
         add("class.today", {"days": 7})
 
-    if _WEEK.search(request) and not any(
-            t["kind"] == "class.assignments" for t in found):
+    if _WEEK.search(request) and not found:
         add("day.history", {"days": 5})
     elif _HAPPENED.search(request) or _FEED.search(request):
         add("feed.digest",
@@ -252,6 +251,8 @@ def help_text() -> str:
     lines += ["",
               "Try:",
               "`/agent what did my class post today`",
+              "`/agent what's my schedule tomorrow`",
+              "`/agent any materials for wireless`",
               "`/agent what's new in my feed`",
               "`/agent explain the wireless exam chapters`",
               "`/agent mirror https://t.me/channel/10 https://t.me/channel/20`"]

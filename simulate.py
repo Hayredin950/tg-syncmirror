@@ -1169,6 +1169,12 @@ async def test_orchestrator() -> None:
     p = O.plan("what happened this week")
     check("plan history",
           [t["kind"] for t in p["tasks"]] == ["day.history"], str(p))
+    p = O.plan("what's due this week")
+    check("plan due week stays the brief",
+          [t["kind"] for t in p["tasks"]] == ["class.today"], str(p))
+    p = O.plan("homework this week")
+    check("plan homework week stays assignments",
+          [t["kind"] for t in p["tasks"]] == ["class.assignments"], str(p))
     p = O.plan("")
     check("plan empty", p["tasks"] == [], str(p))
     p = O.plan("mirror https://t.me/x/10 https://t.me/x/20")
