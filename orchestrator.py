@@ -121,6 +121,62 @@ def _default_tasks(request: str) -> list[dict]:
              "payload": {"query": request, "limit": 6, "days": 30}}]
 
 
+_FOLLOWUP_HEAD = re.compile(
+    r"^(and|also|then|what about|how about|what of|same|only|for|just)\b",
+    re.I)
+_DAYWORD = re.compile(
+    r"\b(today|tomorrow|tonight|yesterday|this week|next week|last week)\b",
+    re.I)
+
+
+def _looks_like_followup(request: str) -> bool:
+    """A short continuation that only changes the subject or the day.
+
+    Rules run first. This only decides what to do when no rule matched and
+    the caller has a previous plan: "what about formal?" or "and tomorrow?".
+    """
+    text = (request or "").strip()
+    if not text or len(text) > 80:
+        return False
+    if _FOLLOWUP_HEAD.search(text) or _DAYWORD.search(text):
+        return True
+    try:
+        import assistant as A
+        return bool(A._course_labels(text))
+    except Exception:
+        return False
+
+
+def followup_tasks(request: str, previous: list[dict] | None) -> list[dict]:
+    """Reuse the previous capabilities, swapping in the new subject/day.
+
+    This keeps the conversation on the same capability instead of falling
+    back to a generic search. The subject is carried as the new request, so
+    course extraction still happens in the capability, not here.
+    """
+    if not previous or not _looks_like_followup(request):
+        return []
+    low = (request or "").lower()
+    feed_offset = 1 if "yesterday" in low else 0
+    schedule_offset = -1 if "yesterday" in low else (1 if "tomorrow" in low else 0)
+    out = []
+    for item in previous:
+        kind = str(item.get("kind") or "")
+        if not kind:
+            continue
+        payload = dict(item.get("payload") or {})
+        if kind == "class.schedule":
+            payload["offset"] = schedule_offset
+        elif kind == "feed.digest":
+            payload["offset"] = feed_offset
+        elif "term" in payload:
+            payload["term"] = request
+        elif "query" in payload:
+            payload["query"] = request
+        out.append({"kind": kind, "payload": payload})
+    return out
+
+
 def plan(request: str) -> dict:
     """A deterministic plan: one or more tasks, or a front-door action."""
     request = (request or "").strip()
@@ -136,7 +192,8 @@ def plan(request: str) -> dict:
     return {"action": "run", "tasks": found or _default_tasks(request)}
 
 
-async def _model_tasks(request: str) -> list[dict]:
+async def _model_tasks(request: str,
+                       previous: list[dict] | None = None) -> list[dict]:
     """Ask the model to pick capabilities only when no rule matched."""
     try:
         import assistant as A
@@ -152,7 +209,12 @@ async def _model_tasks(request: str) -> list[dict]:
             "JSON only, shaped like {\"tasks\":[{\"kind\":\"...\","
             "\"payload\":{...}}]}. Use 1-3 tasks and only kinds from the "
             "list. If nothing fits, return {\"tasks\":[]}.")
-        user = f"Capabilities:\n{catalog}\n\nRequest: {request}"
+        context = ""
+        if previous:
+            context = ("\nPrevious turn: " + json.dumps(previous)
+                       + "\nA short follow-up keeps the previous capability "
+                         "unless it clearly asks for something else.")
+        user = f"Capabilities:\n{catalog}{context}\n\nRequest: {request}"
         out = await A.llm_json(system, user, {"tasks": []}, fast=True,
                                max_tokens=300, temperature=0.1)
         allowed = {r["kind"] for r in rows}
@@ -169,8 +231,9 @@ async def _model_tasks(request: str) -> list[dict]:
         return []
 
 
-async def plan_smart(request: str) -> dict:
-    """Rules first; the model only for requests the rules do not know."""
+async def plan_smart(request: str,
+                     previous: list[dict] | None = None) -> dict:
+    """Rules first; then a follow-up; the model only for the rest."""
     request = (request or "").strip()
     if not request:
         return {"action": "run", "tasks": []}
@@ -181,7 +244,10 @@ async def plan_smart(request: str) -> dict:
     found = _rule_tasks(request)
     if found:
         return {"action": "run", "tasks": found}
-    picked = await _model_tasks(request)
+    follow = followup_tasks(request, previous)
+    if follow:
+        return {"action": "run", "tasks": follow}
+    picked = await _model_tasks(request, previous=previous)
     return {"action": "run", "tasks": picked or _default_tasks(request)}
 
 
@@ -200,10 +266,11 @@ def _merge(results: list[dict]) -> str:
 
 
 async def run(request: str, owner: str | None = None,
-              timeout: float = 90) -> dict:
+              timeout: float = 90,
+              previous: list[dict] | None = None) -> dict:
     """Plan, enqueue, run, and merge. Never raises for a normal request."""
     capabilities.register_all()
-    p = await plan_smart(request)
+    p = await plan_smart(request, previous=previous)
     if p["action"] == "mirror":
         # The interactive mirror needs the front-door event (target, topic,
         # confirmation). The caller executes it; the orchestrator only
@@ -211,7 +278,8 @@ async def run(request: str, owner: str | None = None,
         return {"action": "mirror", "links": p["links"],
                 "text": "Mirror request recognised."}
     if not p["tasks"]:
-        return {"action": "run", "text": "", "tasks": [], "results": []}
+        return {"action": "run", "text": "", "tasks": [], "results": [],
+                "plan": []}
 
     ids = []
     for item in p["tasks"]:
@@ -236,7 +304,7 @@ async def run(request: str, owner: str | None = None,
                             "text": f"⚠️ {row['kind']} failed: "
                                     f"{row.get('error') or row['status']}"})
     return {"action": "run", "text": _merge(results), "tasks": ids,
-            "results": results}
+            "results": results, "plan": p["tasks"]}
 
 
 def help_text() -> str:

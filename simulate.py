@@ -1237,6 +1237,21 @@ async def test_orchestrator() -> None:
           p.get("action") == "mirror" and len(p.get("links") or []) == 2,
           str(p))
 
+    prev = O.plan("any materials for wireless")["tasks"]
+    fu = O.followup_tasks("what about formal?", prev)
+    check("follow-up reuses the capability",
+          [t["kind"] for t in fu] == ["class.materials"]
+          and fu[0]["payload"].get("term") == "what about formal?", str(fu))
+    check("follow-up keeps the course extractable",
+          A._course_labels(fu[0]["payload"]["term"]) == ["Formal"],
+          str(A._course_labels(fu[0]["payload"]["term"])))
+    sched = O.plan("what's my schedule tomorrow")["tasks"]
+    fu = O.followup_tasks("and today?", sched)
+    check("follow-up moves the day",
+          bool(fu) and fu[0]["payload"].get("offset") == 0, str(fu))
+    check("a fresh request is not a follow-up",
+          O.followup_tasks("tell me a joke", sched) == [], "should be empty")
+
     out = await O.run("status", timeout=30)
     text = (out.get("text") or "").strip()
     check("run status returns text",
@@ -1251,6 +1266,11 @@ async def test_orchestrator() -> None:
     text = (out.get("text") or "").strip()
     check("run assignments returns a card",
           bool(text) and "Assignments" in text, text[:80])
+
+    out = await O.run("what about formal?", previous=prev, timeout=30)
+    check("run keeps a follow-up on the same capability",
+          [t["kind"] for t in (out.get("plan") or [])] == ["class.materials"],
+          str(out.get("plan")))
 
     out = await O.run("mirror https://t.me/x/10")
     check("run mirror returns links",
@@ -1275,9 +1295,17 @@ async def test_smart_plan() -> None:
           [t["kind"] for t in p["tasks"]] == ["class.today"],
           str([t["kind"] for t in p["tasks"]]))
 
+    prev = O.plan("any materials for wireless")["tasks"]
+    p = await O.plan_smart("what about formal?", previous=prev)
+    check("smart plan follows up on materials",
+          [t["kind"] for t in p["tasks"]] == ["class.materials"],
+          str([t["kind"] for t in p["tasks"]]))
+
     old_ready, old_json = A.llm_ready, A.llm_json
+    prompts: list[str] = []
 
     async def fake_json(system, user, fallback, **kw):
+        prompts.append(user)
         return {"tasks": [
             {"kind": "feed.digest", "payload": {"offset": 1, "limit": 5}},
             {"kind": "nope.not.real", "payload": {}}]}
@@ -1285,10 +1313,13 @@ async def test_smart_plan() -> None:
     try:
         A.llm_ready = lambda: True
         A.llm_json = fake_json
-        p = await O.plan_smart("please surprise me with something unrelated")
+        p = await O.plan_smart("please surprise me with something unrelated",
+                               previous=prev)
         got = [t["kind"] for t in p["tasks"]]
         check("smart plan uses model", got == ["feed.digest"], str(got))
         check("smart plan drops unknown kinds", "nope.not.real" not in got)
+        check("model sees the previous turn",
+              "class.materials" in prompts[-1], prompts[-1][-140:])
         p = await O.plan_smart("what's new in my feed")
         got = [t["kind"] for t in p["tasks"]]
         check("smart plan prefers rules", got == ["feed.digest"], str(got))

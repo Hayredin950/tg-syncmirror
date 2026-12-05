@@ -131,6 +131,9 @@ MIRROR_POSTED_TTL = 900.0
 # considered mirrored content (covers a post that arrives just after the job).
 SELF_MIRROR_UNTIL = 0.0
 COUNTDOWNS: dict[int, asyncio.Task] = {}
+# The capabilities behind each owner's last /agent answer, so a follow-up
+# ("what about formal?") stays on the same capability.
+AGENT_CONTEXT: dict[int, list] = {}
 LIVE: set[asyncio.Task] = set()
 CALL_TIMEOUT = int(os.environ.get("CALL_TIMEOUT_SECS", "45"))
 STALL_SECS = int(os.environ.get("STALL_SECS", "600"))
@@ -2454,10 +2457,13 @@ async def run_agent(event, request: str) -> None:
         return
     note = await event.respond("🧠 Working on it…")
     try:
-        out = await orchestrator.run(request, owner=str(uid))
+        out = await orchestrator.run(request, owner=str(uid),
+                                     previous=AGENT_CONTEXT.get(uid))
     except Exception as e:
         await event.respond(f"⚠️ Agent failed: {type(e).__name__}: {e}")
         return
+    if out.get("plan"):
+        AGENT_CONTEXT[uid] = out["plan"]
     text = (out.get("text") or "").strip()
     if not text:
         text = "Nothing came back from the capabilities I tried."
