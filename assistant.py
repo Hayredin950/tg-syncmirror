@@ -9412,6 +9412,9 @@ _EXAM_STOP = {
     "am", "pm", "a.m", "p.m", "morning", "afternoon", "evening", "night",
     "today", "tomorrow", "tonight", "monday", "tuesday", "wednesday",
     "thursday", "friday", "saturday", "sunday",
+    "there", "here", "it", "we", "you", "they", "he", "she", "was", "were",
+    "has", "have", "had", "scheduled", "starts", "start", "begins", "begin",
+    "written", "oral", "practical",
 }
 
 
@@ -9569,7 +9572,18 @@ def _exam_course(t: str) -> str:
         if chunk:
             words = chunk[-3:]
             break
-    return " ".join(words).strip(" :,-")
+    if words:
+        return " ".join(words).strip(" :,-")
+    # "an exam for B4" names the course *after* the keyword.
+    m = re.search(
+        r"(?i)\b(?:exam(?:ination)?|quiz|test)\s+(?:for|of|in)\s+"
+        r"([A-Za-z][A-Za-z0-9&.\-]*(?:\s+[A-Za-z0-9&.\-]+){0,2})", t)
+    if m:
+        chunk = [w for w in re.split(r"\s+", m.group(1).strip())
+                 if w.lower().strip(".") not in _EXAM_STOP]
+        if chunk:
+            return " ".join(chunk[:3]).strip(" :,-")
+    return ""
 
 
 def detect_exam(text: str, base: dt.datetime) -> list[dict]:
@@ -9608,6 +9622,50 @@ def detect_exam(text: str, base: dt.datetime) -> list[dict]:
     return [{"kind": kind, "course": course, "title": title[:120],
              "date": day.isoformat(), "time": _notice_time(t),
              "note": ui.clip(t, 180)}]
+
+
+def repair_agenda_courses() -> int:
+    """Fix exam rows whose course is a filler word ('There Exam').
+
+    Re-derives the course from the stored note and rewrites the key. Safe to
+    call on every start; it only touches rows that are clearly wrong.
+    """
+    bad = {"there", "here", "it", "this", "that", "exam", "mid", "final",
+           "there formal", "formal exam"}
+    fixed = 0
+    rows = db().execute(
+        "select key,kind,course,title,date,time,note from agenda "
+        "where kind in ('exam','quiz')").fetchall()
+    for key, kind, course, title, date, tm, note in rows:
+        key_course = norm(course or "")
+        if key_course not in bad and not key_course.startswith("there "):
+            continue
+        note = note or ""
+        new_course = _exam_course(note)
+        low = note.lower()
+        if re.search(r"\bfinal\s+(?:exam|test)\b", low) and "mid" not in low:
+            label = "Final Exam"
+        elif kind == "quiz":
+            label = "Quiz"
+        elif re.search(r"\bmid[\s-]?(?:term|date|exam)\b", low):
+            label = "Mid Exam"
+        else:
+            label = "Exam"
+        new_title = f"{new_course} {label}".strip()[:120]
+        new_key = "|".join([kind, date, norm(new_course), norm(new_title)[:40]])
+        try:
+            db().execute(
+                "update agenda set course=?, title=?, key=? where key=?",
+                (new_course[:80], new_title, new_key, key))
+            fixed += 1
+        except sqlite3.IntegrityError:
+            # The corrected row already exists; the bad one is a duplicate.
+            db().execute("delete from agenda where key=?", (key,))
+            fixed += 1
+    if fixed:
+        db().commit()
+        log(f"agenda: repaired {fixed} exam course name(s)")
+    return fixed
 
 
 def record_agenda_item(source: str, msg_id: int, item: dict) -> bool:
@@ -11220,7 +11278,10 @@ def exam_title(row) -> str:
     if not title or title.lower() in _GENERIC_EXAM_TITLES:
         return "Unnamed exam"
     if course and _course_key(course) and course.lower() not in title.lower():
-        return f"{course} {title}"
+        title = f"{course} {title}"
+    # "formal Exam" reads better as "Formal Exam"; acronyms like COA stay.
+    if title and title[0].islower():
+        title = title[0].upper() + title[1:]
     return title
 
 
@@ -11268,6 +11329,12 @@ def _dedupe_exams(rows) -> list:
             break
         if not merged:
             out.append(row)
+    # A post that names no course is usually a vague repost of a named exam
+    # on the same day. Keep it only when nothing named shares that date, so
+    # a real "Wireless Mid Exam 08:00" wins over an unnamed "Mid Exam 14:00".
+    named_days = {r[3] for r in out if exam_title(r) != "Unnamed exam"}
+    out = [r for r in out
+           if exam_title(r) != "Unnamed exam" or r[3] not in named_days]
     return sorted(out, key=lambda r: (r[3], r[4] or ""))
 
 

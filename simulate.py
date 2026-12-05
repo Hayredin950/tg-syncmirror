@@ -1006,6 +1006,54 @@ def test_stale_topic() -> None:
           and fixed.get("text") == "x", str(fixed))
 
 
+def test_exam_dedupe() -> None:
+    """An unnamed exam on the same day as a named one is a duplicate."""
+    rows = [
+        ("exam", "Wireless", "Wireless Mid Exam", "2026-12-09", "08:00",
+         "AAU CS section 1"),
+        ("exam", "", "Mid Exam", "2026-12-09", "14:00",
+         "AAU CS-4th-S1-2026"),
+        ("exam", "", "Mid Exam", "2026-12-10", "14:00",
+         "a day with no named exam"),
+    ]
+    out = A._dedupe_exams(rows)
+    dec9 = [r for r in out if r[3] == "2026-12-09"]
+    check("unnamed duplicate dropped", len(dec9) == 1
+          and A.exam_title(dec9[0]) == "Wireless Mid Exam", str(dec9))
+    check("unnamed exam kept when alone",
+          any(r[3] == "2026-12-10" for r in out), str([r[3] for r in out]))
+    check("exam course ignores filler",
+          A._exam_course("There is an exam for B4 scheduled for today.") == "B4",
+          A._exam_course("There is an exam for B4 scheduled for today."))
+    check("exam course keeps a real name",
+          A._exam_course("Wireless Mid Exam is on Dec 9") == "Wireless",
+          A._exam_course("Wireless Mid Exam is on Dec 9"))
+    check("exam title capitalises a lowercase course",
+          A.exam_title(("exam", "formal", "formal Exam", "2026-12-06",
+                        "09:30", "")) == "Formal Exam",
+          A.exam_title(("exam", "formal", "formal Exam", "2026-12-06",
+                        "09:30", "")))
+    check("exam title keeps acronyms",
+          A.exam_title(("exam", "COA", "COA Mid Exam", "2026-01-01",
+                        "", "")) == "COA Mid Exam",
+          A.exam_title(("exam", "COA", "COA Mid Exam", "2026-01-01",
+                        "", "")))
+
+    A.db().execute("delete from agenda where date='2099-01-01'")
+    A.record_agenda_item("sim", 1, {
+        "kind": "exam", "course": "There", "title": "There Exam",
+        "date": "2099-01-01", "note":
+        "There is an exam for B4 scheduled for today."})
+    A.repair_agenda_courses()
+    row = A.db().execute(
+        "select course,title from agenda where date='2099-01-01' "
+        "and kind='exam'").fetchone()
+    check("agenda repair fixes a filler course",
+          bool(row) and row[0] == "B4", str(row))
+    A.db().execute("delete from agenda where date='2099-01-01'")
+    A.db().commit()
+
+
 async def test_task_bus() -> None:
     """The durable bus: enqueue, idempotency, claim, complete, retry, stale."""
     T.register("sim.echo", lambda p: {"echo": p.get("x")})
@@ -1164,6 +1212,7 @@ async def main() -> int:
     test_model_cleanup()
     test_event_answer()
     test_stale_topic()
+    test_exam_dedupe()
     await test_dm_memory()
     await test_learning()
     await test_starter()

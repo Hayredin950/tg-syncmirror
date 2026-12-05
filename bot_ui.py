@@ -3106,6 +3106,11 @@ def main() -> None:
         except Exception as e:
             print(f"[tasks] recovery failed: {type(e).__name__}: {e}",
                   flush=True)
+        try:
+            assistant.repair_agenda_courses()
+        except Exception as e:
+            print(f"[agenda] repair failed: {type(e).__name__}: {e}",
+                  flush=True)
         print(f"Bot @{me.username} is listening.")
         print(f"Allowed users: {sorted(CFG['allowed']) or 'EMPTY (everyone; ids are shown to you)'}")
         print(f"Default target: {CFG['target'] or '(none)'} topic={CFG['topic']}", flush=True)
