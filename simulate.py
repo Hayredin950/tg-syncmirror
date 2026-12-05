@@ -1102,6 +1102,39 @@ async def test_orchestrator() -> None:
     T.conn().commit()
 
 
+async def test_smart_plan() -> None:
+    """Rules first; the model only fills in requests the rules do not know."""
+    p = await O.plan_smart("what did my class post today")
+    check("smart plan keeps rules",
+          [t["kind"] for t in p["tasks"]] == ["class.today"],
+          str([t["kind"] for t in p["tasks"]]))
+
+    old_ready, old_json = A.llm_ready, A.llm_json
+
+    async def fake_json(system, user, fallback, **kw):
+        return {"tasks": [
+            {"kind": "feed.digest", "payload": {"offset": 1, "limit": 5}},
+            {"kind": "nope.not.real", "payload": {}}]}
+
+    try:
+        A.llm_ready = lambda: True
+        A.llm_json = fake_json
+        p = await O.plan_smart("please surprise me with something unrelated")
+        got = [t["kind"] for t in p["tasks"]]
+        check("smart plan uses model", got == ["feed.digest"], str(got))
+        check("smart plan drops unknown kinds", "nope.not.real" not in got)
+        p = await O.plan_smart("what's new in my feed")
+        got = [t["kind"] for t in p["tasks"]]
+        check("smart plan prefers rules", got == ["feed.digest"], str(got))
+    finally:
+        A.llm_ready, A.llm_json = old_ready, old_json
+
+    p = await O.plan_smart("please surprise me with something unrelated")
+    check("smart plan falls back to class search",
+          [t["kind"] for t in p["tasks"]] == ["class.search"],
+          str([t["kind"] for t in p["tasks"]]))
+
+
 async def test_mirror_echo() -> None:
     """Mirror posts landing in the bot's own DM must never be answered."""
     B.MIRROR_POSTED.clear()
@@ -1143,6 +1176,7 @@ async def main() -> int:
     await test_buttons()
     await test_task_bus()
     await test_orchestrator()
+    await test_smart_plan()
     await test_mirror_echo()
     if args.rag:
         await test_rag()

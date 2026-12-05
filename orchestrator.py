@@ -46,17 +46,8 @@ _HEAD = {
 }
 
 
-def plan(request: str) -> dict:
-    """A deterministic plan: one or more tasks, or a front-door action."""
-    request = (request or "").strip()
-    if not request:
-        return {"action": "run", "tasks": []}
-
-    links = _LINK.findall(request)
-    if links:
-        return {"action": "mirror", "links": links,
-                "tasks": [{"kind": "mirror.plan", "payload": {"links": links}}]}
-
+def _rule_tasks(request: str) -> list[dict]:
+    """Deterministic routing from keywords. Empty means 'no rule matched'."""
     found: list[dict] = []
 
     def add(kind: str, payload: dict | None = None):
@@ -79,12 +70,78 @@ def plan(request: str) -> dict:
     if _DRAFT.search(request) and not found:
         add("dm.draft", {"text": request, "mode": "draft"})
 
-    if not found:
-        # Unknown intent: search the class knowledge first, it is the widest
-        # grounded corpus the assistant has.
-        add("class.search", {"query": request, "limit": 6, "days": 30})
+    return found
 
-    return {"action": "run", "tasks": found}
+
+def _default_tasks(request: str) -> list[dict]:
+    # Unknown intent: search the class knowledge first, it is the widest
+    # grounded corpus the assistant has.
+    return [{"kind": "class.search",
+             "payload": {"query": request, "limit": 6, "days": 30}}]
+
+
+def plan(request: str) -> dict:
+    """A deterministic plan: one or more tasks, or a front-door action."""
+    request = (request or "").strip()
+    if not request:
+        return {"action": "run", "tasks": []}
+
+    links = _LINK.findall(request)
+    if links:
+        return {"action": "mirror", "links": links,
+                "tasks": [{"kind": "mirror.plan", "payload": {"links": links}}]}
+
+    found = _rule_tasks(request)
+    return {"action": "run", "tasks": found or _default_tasks(request)}
+
+
+async def _model_tasks(request: str) -> list[dict]:
+    """Ask the model to pick capabilities only when no rule matched."""
+    try:
+        import assistant as A
+        if not A.llm_ready():
+            return []
+        rows = capabilities.describe()
+        catalog = "\n".join(
+            f"- {r['kind']}: {r['description']}"
+            + (f" (e.g. {r['examples'][0]})" if r.get("examples") else "")
+            for r in rows)
+        system = (
+            "You route one request to a small set of capabilities. Return "
+            "JSON only, shaped like {\"tasks\":[{\"kind\":\"...\","
+            "\"payload\":{...}}]}. Use 1-3 tasks and only kinds from the "
+            "list. If nothing fits, return {\"tasks\":[]}.")
+        user = f"Capabilities:\n{catalog}\n\nRequest: {request}"
+        out = await A.llm_json(system, user, {"tasks": []}, fast=True,
+                               max_tokens=300, temperature=0.1)
+        allowed = {r["kind"] for r in rows}
+        picked = []
+        for item in (out.get("tasks") or [])[:3]:
+            if not isinstance(item, dict):
+                continue
+            kind = str(item.get("kind") or "")
+            payload = item.get("payload")
+            if kind in allowed and isinstance(payload, dict):
+                picked.append({"kind": kind, "payload": payload})
+        return picked
+    except Exception:
+        return []
+
+
+async def plan_smart(request: str) -> dict:
+    """Rules first; the model only for requests the rules do not know."""
+    request = (request or "").strip()
+    if not request:
+        return {"action": "run", "tasks": []}
+    links = _LINK.findall(request)
+    if links:
+        return {"action": "mirror", "links": links,
+                "tasks": [{"kind": "mirror.plan", "payload": {"links": links}}]}
+    found = _rule_tasks(request)
+    if found:
+        return {"action": "run", "tasks": found}
+    picked = await _model_tasks(request)
+    return {"action": "run", "tasks": picked or _default_tasks(request)}
 
 
 def _merge(results: list[dict]) -> str:
@@ -105,7 +162,7 @@ async def run(request: str, owner: str | None = None,
               timeout: float = 90) -> dict:
     """Plan, enqueue, run, and merge. Never raises for a normal request."""
     capabilities.register_all()
-    p = plan(request)
+    p = await plan_smart(request)
     if p["action"] == "mirror":
         # The interactive mirror needs the front-door event (target, topic,
         # confirmation). The caller executes it; the orchestrator only
