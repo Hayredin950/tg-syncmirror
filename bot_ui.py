@@ -36,6 +36,7 @@ from telethon.sessions import StringSession
 import assistant
 import mirror
 import orchestrator
+import tasks
 import ui
 import verify as vfy
 from mirror import (
@@ -570,11 +571,40 @@ async def show_settings(event) -> None:
     await event.respond(*settings_payload())
 
 
+def tasks_card(limit: int = 8) -> str:
+    """What the durable bus has been doing lately."""
+    stats = tasks.stats()
+    rows = tasks.list_tasks(limit)
+    lines = []
+    if stats:
+        lines.append(" · ".join(f"{k} {v}" for k, v in sorted(stats.items())))
+    else:
+        lines.append("No tasks recorded yet.")
+    for r in rows:
+        kind = r.get("kind") or "?"
+        status = r.get("status") or "?"
+        created = r.get("created") or 0
+        when = dt.datetime.fromtimestamp(created).strftime("%H:%M")
+        tail = ""
+        if status == "failed" and (r.get("error") or "").strip():
+            tail = " — " + ui.clip(r["error"], 42)
+        lines.append(f"• {when} `{kind}` · {status}{tail}")
+    return ui.card("🧵 **Tasks**", lines, "The durable bus behind /agent")
+
+
+async def show_tasks(event) -> None:
+    await event.respond(tasks_card(),
+                        buttons=[[Button.inline("🔄 Refresh", b"cmd:run:tasks"),
+                                  Button.inline("🧠 Agent", b"cmd:run:agent")],
+                                 [Button.inline("🏠 Menu", b"menu:home")]])
+
+
 # ------------------------------------------------------- command centre -----
 
 CMD_DESC = {
     "ask": "ask about class, exams, assignments or the day",
     "agent": "one front door that delegates to the right capability",
+    "tasks": "the durable task bus: queued, running, done, failed",
     "lookup": "search your real class posts and answer with sources",
     "rag": "class index status, reindex and fill vectors",
     "changes": "newest class posts from your real sources",
@@ -653,6 +683,7 @@ CMD_GROUPS = [
     ]),
     ("system", "⚙️", "System", "mirror jobs, health, settings and this chat", [
         ("🧠", "Agent", "agent"),
+        ("🧵", "Tasks", "tasks"),
         ("📊", "Status", "status"),
         ("🩺", "Health", "health"),
         ("💾", "Backup", "backup"),
@@ -777,6 +808,13 @@ async def run_command_button(event, name: str) -> None:
                                     buttons=agent_kb if i == len(parts) else None)
             return
         await safe_edit(event, orchestrator.help_text(), buttons=agent_kb)
+        return
+    if name == "tasks":
+        await safe_edit(event, tasks_card(), buttons=[
+            [Button.inline("🔄 Refresh", b"cmd:run:tasks"),
+             Button.inline("🧠 Agent", b"cmd:run:agent")],
+            [Button.inline("⬅️ Commands", b"cmd:home"),
+             Button.inline("🏠 Menu", b"menu:home")]])
         return
     if name == "lookup":
         await safe_edit(event, ui.card("🔎 **Search your class posts**", [
@@ -2571,6 +2609,9 @@ def main() -> None:
         if cmd == "/status":
             await show_status(event)
             return
+        if cmd == "/tasks":
+            await show_tasks(event)
+            return
         if cmd == "/jobs":
             await show_jobs(event)
             return
@@ -3058,6 +3099,13 @@ def main() -> None:
             assistant.register(client, lambda: WORKER, sorted(CFG["allowed"]))
         except Exception as e:
             print(f"[ai] register failed: {type(e).__name__}: {e}", flush=True)
+        try:
+            moved = tasks.requeue_stale()
+            if moved:
+                print(f"Tasks: recovered {moved} stale task(s)", flush=True)
+        except Exception as e:
+            print(f"[tasks] recovery failed: {type(e).__name__}: {e}",
+                  flush=True)
         print(f"Bot @{me.username} is listening.")
         print(f"Allowed users: {sorted(CFG['allowed']) or 'EMPTY (everyone; ids are shown to you)'}")
         print(f"Default target: {CFG['target'] or '(none)'} topic={CFG['topic']}", flush=True)

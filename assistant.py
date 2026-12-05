@@ -2225,6 +2225,20 @@ def bot_token() -> str:
     return (os.environ.get("BOT_TOKEN") or "").strip()
 
 
+def _stale_thread(text: str) -> bool:
+    """True when the Bot API rejected a message_thread_id (topic gone)."""
+    t = (text or "").lower()
+    return ("message thread not found" in t
+            or "topic_deleted" in t or "topic deleted" in t
+            or "thread not found" in t)
+
+
+def _without_thread(payload: dict) -> dict:
+    fixed = dict(payload)
+    fixed.pop("message_thread_id", None)
+    return fixed
+
+
 def bot_api(method: str, payload: dict, tries: int = 3) -> dict:
     """Call the Telegram Bot API as @SyncMirrorBot itself."""
     token = bot_token()
@@ -2240,7 +2254,13 @@ def bot_api(method: str, payload: dict, tries: int = 3) -> dict:
             with urllib.request.urlopen(req, timeout=35) as r:
                 out = json.load(r)
             if not out.get("ok"):
-                raise RuntimeError(out.get("description") or f"{method} failed")
+                detail = out.get("description") or f"{method} failed"
+                if (_stale_thread(detail) and payload.get("message_thread_id")
+                        and tries > 1):
+                    log(f"{method}: topic {payload['message_thread_id']} is "
+                        "stale; posting to the main chat")
+                    return bot_api(method, _without_thread(payload), tries=1)
+                raise RuntimeError(detail)
             return out["result"]
         except urllib.error.HTTPError as e:
             try:
@@ -2249,6 +2269,11 @@ def bot_api(method: str, payload: dict, tries: int = 3) -> dict:
             except Exception:
                 detail = str(e)
             last = RuntimeError(f"{method}: {detail}")
+            if (_stale_thread(detail) and payload.get("message_thread_id")
+                    and tries > 1):
+                log(f"{method}: topic {payload['message_thread_id']} is "
+                    "stale; posting to the main chat")
+                return bot_api(method, _without_thread(payload), tries=1)
             if n + 1 < tries:
                 time.sleep(2 * (n + 1))
         except Exception as e:
@@ -2481,7 +2506,14 @@ def bot_upload(method: str, fields: dict, path: str, field: str,
             with urllib.request.urlopen(req, timeout=180) as r:
                 out = json.load(r)
             if not out.get("ok"):
-                raise RuntimeError(out.get("description") or f"{method} failed")
+                detail = out.get("description") or f"{method} failed"
+                if (_stale_thread(detail) and fields.get("message_thread_id")
+                        and tries > 1):
+                    log(f"{method}: topic {fields['message_thread_id']} is "
+                        "stale; posting to the main chat")
+                    return bot_upload(method, _without_thread(fields), path,
+                                      field, tries=1)
+                raise RuntimeError(detail)
             return out["result"]
         except urllib.error.HTTPError as e:
             try:
@@ -2490,6 +2522,12 @@ def bot_upload(method: str, fields: dict, path: str, field: str,
             except Exception:
                 detail = str(e)
             last = RuntimeError(f"{method}: {detail}")
+            if (_stale_thread(detail) and fields.get("message_thread_id")
+                    and tries > 1):
+                log(f"{method}: topic {fields['message_thread_id']} is stale; "
+                    "posting to the main chat")
+                return bot_upload(method, _without_thread(fields), path,
+                                  field, tries=1)
             if n + 1 < tries:
                 time.sleep(3 * (n + 1))
         except Exception as e:

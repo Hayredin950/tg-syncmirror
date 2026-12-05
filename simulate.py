@@ -362,6 +362,13 @@ async def test_buttons() -> None:
     cmds = [c for _icon, _name, c in system[4]]
     check("command centre has prompts", "prompts" in cmds)
     check("command centre describes prompts", "prompts" in B.CMD_DESC)
+    check("command centre has tasks", "tasks" in cmds)
+    check("command centre describes tasks", "tasks" in B.CMD_DESC)
+    ev = FakeEvent()
+    await B.run_command_button(ev, "tasks")
+    check("Tasks button renders a card",
+          bool(ev.text) and "Tasks" in (ev.text or ""),
+          (ev.text or "").splitlines()[0] if ev.text else "no text")
     ev = FakeEvent()
     await B.run_command_button(ev, "prompts")
     check("Prompts button renders a card",
@@ -988,6 +995,17 @@ async def test_conversation() -> None:
             A.SET["class_sources"] = old_sources
 
 
+def test_stale_topic() -> None:
+    """A deleted forum topic must fall back to the main chat, not fail."""
+    check("stale topic detected",
+          A._stale_thread("copyMessage: Bad Request: message thread not found"))
+    check("deleted topic detected", A._stale_thread("TOPIC_DELETED"))
+    check("other errors are not stale", not A._stale_thread("chat not found"))
+    fixed = A._without_thread({"message_thread_id": 2, "text": "x"})
+    check("stale topic stripped", "message_thread_id" not in fixed
+          and fixed.get("text") == "x", str(fixed))
+
+
 async def test_task_bus() -> None:
     """The durable bus: enqueue, idempotency, claim, complete, retry, stale."""
     T.register("sim.echo", lambda p: {"echo": p.get("x")})
@@ -1112,6 +1130,7 @@ async def main() -> int:
     test_prompts()
     test_model_cleanup()
     test_event_answer()
+    test_stale_topic()
     await test_dm_memory()
     await test_learning()
     await test_starter()
