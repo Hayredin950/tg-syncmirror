@@ -134,6 +134,18 @@ COUNTDOWNS: dict[int, asyncio.Task] = {}
 # The capabilities behind each owner's last /agent answer, so a follow-up
 # ("what about formal?") stays on the same capability.
 AGENT_CONTEXT: dict[int, list] = {}
+
+
+def remember_agent_plan(uid: int, plan) -> None:
+    """Keep the last content capability as the base for a follow-up.
+
+    A status check is not a useful thing to follow up on, so it leaves the
+    previous subject in place.
+    """
+    kinds = [t.get("kind") for t in (plan or []) if isinstance(t, dict)]
+    if not kinds or kinds == ["assistant.status"]:
+        return
+    AGENT_CONTEXT[uid] = plan
 LIVE: set[asyncio.Task] = set()
 CALL_TIMEOUT = int(os.environ.get("CALL_TIMEOUT_SECS", "45"))
 STALL_SECS = int(os.environ.get("STALL_SECS", "600"))
@@ -799,7 +811,9 @@ async def run_command_button(event, name: str) -> None:
         if name in prompts:
             await safe_edit(event, "🧠 Working on it…", buttons=back)
             try:
-                out = await orchestrator.run(prompts[name], owner=str(uid))
+                out = await orchestrator.run(prompts[name], owner=str(uid),
+                                             previous=AGENT_CONTEXT.get(uid))
+                remember_agent_plan(uid, out.get("plan"))
                 text = (out.get("text") or "").strip() or "Nothing came back."
             except Exception as e:
                 text = f"⚠️ Agent failed: {type(e).__name__}: {e}"
@@ -2462,8 +2476,7 @@ async def run_agent(event, request: str) -> None:
     except Exception as e:
         await event.respond(f"⚠️ Agent failed: {type(e).__name__}: {e}")
         return
-    if out.get("plan"):
-        AGENT_CONTEXT[uid] = out["plan"]
+    remember_agent_plan(uid, out.get("plan"))
     text = (out.get("text") or "").strip()
     if not text:
         text = "Nothing came back from the capabilities I tried."

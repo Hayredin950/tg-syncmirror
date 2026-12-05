@@ -381,6 +381,16 @@ async def test_buttons() -> None:
     check("Agent materials button renders a card",
           bool(ev.text) and "materials" in (ev.text or "").lower(),
           (ev.text or "").splitlines()[0] if ev.text else "no text")
+    check("agent button remembers its capability",
+          [t.get("kind") for t in B.AGENT_CONTEXT.get(2078574296, [])]
+          == ["class.materials"],
+          str(B.AGENT_CONTEXT.get(2078574296)))
+    before = list(B.AGENT_CONTEXT.get(2078574296, []))
+    B.remember_agent_plan(2078574296, [{"kind": "assistant.status",
+                                       "payload": {}}])
+    check("status does not replace the follow-up base",
+          B.AGENT_CONTEXT.get(2078574296) == before,
+          str(B.AGENT_CONTEXT.get(2078574296)))
     ev = FakeEvent()
     await B.run_agent(ev, "")
     labels = [cb_data(b) for row in (ev.buttons or []) for b in row]
