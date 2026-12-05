@@ -382,6 +382,13 @@ async def test_buttons() -> None:
           bool(ev.text) and "materials" in (ev.text or "").lower(),
           (ev.text or "").splitlines()[0] if ev.text else "no text")
     ev = FakeEvent()
+    await B.run_agent(ev, "")
+    labels = [cb_data(b) for row in (ev.buttons or []) for b in row]
+    check("bare /agent offers the capability buttons",
+          b"cmd:run:agent_exams" in labels
+          and b"cmd:run:agent_materials" in labels,
+          str(labels)[:120])
+    ev = FakeEvent()
     await B.run_command_button(ev, "prompts")
     check("Prompts button renders a card",
           bool(ev.text) and "Prompt versions" in (ev.text or ""),

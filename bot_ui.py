@@ -792,16 +792,7 @@ async def run_command_button(event, name: str) -> None:
             "agent_feed": "what's new in my feed",
             "agent_status": "status",
         }
-        agent_kb = [
-            [Button.inline("🎓 Class today", b"cmd:run:agent_today"),
-             Button.inline("📝 Exams", b"cmd:run:agent_exams")],
-            [Button.inline("🗓 Schedule", b"cmd:run:agent_schedule"),
-             Button.inline("📄 Materials", b"cmd:run:agent_materials")],
-            [Button.inline("📌 Assignments", b"cmd:run:agent_assignments"),
-             Button.inline("📡 Feed", b"cmd:run:agent_feed")],
-            [Button.inline("📊 Status", b"cmd:run:agent_status"),
-             Button.inline("⬅️ Commands", b"cmd:home")],
-        ]
+        agent_kb = agent_buttons()
         if name in prompts:
             await safe_edit(event, "🧠 Working on it…", buttons=back)
             try:
@@ -2420,12 +2411,25 @@ async def run_job(client, st, status):
     return ok, links, posted, round(time.time() - t0, 1), failures
 
 
+def agent_buttons():
+    """Capability shortcuts shown on the agent help card."""
+    return [
+        [Button.inline("🎓 Class today", b"cmd:run:agent_today"),
+         Button.inline("📝 Exams", b"cmd:run:agent_exams")],
+        [Button.inline("🗓 Schedule", b"cmd:run:agent_schedule"),
+         Button.inline("📄 Materials", b"cmd:run:agent_materials")],
+        [Button.inline("📌 Assignments", b"cmd:run:agent_assignments"),
+         Button.inline("📡 Feed", b"cmd:run:agent_feed")],
+        [Button.inline("📊 Status", b"cmd:run:agent_status"),
+         Button.inline("⬅️ Commands", b"cmd:home")],
+    ]
+
+
 async def run_agent(event, request: str) -> None:
     """The agent front door: plan, delegate, then show the merged answer."""
     request = (request or "").strip()
     if not request:
-        await event.respond(orchestrator.help_text(),
-                            buttons=[[Button.inline("🏠 Menu", b"menu:home")]])
+        await event.respond(orchestrator.help_text(), buttons=agent_buttons())
         return
     uid = event.sender_id or 0
     links = extract_links(request)
