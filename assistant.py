@@ -11216,7 +11216,8 @@ def _labels_match(labels: list[str], text: str) -> bool:
     """Whole-word course match; 'AI' must not match 'email' or 'said'.
 
     Aliases count too: a file named ``HCIA-WLAN...`` belongs to Wireless even
-    though the word "wireless" never appears, so fall back to the course key.
+    though the word "wireless" never appears. Check every alias of every
+    wanted label, so a group with files from several courses still matches.
     """
     if not labels:
         return True
@@ -11226,7 +11227,12 @@ def _labels_match(labels: list[str], text: str) -> bool:
         if word and re.search(rf"(?<![a-z0-9]){re.escape(word)}(?![a-z0-9])",
                               blob):
             return True
-    return _course_key(text or "") in labels
+    wanted = set(labels)
+    low = _fold(text or "")
+    for word, label in _COURSES:
+        if label in wanted and re.search(rf"\b{re.escape(word)}\b", low):
+            return True
+    return False
 
 
 def _relative_day(d: dt.date, today: dt.date | None = None) -> str:

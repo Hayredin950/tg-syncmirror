@@ -1097,6 +1097,8 @@ def test_course_materials() -> None:
           A._course_key(lab) == "Wireless", A._course_key(lab))
     check("file name matches the Wireless label",
           A._labels_match(["Wireless"], lab))
+    check("alias matches among several courses",
+          A._labels_match(["Wireless"], "formal.pdf " + lab))
     check("file name does not match another course",
           not A._labels_match(["Formal"], lab))
     check("material group matches by file name",
