@@ -66,10 +66,14 @@ load_env()
 import assistant as A          # noqa: E402
 import bot_ui as B              # noqa: E402
 import evals                    # noqa: E402
+import tasks as T               # noqa: E402
+import capabilities as C        # noqa: E402
+import orchestrator as O        # noqa: E402
 
 DB_COPY = use_temp_db()
 A.DB_FILE = DB_COPY
 A._STORE = None
+T.set_db(DB_COPY)
 
 PASS: list[str] = []
 FAIL: list[tuple[str, str]] = []
@@ -984,6 +988,102 @@ async def test_conversation() -> None:
             A.SET["class_sources"] = old_sources
 
 
+async def test_task_bus() -> None:
+    """The durable bus: enqueue, idempotency, claim, complete, retry, stale."""
+    T.register("sim.echo", lambda p: {"echo": p.get("x")})
+    tid = T.enqueue("sim.echo", {"x": 1}, idem="sim-echo-1")
+    again = T.enqueue("sim.echo", {"x": 9}, idem="sim-echo-1")
+    check("bus enqueue idempotent", tid == again, f"{tid} != {again}")
+
+    await T.run_until([tid], timeout=5)
+    row = T.get(tid)
+    check("bus completes", bool(row) and row["status"] == "done",
+          (row or {}).get("status", "missing"))
+    import json as _json
+    out = _json.loads(row["result"] or "{}") if row else {}
+    check("bus stores result", out.get("echo") == 1, str(out))
+
+    # claim moves queued -> running, and a second claim finds nothing.
+    t2 = T.enqueue("sim.echo", {"x": 2})
+    got = T.claim(["sim.echo"])
+    check("bus claim moves to running",
+          bool(got) and got["id"] == t2 and got["status"] == "running",
+          str(got))
+    check("bus no double claim", T.claim(["sim.echo"]) is None)
+    T.complete(t2, {"ok": True})
+    check("bus complete by id", T.get(t2)["status"] == "done")
+
+    # A failing handler retries until max_attempts, then fails.
+    calls = {"n": 0}
+
+    def boom(_p):
+        calls["n"] += 1
+        raise ValueError("simulated")
+
+    T.register("sim.boom", boom)
+    t3 = T.enqueue("sim.boom", {}, max_attempts=2)
+    await T.run_until([t3], timeout=5)
+    row3 = T.get(t3)
+    check("bus retry then fail",
+          bool(row3) and row3["status"] == "failed" and calls["n"] == 2,
+          f"{row3} calls={calls['n']}")
+
+    # A crashed worker's running row returns to the queue.
+    t4 = T.enqueue("sim.echo", {"x": 4})
+    T.claim(["sim.echo"])
+    T.conn().execute(
+        "update tasks set status='running', started=? where id=?",
+        (time.time() - 5000, t4))
+    moved = T.requeue_stale(max_age=900)
+    check("bus requeues stale", moved >= 1 and T.get(t4)["status"] == "queued",
+          f"moved={moved} status={T.get(t4)['status']}")
+
+    # Clean the simulator's own rows so they never leak into other checks.
+    T.conn().execute("delete from tasks where kind like 'sim.%'")
+    T.conn().commit()
+
+
+async def test_orchestrator() -> None:
+    """The planner routes intent and the runner merges real capability output."""
+    p = O.plan("status")
+    check("plan status",
+          any(t["kind"] == "assistant.status" for t in p["tasks"]), str(p))
+    p = O.plan("what did my class post today")
+    check("plan class today",
+          [t["kind"] for t in p["tasks"]] == ["class.today"],
+          str([t["kind"] for t in p["tasks"]]))
+    p = O.plan("what's new in my feed")
+    check("plan feed",
+          any(t["kind"] == "feed.digest" for t in p["tasks"]), str(p))
+    p = O.plan("explain the wireless exam chapters")
+    check("plan class search",
+          any(t["kind"] == "class.search" for t in p["tasks"]), str(p))
+    p = O.plan("")
+    check("plan empty", p["tasks"] == [], str(p))
+    p = O.plan("mirror https://t.me/x/10 https://t.me/x/20")
+    check("plan mirror",
+          p.get("action") == "mirror" and len(p.get("links") or []) == 2,
+          str(p))
+
+    out = await O.run("status", timeout=30)
+    text = (out.get("text") or "").strip()
+    check("run status returns text",
+          out.get("action") == "run" and bool(text), text[:80])
+
+    out = await O.run("mirror https://t.me/x/10")
+    check("run mirror returns links",
+          out.get("action") == "mirror" and out.get("links") ==
+          ["https://t.me/x/10"], str(out))
+
+    kinds = {row["kind"] for row in C.describe()}
+    check("capability registry",
+          {"assistant.status", "class.today", "feed.digest",
+           "class.search", "mirror.plan"} <= kinds, str(sorted(kinds)))
+
+    T.conn().execute("delete from tasks where kind like 'sim.%'")
+    T.conn().commit()
+
+
 async def main() -> int:
     parser = argparse.ArgumentParser(description="Fake-event simulation")
     parser.add_argument("--rag", action="store_true",
@@ -1008,6 +1108,8 @@ async def main() -> int:
     await test_chat()
     await test_conversation()
     await test_buttons()
+    await test_task_bus()
+    await test_orchestrator()
     if args.rag:
         await test_rag()
 

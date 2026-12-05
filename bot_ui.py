@@ -35,6 +35,7 @@ from telethon.sessions import StringSession
 
 import assistant
 import mirror
+import orchestrator
 import ui
 import verify as vfy
 from mirror import (
@@ -549,6 +550,7 @@ async def show_settings(event) -> None:
 
 CMD_DESC = {
     "ask": "ask about class, exams, assignments or the day",
+    "agent": "one front door that delegates to the right capability",
     "lookup": "search your real class posts and answer with sources",
     "rag": "class index status, reindex and fill vectors",
     "changes": "newest class posts from your real sources",
@@ -626,6 +628,7 @@ CMD_GROUPS = [
         ("☀️", "Check-in", "checkin"),
     ]),
     ("system", "⚙️", "System", "mirror jobs, health, settings and this chat", [
+        ("🧠", "Agent", "agent"),
         ("📊", "Status", "status"),
         ("🩺", "Health", "health"),
         ("💾", "Backup", "backup"),
@@ -660,7 +663,8 @@ def commands_home_buttons():
         [Button.inline("📡 Feed", b"cmd:grp:feed"),
          Button.inline("⚙️ System", b"cmd:grp:system")],
         [Button.inline("📊 Status", b"cmd:run:status"),
-         Button.inline("❓ Help", b"cmd:run:help")],
+         Button.inline("🧠 Agent", b"cmd:run:agent")],
+        [Button.inline("❓ Help", b"cmd:run:help")],
         [Button.inline("🏠 Menu", b"menu:home")],
     ]
 
@@ -720,6 +724,35 @@ async def run_command_button(event, name: str) -> None:
 
     if name == "ask":
         await safe_edit(event, assistant.ask_card(), buttons=assistant.ask_buttons())
+        return
+    if name in ("agent", "agent_today", "agent_feed", "agent_status"):
+        prompts = {
+            "agent_today": "what did my class post today",
+            "agent_feed": "what's new in my feed",
+            "agent_status": "status",
+        }
+        agent_kb = [
+            [Button.inline("🎓 Class today", b"cmd:run:agent_today"),
+             Button.inline("📡 Feed", b"cmd:run:agent_feed")],
+            [Button.inline("📊 Status", b"cmd:run:agent_status"),
+             Button.inline("⬅️ Commands", b"cmd:home")],
+        ]
+        if name in prompts:
+            await safe_edit(event, "🧠 Working on it…", buttons=back)
+            try:
+                out = await orchestrator.run(prompts[name], owner=str(uid))
+                text = (out.get("text") or "").strip() or "Nothing came back."
+            except Exception as e:
+                text = f"⚠️ Agent failed: {type(e).__name__}: {e}"
+            parts = assistant.split_text(text, 3400)
+            head = parts[0] + (f"\n\n`1/{len(parts)}`" if len(parts) > 1 else "")
+            await safe_edit(event, head,
+                            buttons=agent_kb if len(parts) == 1 else None)
+            for i, part in enumerate(parts[1:], 2):
+                await event.respond(part + f"\n\n`{i}/{len(parts)}`",
+                                    buttons=agent_kb if i == len(parts) else None)
+            return
+        await safe_edit(event, orchestrator.help_text(), buttons=agent_kb)
         return
     if name == "lookup":
         await safe_edit(event, ui.card("🔎 **Search your class posts**", [
@@ -2268,6 +2301,56 @@ async def run_job(client, st, status):
     return ok, links, posted, round(time.time() - t0, 1), failures
 
 
+async def run_agent(event, request: str) -> None:
+    """The agent front door: plan, delegate, then show the merged answer."""
+    request = (request or "").strip()
+    if not request:
+        await event.respond(orchestrator.help_text(),
+                            buttons=[[Button.inline("🏠 Menu", b"menu:home")]])
+        return
+    uid = event.sender_id or 0
+    links = extract_links(request)
+    plan = orchestrator.plan(request)
+    if plan.get("action") == "mirror":
+        if not links:
+            await event.respond("I see a link, but not a Telegram message "
+                                "link with a message id.")
+            return
+        if BUSY:
+            await event.respond("A job is running right now. Try again in "
+                                "a moment.")
+            return
+        await quick_start(event, links, extract_target(request))
+        return
+    if not plan.get("tasks"):
+        await event.respond("I'm not sure what to do with that. Try "
+                            "`/agent help` to see what I can route.",
+                            buttons=[[Button.inline("❓ Agent help",
+                                                    b"cmd:run:agent"),
+                                      Button.inline("🏠 Menu", b"menu:home")]])
+        return
+    note = await event.respond("🧠 Working on it…")
+    try:
+        out = await orchestrator.run(request, owner=str(uid))
+    except Exception as e:
+        await event.respond(f"⚠️ Agent failed: {type(e).__name__}: {e}")
+        return
+    text = (out.get("text") or "").strip()
+    if not text:
+        text = "Nothing came back from the capabilities I tried."
+    buttons = [[Button.inline("🏠 Menu", b"menu:home"),
+                Button.inline("❓ Agent help", b"cmd:run:agent")]]
+    parts = assistant.split_text(text, 3400)
+    head = parts[0] + (f"\n\n`1/{len(parts)}`" if len(parts) > 1 else "")
+    try:
+        await note.edit(head, buttons=buttons if len(parts) == 1 else None)
+    except Exception:
+        await event.respond(head, buttons=buttons if len(parts) == 1 else None)
+    for i, part in enumerate(parts[1:], 2):
+        await event.respond(part + f"\n\n`{i}/{len(parts)}`",
+                            buttons=buttons if i == len(parts) else None)
+
+
 # ------------------------------------------------------------------ handlers --
 
 CFG: dict = {}
@@ -2351,6 +2434,16 @@ def main() -> None:
                     "exam?")
                 return
             await assistant.chat(WORKER, uid, question, event)
+            return
+
+        if text.split()[0].lower() in ("/agent", "/delegate"):
+            parts = text.split(None, 1)
+            request = parts[1].strip() if len(parts) > 1 else ""
+            if request.lower() in ("help", "?", "commands"):
+                await event.respond(orchestrator.help_text(),
+                                    buttons=[[Button.inline("🏠 Menu", b"menu:home")]])
+                return
+            await run_agent(event, request)
             return
 
         cmd = text.split()[0].lower() if text.startswith("/") else ""
